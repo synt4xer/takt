@@ -1,0 +1,281 @@
+package vcs
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func initTestGitRepo(t *testing.T) string {
+	t.Helper()
+	repo := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init", "-b", "main")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test User")
+	if err := os.WriteFile(filepath.Join(repo, ".gitignore"), []byte(".worktrees/\n.agents/\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("# test\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".gitignore", "README.md")
+	runGit("commit", "-m", "chore: initial commit")
+	return repo
+}
+
+func TestMatchesAllowlist(t *testing.T) {
+	allow := []string{"internal/auth/token.go", "web/components/"}
+	cases := []struct {
+		path string
+		want bool
+	}{
+		{"internal/auth/token.go", true},
+		{"./internal/auth/token.go", true},
+		{"web/components/Button.tsx", true},
+		{"web/components/nested/Input.tsx", true},
+		{"internal/auth/other.go", false},
+		{"web/components_extra/File.tsx", false},
+		{".agents/PLAN.json", false},
+	}
+	for _, tc := range cases {
+		if got := MatchesAllowlist(tc.path, allow); got != tc.want {
+			t.Errorf("MatchesAllowlist(%q) = %v, want %v", tc.path, got, tc.want)
+		}
+	}
+}
+
+func TestParsePorcelainPath(t *testing.T) {
+	cases := []struct {
+		line string
+		want string
+	}{
+		{" M internal/main.go", "internal/main.go"},
+		{"?? web/app.tsx", "web/app.tsx"},
+		{"M  \"path with spaces/file.go\"", "path with spaces/file.go"},
+		{"R  old/name.go -> new/name.go", "new/name.go"},
+		{"", ""},
+	}
+	for _, tc := range cases {
+		if got := ParsePorcelainPath(tc.line); got != tc.want {
+			t.Errorf("ParsePorcelainPath(%q) = %q, want %q", tc.line, got, tc.want)
+		}
+	}
+}
+
+func TestCleanupOutOfScopeFiles(t *testing.T) {
+	tmp := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		if _, err := GitOutput(tmp, args...); err != nil {
+			t.Fatalf("git %v failed: %v", args, err)
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(tmp, "allowed.go"), []byte("package p\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "tracked_other.go"), []byte("orig\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "allowed.go", "tracked_other.go")
+	runGit("commit", "-m", "init")
+
+	if err := os.WriteFile(filepath.Join(tmp, "allowed.go"), []byte("package p\n// ok\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "tracked_other.go"), []byte("mutated\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "untracked_junk.go"), []byte("junk\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cleaned, err := CleanupOutOfScopeFiles(tmp, []string{"allowed.go"})
+	if err != nil {
+		t.Fatalf("CleanupOutOfScopeFiles error: %v", err)
+	}
+	if len(cleaned) != 2 {
+		t.Fatalf("expected 2 cleaned files, got %v", cleaned)
+	}
+	gotTracked, _ := os.ReadFile(filepath.Join(tmp, "tracked_other.go"))
+	if string(gotTracked) != "orig\n" {
+		t.Fatalf("tracked_other.go = %q, want orig", string(gotTracked))
+	}
+	if _, err := os.Stat(filepath.Join(tmp, "untracked_junk.go")); !os.IsNotExist(err) {
+		t.Fatalf("expected untracked_junk.go to be removed")
+	}
+	gotAllowed, _ := os.ReadFile(filepath.Join(tmp, "allowed.go"))
+	if string(gotAllowed) != "package p\n// ok\n" {
+		t.Fatalf("allowed.go should remain modified, got %q", string(gotAllowed))
+	}
+}
+
+func TestCopyWorktreeAssets(t *testing.T) {
+	repo := t.TempDir()
+	wt := t.TempDir()
+
+	assetDir := filepath.Join(repo, "web", "dist")
+	if err := os.MkdirAll(assetDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(assetDir, "app.css"), []byte("body{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "config.local"), []byte("k=v"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wt, "existing.txt"), []byte("keep-me"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "existing.txt"), []byte("overwrite"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	err := CopyWorktreeAssets(repo, wt, []string{
+		"web/dist",
+		"config.local",
+		"missing/path",
+		"existing.txt",
+		"web/dist",
+	})
+	if err != nil {
+		t.Fatalf("CopyWorktreeAssets failed: %v", err)
+	}
+
+	gotCSS, err := os.ReadFile(filepath.Join(wt, "web", "dist", "app.css"))
+	if err != nil || string(gotCSS) != "body{}" {
+		t.Fatalf("copied app.css = %q, err=%v", string(gotCSS), err)
+	}
+	gotCfg, err := os.ReadFile(filepath.Join(wt, "config.local"))
+	if err != nil || string(gotCfg) != "k=v" {
+		t.Fatalf("copied config.local = %q, err=%v", string(gotCfg), err)
+	}
+	gotExisting, _ := os.ReadFile(filepath.Join(wt, "existing.txt"))
+	if string(gotExisting) != "keep-me" {
+		t.Fatalf("existing.txt = %q, want keep-me", string(gotExisting))
+	}
+
+	if err := CopyWorktreeAssets(repo, wt, []string{"../escape"}); err == nil {
+		t.Fatalf("expected error for escaping path")
+	}
+	if err := CopyWorktreeAssets(repo, wt, []string{"/etc/passwd"}); err == nil {
+		t.Fatalf("expected error for absolute path")
+	}
+}
+
+func TestNormalizeAllowlistEntryStripsRange(t *testing.T) {
+	allow := []string{"internal/foo.go:240-290", "web/"}
+	if got := NormalizeAllowlistEntry("internal/foo.go:240-290"); got != "internal/foo.go" {
+		t.Fatalf("NormalizeAllowlistEntry = %q, want internal/foo.go", got)
+	}
+	if !MatchesAllowlist("internal/foo.go", allow) {
+		t.Fatalf("expected internal/foo.go to match allowlist with :start-end")
+	}
+}
+
+func TestPrepareWorktreeWithSkipWorkerAndDirMerge(t *testing.T) {
+	repo := initTestGitRepo(t)
+	staticDir := filepath.Join(repo, "web", "static")
+	if err := os.MkdirAll(staticDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(staticDir, "tracked.txt"), []byte("v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := GitRun(repo, "add", "web/static/tracked.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if err := GitRun(repo, "commit", "-m", "chore: add tracked static file"); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := WorktreeOptions{
+		TaskID:         "T1",
+		WorktreeCopies: []string{"web/static"},
+		SkipWorker:     false,
+	}
+	wtDir, err := PrepareWorktree(repo, opts)
+	if err != nil {
+		t.Fatalf("initial PrepareWorktree failed: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(wtDir, "web", "static", "tracked.txt"), []byte("worker-edit"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "web", "static", "app.css"), []byte("body{color:black}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	opts.SkipWorker = true
+	if _, err := PrepareWorktree(repo, opts); err != nil {
+		t.Fatalf("skipWorker PrepareWorktree failed: %v", err)
+	}
+
+	gotCSS, err := os.ReadFile(filepath.Join(wtDir, "web", "static", "app.css"))
+	if err != nil || string(gotCSS) != "body{color:black}" {
+		t.Fatalf("expected app.css synced into worktree on skip-worker, got %q, err=%v", string(gotCSS), err)
+	}
+	gotTracked, err := os.ReadFile(filepath.Join(wtDir, "web", "static", "tracked.txt"))
+	if err != nil || string(gotTracked) != "worker-edit" {
+		t.Fatalf("expected tracked.txt preserved in worktree, got %q, err=%v", string(gotTracked), err)
+	}
+}
+
+func TestAutoRebaseWorktreeIfStale(t *testing.T) {
+	repo := initTestGitRepo(t)
+	wtDir := filepath.Join(repo, ".worktrees", "T-REBASE")
+	if err := GitRun(repo, "worktree", "add", "-B", "wt/T-REBASE", wtDir, "HEAD"); err != nil {
+		t.Fatalf("worktree add: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "upstream.txt"), []byte("new commit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := GitRun(repo, "add", "upstream.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if err := GitRun(repo, "commit", "-m", "feat: upstream"); err != nil {
+		t.Fatal(err)
+	}
+
+	AutoRebaseWorktreeIfStale(repo, wtDir)
+	repoHead, _ := GitOutput(repo, "rev-parse", "HEAD")
+	wtHead, _ := GitOutput(wtDir, "rev-parse", "HEAD")
+	if strings.TrimSpace(repoHead) != strings.TrimSpace(wtHead) {
+		t.Fatalf("expected stale worktree to rebase onto HEAD %s, got %s", strings.TrimSpace(repoHead), strings.TrimSpace(wtHead))
+	}
+}
+
+func TestCopyPathRecursiveSymlinkEscape(t *testing.T) {
+	srcRoot := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(outside, []byte("secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sub := filepath.Join(srcRoot, "assets")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(sub, "escape.txt")); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(t.TempDir(), "dst")
+	if err := CopyPathRecursive(sub, dst, info); err == nil || !strings.Contains(err.Error(), "escapes repository boundary") {
+		t.Fatalf("expected symlink escape error, got %v", err)
+	}
+}

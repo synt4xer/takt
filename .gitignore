@@ -1,0 +1,14 @@
+# Binaries
+/takt
+*.exe
+*.out
+coverage.out
+
+# Orchestrator runtime artifacts
+.worktrees/
+.agents/
+
+# OS / Editor
+.DS_Store
+.idea/
+.vscode/

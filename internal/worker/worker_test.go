@@ -1,0 +1,275 @@
+package worker
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestFormatPiJSONEvent(t *testing.T) {
+	cases := []struct {
+		name     string
+		line     string
+		wantOK   bool
+		contains string
+		wantErr  string
+	}{
+		{
+			name:     "tool start bash",
+			line:     `{"type":"tool_execution_start","toolCallId":"1","toolName":"bash","args":{"command":"go test -race ./..."}}`,
+			wantOK:   true,
+			contains: "[T1] -> bash: go test -race ./...",
+		},
+		{
+			name:     "tool end bash ok",
+			line:     `{"type":"tool_execution_end","toolCallId":"1","toolName":"bash","isError":false,"durationMs":420}`,
+			wantOK:   true,
+			contains: "[T1] <- bash ok (420ms)",
+		},
+		{
+			name:   "tool end read_file ok ignored",
+			line:   `{"type":"tool_execution_end","toolCallId":"2","toolName":"read_file","isError":false,"durationMs":12}`,
+			wantOK: false,
+		},
+		{
+			name:     "tool end error",
+			line:     `{"type":"tool_execution_end","toolCallId":"3","toolName":"edit_file","isError":true,"durationMs":15}`,
+			wantOK:   true,
+			contains: "[T1] !! edit_file failed",
+		},
+		{
+			name:     "message_end error",
+			line:     `{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"rate limit exceeded"}}`,
+			wantOK:   true,
+			contains: "[T1] !! model error: rate limit exceeded",
+			wantErr:  "rate limit exceeded",
+		},
+		{
+			name:   "noisy message_update ignored",
+			line:   `{"type":"message_update","delta":"hello"}`,
+			wantOK: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			msg, errMsg, ok := FormatPiJSONEvent("T1", []byte(tc.line))
+			if ok != tc.wantOK {
+				t.Fatalf("ok = %v, want %v (msg=%q)", ok, tc.wantOK, msg)
+			}
+			if tc.contains != "" && !strings.Contains(msg, tc.contains) {
+				t.Fatalf("msg = %q, want substring %q", msg, tc.contains)
+			}
+			if tc.wantErr != "" && errMsg != tc.wantErr {
+				t.Fatalf("errMsg = %q, want %q", errMsg, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestExtractPiUsage(t *testing.T) {
+	line := `{"type":"message_end","message":{"role":"assistant","stopReason":"stop","usage":{"input":1200,"output":300,"cacheRead":3600,"cacheWrite":200,"cost":{"total":0.0125}}}}`
+	u, ok := ExtractPiUsage([]byte(line))
+	if !ok {
+		t.Fatal("expected ExtractPiUsage to succeed")
+	}
+	if u.Input != 1200 || u.Output != 300 || u.CacheRead != 3600 || u.CacheWrite != 200 {
+		t.Fatalf("unexpected usage values: %+v", u)
+	}
+	if got := u.CacheHitPct(); got != 75 {
+		t.Fatalf("CacheHitPct = %.2f, want 75", got)
+	}
+	if s := u.Summary(); !strings.Contains(s, "cache=75%") || !strings.Contains(s, "$0.0125") {
+		t.Fatalf("unexpected summary: %q", s)
+	}
+}
+
+func TestIsRateLimitErrorAndLimiter(t *testing.T) {
+	if !IsRateLimitError("HTTP 429 Too Many Requests", nil) {
+		t.Fatalf("expected 429 to be detected")
+	}
+	if IsRateLimitError("", os.ErrInvalid) {
+		t.Fatalf("did not expect os.ErrInvalid to be rate limit")
+	}
+	if !IsRateLimitError("error: rate_limit_exceeded", nil) {
+		t.Fatalf("expected rate_limit_exceeded to be detected")
+	}
+	if IsRateLimitError("syntax error: unexpected EOF", nil) {
+		t.Fatalf("did not expect syntax error to be treated as rate limit")
+	}
+
+	rl := NewRateLimiter(4)
+	if rl.ActiveLimit() != 4 {
+		t.Fatalf("expected initial activeLimit=4, got %d", rl.ActiveLimit())
+	}
+	d1 := rl.RecordRateLimit()
+	if d1 < RateLimitBaseBackoff {
+		t.Fatalf("expected backoff >= %v, got %v", RateLimitBaseBackoff, d1)
+	}
+	if rl.ActiveLimit() != 2 {
+		t.Fatalf("expected activeLimit halved to 2, got %d", rl.ActiveLimit())
+	}
+	rl.RecordRateLimit()
+	if rl.ActiveLimit() != 1 {
+		t.Fatalf("expected activeLimit halved to 1, got %d", rl.ActiveLimit())
+	}
+	rl.RecordSuccess()
+	if rl.ActiveLimit() != 4 {
+		t.Fatalf("expected activeLimit restored to 4 after success, got %d", rl.ActiveLimit())
+	}
+}
+
+func TestRunPiWorkerIdleWatchdog(t *testing.T) {
+	binDir := t.TempDir()
+	fakePi := filepath.Join(binDir, "pi")
+	script := "#!/bin/sh\necho '{\"type\":\"agent_start\"}'\nsleep 10\n"
+	if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	repoRoot := t.TempDir()
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	detail, _, err := RunPiWorkerWithProgressSandbox(ctx, repoRoot, repoRoot, "test-model", "low", "hi", os.Environ(), "T1", 1, 3, 150*time.Millisecond, false, nil)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatalf("expected idle timeout error, got nil")
+	}
+	if !strings.Contains(err.Error(), "idle timeout") && !strings.Contains(detail, "idle timeout") {
+		t.Fatalf("expected idle timeout error message, got err=%v detail=%q", err, detail)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("expected idle watchdog to abort quickly, took %s", elapsed)
+	}
+}
+
+func TestToolLoopDetectorNeedFileAndClassify(t *testing.T) {
+	var det ToolLoopDetector
+	startEv := []byte(`{"type":"tool_execution_start","toolName":"edit","args":{"path":"main.go"}}`)
+	failEv := []byte(`{"type":"tool_execution_end","toolName":"edit","isError":true}`)
+	okEv := []byte(`{"type":"tool_execution_end","toolName":"edit","isError":false}`)
+
+	for i := 0; i < 2; i++ {
+		if err := det.Observe(startEv); err != nil {
+			t.Fatal(err)
+		}
+		if err := det.Observe(failEv); err != nil {
+			t.Fatalf("unexpected early loop trigger at %d: %v", i, err)
+		}
+	}
+	if err := det.Observe(okEv); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		_ = det.Observe(startEv)
+		err := det.Observe(failEv)
+		if i < 2 && err != nil {
+			t.Fatalf("unexpected early trigger at %d: %v", i, err)
+		}
+		if i == 2 && (err == nil || !strings.Contains(err.Error(), "loop detected")) {
+			t.Fatalf("expected loop detected on 3rd identical failure, got %v", err)
+		}
+	}
+
+	needLine := []byte(`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Blocked.\nNEED_FILE: internal/auth.go — need interface definition"}]}}`)
+	if req := ExtractNeedFileRequest(needLine); !strings.HasPrefix(req, "NEED_FILE: internal/auth.go") {
+		t.Fatalf("expected NEED_FILE extraction, got %q", req)
+	}
+
+	if got := ClassifyFailureReason("worker idle timeout after 5m"); got != "timeout" {
+		t.Fatalf("classify timeout = %q", got)
+	}
+	if got := ClassifyFailureReason("undefined: fooBar"); got != "compile" {
+		t.Fatalf("classify compile = %q", got)
+	}
+}
+
+func TestSandboxAndSecretHygiene(t *testing.T) {
+	rawEnv := []string{
+		"PATH=/usr/bin:/bin",
+		"HOME=/tmp/home",
+		"GOPATH=/tmp/go",
+		"OPENAI_API_KEY=sk-test-allowed",
+		"DATABASE_URL=postgres://secret",
+		"AWS_SECRET_ACCESS_KEY=aws-secret",
+		"APP_SECRET=top-secret",
+		"DB_PASSWORD=hunter2",
+		"RANDOM_UNLISTED=drop-me",
+	}
+	clean := SanitizeWorkerEnv(rawEnv, []string{"r1"}, []string{"r2"})
+	joined := strings.Join(clean, "\n")
+	for _, want := range []string{"PATH=/usr/bin:/bin", "HOME=/tmp/home", "GOPATH=/tmp/go", "OPENAI_API_KEY=sk-test-allowed", "AGY_RULES_EXCLUDE=r1", "AGY_RULES_FORCE_INLINE=r2"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected sanitized env to contain %q, got:\n%s", want, joined)
+		}
+	}
+	for _, forbid := range []string{"DATABASE_URL", "AWS_SECRET_ACCESS_KEY", "APP_SECRET", "DB_PASSWORD", "RANDOM_UNLISTED"} {
+		if strings.Contains(joined, forbid) {
+			t.Fatalf("expected sanitized env to strip %q, got:\n%s", forbid, joined)
+		}
+	}
+
+	srcRoot := t.TempDir()
+	cmdPlain, err := WrapSandboxCmd(context.Background(), srcRoot, false, "echo", "hi")
+	if err != nil || filepath.Base(cmdPlain.Path) != "echo" {
+		t.Fatalf("expected plain echo command, got path=%q err=%v", cmdPlain.Path, err)
+	}
+	cmdSB, err := WrapSandboxCmd(context.Background(), srcRoot, true, "echo", "hi")
+	if err == nil && filepath.Base(cmdSB.Path) != "sandbox-exec" && filepath.Base(cmdSB.Path) != "bwrap" {
+		t.Fatalf("expected sandbox-exec or bwrap wrapper, got %q", cmdSB.Path)
+	}
+}
+
+type testMockWorkerAdapter struct {
+	name string
+}
+
+func (a *testMockWorkerAdapter) Name() string { return a.name }
+
+func (a *testMockWorkerAdapter) Run(ctx context.Context, req RunRequest) (RunResult, error) {
+	if req.OnProgress != nil {
+		req.OnProgress("mock:running")
+	}
+	return RunResult{
+		AssistantText: "STATUS: PASS\nFILES_MODIFIED: a.go\nCHECKS: ok\nBLOCKER: none",
+		Usage: UsageMetrics{
+			Input:     100,
+			Output:    50,
+			CacheRead: 80,
+			Cost:      0.0125,
+		},
+		Duration: 10 * time.Millisecond,
+	}, nil
+}
+
+func TestWorkerAdapterRegistry(t *testing.T) {
+	reg := NewRegistry()
+	reg.Register(&testMockWorkerAdapter{name: "mock-runner"})
+	var milestones []string
+	adapter, err := reg.Get("mock-runner")
+	if err != nil {
+		t.Fatalf("Get failed: %v", err)
+	}
+	res, err := adapter.Run(context.Background(), RunRequest{
+		TaskID: "t1",
+		Prompt: "hello",
+		OnProgress: func(m string) {
+			milestones = append(milestones, m)
+		},
+	})
+	if err != nil {
+		t.Fatalf("adapter.Run failed: %v", err)
+	}
+	if !strings.Contains(res.AssistantText, "STATUS: PASS") || res.Usage.Cost != 0.0125 || len(milestones) != 1 {
+		t.Fatalf("unexpected adapter result: %+v milestones=%v", res, milestones)
+	}
+	if _, err := reg.Get("nonexistent-adapter"); err == nil {
+		t.Fatalf("expected error for unknown adapter")
+	}
+}

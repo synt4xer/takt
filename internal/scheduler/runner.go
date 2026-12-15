@@ -1,0 +1,768 @@
+package scheduler
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/synt4xer/takt/internal/gate"
+	"github.com/synt4xer/takt/internal/plan"
+	"github.com/synt4xer/takt/internal/telemetry"
+	"github.com/synt4xer/takt/internal/ui"
+	"github.com/synt4xer/takt/internal/vcs"
+	"github.com/synt4xer/takt/internal/worker"
+)
+
+const maxErrorTailLines = 45
+
+// RunConfig holds execution options for the scheduler.
+type RunConfig struct {
+	PlanPath      string
+	ReviewPath    string
+	Concurrency   int
+	Timeout       time.Duration
+	IdleTimeout   time.Duration
+	TaskID        string
+	SkipWorker    bool
+	SkipFinal     bool
+	NoFinalChecks bool
+	Feedback      string
+	CommitMsg     string
+	MaxCost       float64
+	Sandbox       bool
+	Runner        string
+}
+
+// BuildRetryHandoffContext formats diff stat and patch tail for retry attempt >= 2.
+func BuildRetryHandoffContext(wtDir string, attempt int, errCategory string) string {
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("## Retry Handoff (Attempt %d)\n", attempt))
+	if errCategory != "" {
+		b.WriteString(fmt.Sprintf("- Classified Failure Category: `%s`\n", errCategory))
+	}
+	if statOut, err := vcs.GitOutput(wtDir, "diff", "--stat"); err == nil && strings.TrimSpace(statOut) != "" {
+		b.WriteString("- Current Worktree Diff Stat:\n```\n" + strings.TrimSpace(statOut) + "\n```\n")
+	}
+	if diffOut, err := vcs.GitOutput(wtDir, "diff", "-U1"); err == nil && strings.TrimSpace(diffOut) != "" {
+		b.WriteString("- Current Worktree Patch Tail:\n```diff\n" + gate.TrimTailLines(diffOut, 40) + "\n```\n")
+	}
+	return b.String()
+}
+
+// ExecuteTaskWithRetries runs a task up to plan.MaxAttempts with escalation, rate-limit backoff,
+// scope-expansion fast-fail, and the deterministic gate.
+func ExecuteTaskWithRetries(
+	parentCtx context.Context,
+	repoRoot string,
+	wtDir string,
+	p *plan.Plan,
+	t plan.Task,
+	cfg RunConfig,
+	feedback string,
+	planMu *sync.Mutex,
+	planPath string,
+	taskIdx int,
+	limiter *worker.RateLimiter,
+	tracker *ui.StatusTracker,
+	registry *worker.Registry,
+) ([]string, plan.Task, worker.UsageMetrics, error) {
+	var totalUsage worker.UsageMetrics
+	if cfg.SkipWorker || t.Status == plan.StatusGatePassed || t.Status == plan.StatusIntegrateFailed {
+		if !vcs.HasUncommittedWorktreeChanges(wtDir) && vcs.HasUnintegratedWorktreeCommit(repoRoot, t.ID) {
+			return nil, t, totalUsage, nil
+		}
+		changed, err := gate.RunDeterministicGate(parentCtx, wtDir, t, p.AuditorModel)
+		if err != nil {
+			t.LastError = gate.TrimTailLines(err.Error(), maxErrorTailLines)
+		}
+		return changed, t, totalUsage, err
+	}
+
+	env := worker.SanitizeWorkerEnv(os.Environ(), p.ExcludeRules, p.ForceInlineRules)
+
+	var lastErr error
+	var prevErrCategory string
+	rateLimitRetries := 0
+	for attempt := 1; attempt <= plan.MaxAttempts; attempt++ {
+		if err := parentCtx.Err(); err != nil {
+			return nil, t, totalUsage, err
+		}
+		t.Attempts++
+		thinking := plan.ResolveThinking(t.Thinking, attempt)
+		curErrCategory := worker.ClassifyFailureReason(t.LastError)
+		repeatedErr := attempt >= 2 && prevErrCategory != "" && curErrCategory != "" && prevErrCategory == curErrCategory
+		if t.LastError != "" {
+			prevErrCategory = curErrCategory
+		}
+		model := plan.ResolveModelForAttempt(p.Model, p.EscalationModel, t.Model, attempt, repeatedErr)
+
+		planMu.Lock()
+		p.Tasks[taskIdx].Attempts = t.Attempts
+		p.Tasks[taskIdx].LastError = t.LastError
+		_ = plan.SavePlan(planPath, p)
+		planMu.Unlock()
+
+		var retryCtx string
+		baselineDir := wtDir
+		if attempt >= 2 {
+			retryCtx = BuildRetryHandoffContext(wtDir, attempt, curErrCategory)
+			if strings.TrimSpace(repoRoot) != "" {
+				baselineDir = repoRoot
+			}
+		}
+		prompt, err := plan.BuildWorkerPromptWithBaseline(t, p.SharedContext, baselineDir, wtDir, feedback, retryCtx)
+		if err != nil {
+			lastErr = fmt.Errorf("build prompt: %w", err)
+			t.LastError = gate.TrimTailLines(lastErr.Error(), maxErrorTailLines)
+			continue
+		}
+
+		if limiter != nil {
+			limiter.WaitIfCoolingDown()
+			limiter.AcquireSlot()
+		}
+
+		taskTimeout, timeoutErr := plan.ResolveTaskTimeout(t.Timeout, cfg.Timeout)
+		if timeoutErr != nil {
+			if limiter != nil {
+				limiter.ReleaseSlot()
+			}
+			lastErr = timeoutErr
+			t.LastError = gate.TrimTailLines(lastErr.Error(), maxErrorTailLines)
+			break
+		}
+		runnerName := strings.TrimSpace(t.Runner)
+		if runnerName == "" {
+			runnerName = strings.TrimSpace(p.Runner)
+		}
+		if runnerName == "" {
+			runnerName = strings.TrimSpace(cfg.Runner)
+		}
+		if runnerName == "" {
+			runnerName = "pi"
+		}
+		fmt.Printf("[%s] attempt %d/%d (runner=%s, model=%s, thinking=%s)\n", t.ID, attempt, plan.MaxAttempts, runnerName, model, thinking)
+		tracker.MarkRunning(t.ID, attempt, thinking)
+		ctx, cancel := context.WithTimeout(parentCtx, taskTimeout)
+		var (
+			workerOut    string
+			attemptUsage worker.UsageMetrics
+			runErr       error
+		)
+		if strings.EqualFold(runnerName, "pi") {
+			workerOut, attemptUsage, runErr = worker.RunPiWorkerWithProgressSandbox(ctx, wtDir, repoRoot, model, thinking, prompt, env, t.ID, attempt, plan.MaxAttempts, cfg.IdleTimeout, cfg.Sandbox, func(milestone string) {
+				tracker.UpdateMilestone(t.ID, milestone)
+			})
+		} else {
+			workerOut, attemptUsage, runErr = runTaskWithAdapter(ctx, registry, runnerName, worker.RunRequest{
+				TaskID:   t.ID,
+				WorkDir:  wtDir,
+				Model:    model,
+				Thinking: thinking,
+				Prompt:   prompt,
+				LogPath:  filepath.Join(repoRoot, ".agents", "logs", fmt.Sprintf("%s.log", t.ID)),
+				Timeout:  taskTimeout,
+				Sandbox:  cfg.Sandbox,
+				OnProgress: func(milestone string) {
+					tracker.UpdateMilestone(t.ID, milestone)
+				},
+			})
+		}
+		cancel()
+		if limiter != nil {
+			limiter.ReleaseSlot()
+		}
+		totalUsage.Add(attemptUsage)
+
+		if runErr != nil {
+			if parentCtx.Err() != nil {
+				t.Attempts--
+				return nil, t, totalUsage, parentCtx.Err()
+			}
+			if worker.IsRateLimitError(workerOut, runErr) && rateLimitRetries < worker.MaxRateLimitRetries {
+				rateLimitRetries++
+				attempt--
+				t.Attempts--
+				backoff := worker.RateLimitBaseBackoff
+				if limiter != nil {
+					backoff = limiter.RecordRateLimit()
+				}
+				fmt.Printf("[%s] rate limit (429) detected; backing off %s before retry (%d/%d)\n", t.ID, backoff.Round(time.Millisecond), rateLimitRetries, worker.MaxRateLimitRetries)
+				select {
+				case <-parentCtx.Done():
+					return nil, t, totalUsage, parentCtx.Err()
+				case <-time.After(backoff):
+				}
+				continue
+			}
+			if errors.Is(runErr, worker.ErrScopeExpansion) {
+				lastErr = fmt.Errorf("%w: %s", worker.ErrScopeExpansion, gate.TrimTailLines(workerOut, maxErrorTailLines))
+				t.LastError = gate.TrimTailLines(lastErr.Error(), maxErrorTailLines)
+				break
+			}
+			lastErr = fmt.Errorf("pi invocation failed: %w\n%s", runErr, gate.TrimTailLines(workerOut, maxErrorTailLines))
+			t.LastError = gate.TrimTailLines(lastErr.Error(), maxErrorTailLines)
+			continue
+		}
+		if limiter != nil {
+			limiter.RecordSuccess()
+		}
+
+		changed, gateErr := gate.RunDeterministicGate(parentCtx, wtDir, t, p.AuditorModel)
+		if gateErr != nil {
+			if parentCtx.Err() != nil {
+				return nil, t, totalUsage, parentCtx.Err()
+			}
+			lastErr = gateErr
+			t.LastError = gate.TrimTailLines(gateErr.Error(), maxErrorTailLines)
+			if attempt < plan.MaxAttempts && strings.Contains(gateErr.Error(), "out-of-scope or forbidden files modified") {
+				if cleaned, cleanErr := vcs.CleanupOutOfScopeFiles(wtDir, t.WritableFiles); cleanErr == nil && len(cleaned) > 0 {
+					fmt.Printf("[%s] cleaned out-of-scope files before retry: %s\n", t.ID, strings.Join(cleaned, ", "))
+				}
+			}
+			continue
+		}
+
+		return changed, t, totalUsage, nil
+	}
+
+	return nil, t, totalUsage, lastErr
+}
+
+func runTaskWithAdapter(ctx context.Context, registry *worker.Registry, runnerName string, req worker.RunRequest) (string, worker.UsageMetrics, error) {
+	if registry == nil {
+		registry = worker.NewRegistry()
+	}
+	adapter, err := registry.Get(runnerName)
+	if err != nil {
+		return "", worker.UsageMetrics{}, err
+	}
+	res, runErr := adapter.Run(ctx, req)
+	out := res.AssistantText
+	if out == "" {
+		out = res.RawOutput
+	}
+	return out, res.Usage, runErr
+}
+
+// RunDAG executes all pending tasks in p using critical-path DAG scheduling, late worktree
+// materialization, asynchronous wave_checks, and cumulative cost guardrails.
+func RunDAG(
+	ctx context.Context,
+	repoRoot string,
+	cfg RunConfig,
+	p *plan.Plan,
+	feedbackText string,
+	statsByID map[string]telemetry.TaskExecStats,
+	tracker *ui.StatusTracker,
+	runID string,
+	registry *worker.Registry,
+) error {
+	fmt.Println("==> Running DAG scheduler")
+	var planMu sync.Mutex
+	var wtMu sync.Mutex
+	limiter := worker.NewRateLimiter(cfg.Concurrency)
+
+	type dagResult struct {
+		idx          int
+		wtDir        string
+		changedFiles []string
+		updatedTask  plan.Task
+		usage        worker.UsageMetrics
+		duration     time.Duration
+		err          error
+	}
+
+	doneCh := make(chan dagResult, len(p.Tasks))
+	running := make(map[int]bool)
+	checkedWaves := make(map[int]bool)
+	waveChanged := make(map[int][]string)
+	var waveCheckWg sync.WaitGroup
+	waveErrCh := make(chan string, len(p.Tasks)+1)
+	var dagErrors []string
+	var totalUsage worker.UsageMetrics
+	priorCost := telemetry.PlanPriorCost(p.Tasks)
+	var costErr error
+
+	waveDoneCount := make(map[int]int)
+	waveTotalCount := make(map[int]int)
+	for _, t := range p.Tasks {
+		waveTotalCount[t.Wave]++
+		if t.Status == plan.StatusDone {
+			waveDoneCount[t.Wave]++
+		}
+	}
+	for w, total := range waveTotalCount {
+		if waveDoneCount[w] == total {
+			checkedWaves[w] = true
+		}
+	}
+
+	onClean := func(id string) {
+		if runID != "" {
+			telemetry.ArchiveTaskLogs(repoRoot, runID, id)
+		}
+		telemetry.CleanTaskLogs(repoRoot, id)
+	}
+
+	for {
+		if costErr == nil {
+			costErr = telemetry.CheckCostGuardrail(priorCost+totalUsage.Cost, cfg.MaxCost)
+		}
+		if ctx.Err() == nil && costErr == nil {
+			schedTasks := plan.SynthesizeWaveDependencies(p.Tasks)
+			for i := range schedTasks {
+				schedTasks[i].Status = p.Tasks[i].Status
+			}
+			runningByID := make(map[string]bool, len(running))
+			for idx := range running {
+				runningByID[schedTasks[idx].ID] = true
+			}
+			ready := SelectReadyDAGTasks(schedTasks, runningByID, cfg.Concurrency, func(selected []plan.Task, cand plan.Task) bool {
+				return !plan.OverlapsAnyTask(cand, selected)
+			})
+			for _, idx := range ready {
+				if ctx.Err() != nil || len(running) >= cfg.Concurrency {
+					break
+				}
+				planMu.Lock()
+				taskSnapshot := p.Tasks[idx]
+				taskSnapshot.Status = plan.StatusInProgress
+				p.Tasks[idx] = taskSnapshot
+				_ = plan.SavePlan(cfg.PlanPath, p)
+				planMu.Unlock()
+
+				running[idx] = true
+				fmt.Printf("[START] %s (wave %d)\n", taskSnapshot.ID, taskSnapshot.Wave)
+				go func(taskIdx int, snap plan.Task) {
+					taskStart := time.Now()
+					if limiter != nil {
+						limiter.WaitIfCoolingDown()
+					}
+					copies := make([]string, 0, len(p.WorktreeCopies)+len(snap.WorktreeCopies))
+					copies = append(copies, p.WorktreeCopies...)
+					copies = append(copies, snap.WorktreeCopies...)
+
+					wtMu.Lock()
+					dir, prepErr := vcs.PrepareWorktree(repoRoot, vcs.WorktreeOptions{
+						TaskID:           snap.ID,
+						TaskStatus:       snap.Status,
+						NeedsNodeModules: plan.NeedsNodeModules(snap),
+						WorktreeCopies:   copies,
+						SetupCmd:         p.WorktreeSetupCmd,
+						SkipWorker:       cfg.SkipWorker,
+					})
+					wtMu.Unlock()
+					if prepErr != nil {
+						doneCh <- dagResult{
+							idx:         taskIdx,
+							updatedTask: snap,
+							duration:    time.Since(taskStart),
+							err:         fmt.Errorf("prepare worktree: %w", prepErr),
+						}
+						return
+					}
+					changed, updated, usage, execErr := ExecuteTaskWithRetries(
+						ctx,
+						repoRoot,
+						dir,
+						p,
+						snap,
+						cfg,
+						feedbackText,
+						&planMu,
+						cfg.PlanPath,
+						taskIdx,
+						limiter,
+						tracker,
+						registry,
+					)
+					doneCh <- dagResult{
+						idx:          taskIdx,
+						wtDir:        dir,
+						changedFiles: changed,
+						updatedTask:  updated,
+						usage:        usage,
+						duration:     time.Since(taskStart),
+						err:          execErr,
+					}
+				}(idx, taskSnapshot)
+			}
+		}
+
+		if len(running) == 0 {
+			break
+		}
+
+		res := <-doneCh
+		delete(running, res.idx)
+		totalUsage.Add(res.usage)
+
+		planMu.Lock()
+		p.Tasks[res.idx] = res.updatedTask
+		t := p.Tasks[res.idx]
+		statsByID[t.ID] = telemetry.TaskExecStats{Duration: res.duration, Usage: res.usage}
+		if ctx.Err() != nil {
+			planMu.Unlock()
+			continue
+		}
+		if res.err != nil {
+			p.Tasks[res.idx].Status = plan.StatusBlocked
+			p.Tasks[res.idx].LastError = gate.TrimTailLines(res.err.Error(), maxErrorTailLines)
+			telemetry.RecordTaskTelemetry(p, res.idx, res.duration, res.usage)
+			_ = plan.SavePlan(cfg.PlanPath, p)
+			updatedBlocked := p.Tasks[res.idx]
+			planMu.Unlock()
+			_ = telemetry.AppendRunLedger(repoRoot, runID, updatedBlocked, res.duration, res.usage)
+			telemetry.RecordTaskHistory(repoRoot, runID, updatedBlocked, res.duration, res.usage, res.err.Error())
+			tracker.MarkFinished(t.ID, plan.StatusBlocked)
+			dagErrors = append(dagErrors, fmt.Sprintf("%s: %v", t.ID, res.err))
+			continue
+		}
+		p.Tasks[res.idx].Status = plan.StatusGatePassed
+		p.Tasks[res.idx].LastError = ""
+		_ = plan.SavePlan(cfg.PlanPath, p)
+		planMu.Unlock()
+
+		var hash string
+		var intErr error
+		if err := plan.ValidateCommitMessage(t.CommitMessage); err != nil {
+			intErr = fmt.Errorf("invalid commit_message: %w", err)
+		} else {
+			hash, intErr = vcs.IntegrateWorktree(repoRoot, res.wtDir, t.ID, t.CommitMessage, res.changedFiles, onClean)
+		}
+		if intErr != nil {
+			planMu.Lock()
+			p.Tasks[res.idx].Status = plan.StatusIntegrateFailed
+			p.Tasks[res.idx].LastError = gate.TrimTailLines(intErr.Error(), maxErrorTailLines)
+			telemetry.RecordTaskTelemetry(p, res.idx, res.duration, res.usage)
+			_ = plan.SavePlan(cfg.PlanPath, p)
+			updatedIntFailed := p.Tasks[res.idx]
+			planMu.Unlock()
+			_ = telemetry.AppendRunLedger(repoRoot, runID, updatedIntFailed, res.duration, res.usage)
+			tracker.MarkFinished(t.ID, plan.StatusIntegrateFailed)
+			dagErrors = append(dagErrors, fmt.Sprintf("%s integrate: %v", t.ID, intErr))
+			continue
+		}
+
+		planMu.Lock()
+		p.Tasks[res.idx].Status = plan.StatusDone
+		p.Tasks[res.idx].CommitHash = hash
+		p.Tasks[res.idx].LastError = ""
+		telemetry.RecordTaskTelemetry(p, res.idx, res.duration, res.usage)
+		statsByID[t.ID] = telemetry.TaskExecStats{Duration: res.duration, Usage: res.usage, CommitHash: hash}
+		if err := plan.SavePlan(cfg.PlanPath, p); err != nil {
+			planMu.Unlock()
+			return err
+		}
+		updatedDoneTask := p.Tasks[res.idx]
+		planMu.Unlock()
+		_ = telemetry.AppendRunLedger(repoRoot, runID, updatedDoneTask, res.duration, res.usage)
+		telemetry.RecordTaskHistory(repoRoot, runID, updatedDoneTask, res.duration, res.usage, "")
+		tracker.MarkFinished(t.ID, plan.StatusDone)
+
+		if err := telemetry.AppendReviewEntry(cfg.ReviewPath, updatedDoneTask, t.CommitMessage, hash, res.changedFiles, res.usage); err != nil {
+			return err
+		}
+		if s := res.usage.Summary(); s != "" {
+			fmt.Printf("[DONE] %s (%s) [%s]\n", t.ID, hash, s)
+		} else {
+			fmt.Printf("[DONE] %s (%s)\n", t.ID, hash)
+		}
+
+		waveChanged[t.Wave] = append(waveChanged[t.Wave], res.changedFiles...)
+
+		if len(p.WaveChecks) > 0 && !checkedWaves[t.Wave] && plan.IsWaveComplete(p.Tasks, t.Wave) {
+			checkedWaves[t.Wave] = true
+			var waveTasks []plan.Task
+			for _, candidate := range p.Tasks {
+				if candidate.Wave == t.Wave {
+					waveTasks = append(waveTasks, candidate)
+				}
+			}
+			changedSnap := append([]string(nil), waveChanged[t.Wave]...)
+			waveNum := t.Wave
+			waveMarker := vcs.CurrentHead(repoRoot)
+			waveCheckWg.Add(1)
+			go func() {
+				defer waveCheckWg.Done()
+				if err := gate.RunWaveChecks(ctx, repoRoot, waveNum, p.WaveChecks, waveTasks, changedSnap); err != nil {
+					if waveMarker != "" {
+						waveErrCh <- fmt.Sprintf("%v (bisect marker HEAD=%s)", err, waveMarker)
+					} else {
+						waveErrCh <- err.Error()
+					}
+				}
+			}()
+		}
+	}
+
+	waveCheckWg.Wait()
+	close(waveErrCh)
+	for wErr := range waveErrCh {
+		dagErrors = append(dagErrors, wErr)
+	}
+
+	if err := ctx.Err(); err != nil {
+		plan.ResetInProgressTasks(cfg.PlanPath, p, &planMu)
+		fmt.Fprintf(os.Stderr, "\n[SHUTDOWN] Interrupted; reset IN_PROGRESS tasks to TODO in %s\n", cfg.PlanPath)
+		return fmt.Errorf("interrupted: %w", err)
+	}
+
+	if s := totalUsage.Summary(); s != "" {
+		fmt.Printf("==> DAG batch telemetry: %s\n", s)
+	}
+
+	if len(dagErrors) > 0 {
+		return fmt.Errorf("DAG execution failed:\n%s", strings.Join(dagErrors, "\n"))
+	}
+	if costErr != nil {
+		return costErr
+	}
+	for _, t := range p.Tasks {
+		if t.Status != plan.StatusDone {
+			return fmt.Errorf("DAG execution incomplete: task %s has status %s (check upstream dependencies)", t.ID, t.Status)
+		}
+	}
+	return nil
+}
+
+// RunSingleTask executes and integrates a single targeted task ID (cfg.TaskID).
+func RunSingleTask(
+	ctx context.Context,
+	repoRoot string,
+	cfg RunConfig,
+	p *plan.Plan,
+	feedbackText string,
+	statsByID map[string]telemetry.TaskExecStats,
+	tracker *ui.StatusTracker,
+	runID string,
+	registry *worker.Registry,
+) error {
+	waves, err := plan.SelectWaves(p.Tasks, cfg.TaskID)
+	if err != nil {
+		return err
+	}
+
+	var planMu sync.Mutex
+	limiter := worker.NewRateLimiter(cfg.Concurrency)
+	cumulativeCost := telemetry.PlanPriorCost(p.Tasks)
+	onClean := func(id string) {
+		if runID != "" {
+			telemetry.ArchiveTaskLogs(repoRoot, runID, id)
+		}
+		telemetry.CleanTaskLogs(repoRoot, id)
+	}
+
+	for _, waveNum := range waves.Order {
+		if err := ctx.Err(); err != nil {
+			plan.ResetInProgressTasks(cfg.PlanPath, p, &planMu)
+			fmt.Fprintf(os.Stderr, "\n[SHUTDOWN] Interrupted; reset IN_PROGRESS tasks to TODO in %s\n", cfg.PlanPath)
+			return fmt.Errorf("interrupted: %w", err)
+		}
+		if err := telemetry.CheckCostGuardrail(cumulativeCost, cfg.MaxCost); err != nil {
+			return err
+		}
+
+		indices := waves.ByWave[waveNum]
+		waveTasks := make([]plan.Task, len(indices))
+		for i, idx := range indices {
+			waveTasks[i] = p.Tasks[idx]
+		}
+		if err := plan.AssertDisjointWritableFiles(waveTasks); err != nil {
+			return fmt.Errorf("wave %d: %w", waveNum, err)
+		}
+
+		fmt.Printf("==> Wave %d (%d task(s))\n", waveNum, len(indices))
+
+		worktreeDirs := make(map[string]string, len(indices))
+		for _, idx := range indices {
+			t := p.Tasks[idx]
+			copies := make([]string, 0, len(p.WorktreeCopies)+len(t.WorktreeCopies))
+			copies = append(copies, p.WorktreeCopies...)
+			copies = append(copies, t.WorktreeCopies...)
+			wtDir, err := vcs.PrepareWorktree(repoRoot, vcs.WorktreeOptions{
+				TaskID:           t.ID,
+				TaskStatus:       t.Status,
+				NeedsNodeModules: plan.NeedsNodeModules(t),
+				WorktreeCopies:   copies,
+				SetupCmd:         p.WorktreeSetupCmd,
+				SkipWorker:       cfg.SkipWorker,
+			})
+			if err != nil {
+				return fmt.Errorf("prepare worktree %s: %w", t.ID, err)
+			}
+			worktreeDirs[t.ID] = wtDir
+		}
+
+		type workerResult struct {
+			idx          int
+			changedFiles []string
+			usage        worker.UsageMetrics
+			duration     time.Duration
+			err          error
+		}
+
+		sem := make(chan struct{}, cfg.Concurrency)
+		var wg sync.WaitGroup
+		results := make([]workerResult, len(indices))
+
+		for i, idx := range indices {
+			if ctx.Err() != nil {
+				break
+			}
+			wg.Add(1)
+			go func(pos, taskIdx int) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+
+				planMu.Lock()
+				taskSnapshot := p.Tasks[taskIdx]
+				taskSnapshot.Status = plan.StatusInProgress
+				p.Tasks[taskIdx] = taskSnapshot
+				_ = plan.SavePlan(cfg.PlanPath, p)
+				planMu.Unlock()
+
+				wtDir := worktreeDirs[taskSnapshot.ID]
+				taskStart := time.Now()
+				changed, updatedTask, usage, execErr := ExecuteTaskWithRetries(
+					ctx,
+					repoRoot,
+					wtDir,
+					p,
+					taskSnapshot,
+					cfg,
+					feedbackText,
+					&planMu,
+					cfg.PlanPath,
+					taskIdx,
+					limiter,
+					tracker,
+					registry,
+				)
+				results[pos] = workerResult{
+					idx:          taskIdx,
+					changedFiles: changed,
+					usage:        usage,
+					duration:     time.Since(taskStart),
+					err:          execErr,
+				}
+				planMu.Lock()
+				p.Tasks[taskIdx] = updatedTask
+				_ = plan.SavePlan(cfg.PlanPath, p)
+				planMu.Unlock()
+			}(i, idx)
+		}
+		wg.Wait()
+
+		if err := ctx.Err(); err != nil {
+			for _, res := range results {
+				if res.duration > 0 || res.usage.HasData() {
+					t := p.Tasks[res.idx]
+					statsByID[t.ID] = telemetry.TaskExecStats{Duration: res.duration, Usage: res.usage}
+				}
+			}
+			plan.ResetInProgressTasks(cfg.PlanPath, p, &planMu)
+			fmt.Fprintf(os.Stderr, "\n[SHUTDOWN] Interrupted; reset IN_PROGRESS tasks to TODO in %s\n", cfg.PlanPath)
+			return fmt.Errorf("interrupted: %w", err)
+		}
+
+		var waveErrors []string
+		var waveUsage worker.UsageMetrics
+		var waveChanged []string
+		for _, res := range results {
+			waveUsage.Add(res.usage)
+			waveChanged = append(waveChanged, res.changedFiles...)
+			t := p.Tasks[res.idx]
+			statsByID[t.ID] = telemetry.TaskExecStats{Duration: res.duration, Usage: res.usage}
+			if res.err != nil {
+				p.Tasks[res.idx].Status = plan.StatusBlocked
+				p.Tasks[res.idx].LastError = gate.TrimTailLines(res.err.Error(), maxErrorTailLines)
+				telemetry.RecordTaskTelemetry(p, res.idx, res.duration, res.usage)
+				if err := plan.SavePlan(cfg.PlanPath, p); err != nil {
+					return err
+				}
+				_ = telemetry.AppendRunLedger(repoRoot, runID, p.Tasks[res.idx], res.duration, res.usage)
+				tracker.MarkFinished(t.ID, plan.StatusBlocked)
+				waveErrors = append(waveErrors, fmt.Sprintf("%s: %v", t.ID, res.err))
+				continue
+			}
+
+			planMu.Lock()
+			p.Tasks[res.idx].Status = plan.StatusGatePassed
+			p.Tasks[res.idx].LastError = ""
+			if err := plan.SavePlan(cfg.PlanPath, p); err != nil {
+				planMu.Unlock()
+				return err
+			}
+			planMu.Unlock()
+
+			commitMsg := t.CommitMessage
+			if cfg.TaskID != "" && cfg.CommitMsg != "" {
+				commitMsg = cfg.CommitMsg
+			}
+			var hash string
+			var intErr error
+			if err := plan.ValidateCommitMessage(commitMsg); err != nil {
+				intErr = fmt.Errorf("invalid commit_message: %w", err)
+			} else {
+				hash, intErr = vcs.IntegrateWorktree(repoRoot, worktreeDirs[t.ID], t.ID, commitMsg, res.changedFiles, onClean)
+			}
+			if intErr != nil {
+				p.Tasks[res.idx].Status = plan.StatusIntegrateFailed
+				p.Tasks[res.idx].LastError = gate.TrimTailLines(intErr.Error(), maxErrorTailLines)
+				telemetry.RecordTaskTelemetry(p, res.idx, res.duration, res.usage)
+				if err := plan.SavePlan(cfg.PlanPath, p); err != nil {
+					return err
+				}
+				_ = telemetry.AppendRunLedger(repoRoot, runID, p.Tasks[res.idx], res.duration, res.usage)
+				tracker.MarkFinished(t.ID, plan.StatusIntegrateFailed)
+				waveErrors = append(waveErrors, fmt.Sprintf("%s integrate: %v", t.ID, intErr))
+				continue
+			}
+
+			p.Tasks[res.idx].Status = plan.StatusDone
+			p.Tasks[res.idx].CommitHash = hash
+			p.Tasks[res.idx].LastError = ""
+			telemetry.RecordTaskTelemetry(p, res.idx, res.duration, res.usage)
+			statsByID[t.ID] = telemetry.TaskExecStats{Duration: res.duration, Usage: res.usage, CommitHash: hash}
+			if err := plan.SavePlan(cfg.PlanPath, p); err != nil {
+				return err
+			}
+			_ = telemetry.AppendRunLedger(repoRoot, runID, p.Tasks[res.idx], res.duration, res.usage)
+			tracker.MarkFinished(t.ID, plan.StatusDone)
+			if err := telemetry.AppendReviewEntry(cfg.ReviewPath, p.Tasks[res.idx], commitMsg, hash, res.changedFiles, res.usage); err != nil {
+				return err
+			}
+			if s := res.usage.Summary(); s != "" {
+				fmt.Printf("[DONE] %s (%s) [%s]\n", t.ID, hash, s)
+			} else {
+				fmt.Printf("[DONE] %s (%s)\n", t.ID, hash)
+			}
+		}
+
+		cumulativeCost += waveUsage.Cost
+		if s := waveUsage.Summary(); s != "" {
+			fmt.Printf("==> Wave %d telemetry: %s\n", waveNum, s)
+		}
+
+		if len(waveErrors) > 0 {
+			return fmt.Errorf("wave %d failed:\n%s", waveNum, strings.Join(waveErrors, "\n"))
+		}
+		if err := telemetry.CheckCostGuardrail(cumulativeCost, cfg.MaxCost); err != nil {
+			return err
+		}
+
+		if err := gate.RunWaveChecks(ctx, repoRoot, waveNum, p.WaveChecks, waveTasks, waveChanged); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}

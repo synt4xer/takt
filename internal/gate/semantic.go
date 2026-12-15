@@ -1,0 +1,349 @@
+package gate
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/synt4xer/takt/internal/plan"
+	"github.com/synt4xer/takt/internal/vcs"
+	"github.com/synt4xer/takt/internal/verifier"
+)
+
+const maxErrorTailLines = 45
+
+var (
+	addedGoTopFuncRegex = regexp.MustCompile(`^\+func\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[|\()`)
+	addedGoMethodRegex  = regexp.MustCompile(`^\+func\s+\([^)]+\)\s+([a-z_][A-Za-z0-9_]*)\s*\(`)
+)
+
+// ConfigureProcessGroup places cmd in its own process group so timeouts kill child trees cleanly.
+func ConfigureProcessGroup(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
+	cmd.WaitDelay = 2 * time.Second
+}
+
+// RunShellCommand executes command via `sh -c` in dir with optional env.
+func RunShellCommand(ctx context.Context, dir, command string, env []string) (string, error) {
+	cmd := exec.CommandContext(ctx, "sh", "-c", command)
+	cmd.Dir = dir
+	if env != nil {
+		cmd.Env = env
+	}
+	ConfigureProcessGroup(cmd)
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+// TrimTailLines returns at most the last maxLines lines of s.
+func TrimTailLines(s string, maxLines int) string {
+	s = strings.TrimSpace(s)
+	if s == "" || maxLines <= 0 {
+		return s
+	}
+	lines := strings.Split(s, "\n")
+	if len(lines) <= maxLines {
+		return s
+	}
+	return strings.Join(lines[len(lines)-maxLines:], "\n")
+}
+
+// RunDeterministicGate inspects worktree changes, runs gofmt, semantic diff checks,
+// targeted_checks, and optional cross-model audit.
+func RunDeterministicGate(ctx context.Context, wtDir string, t plan.Task, auditorModel string) ([]string, error) {
+	changed, deleted, err := vcs.InspectWorktreeChanges(wtDir, t.WritableFiles)
+	if err != nil {
+		return nil, err
+	}
+
+	var goFiles []string
+	for _, f := range changed {
+		if deleted[f] {
+			continue
+		}
+		if strings.HasSuffix(f, ".go") {
+			goFiles = append(goFiles, f)
+		}
+	}
+	if len(goFiles) > 0 {
+		args := append([]string{"-w"}, goFiles...)
+		cmd := exec.Command("gofmt", args...)
+		cmd.Dir = wtDir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return nil, fmt.Errorf("gofmt failed: %w\n%s", err, TrimTailLines(string(out), maxErrorTailLines))
+		}
+	}
+
+	if err := VerifyGoDiffSemantics(wtDir, t, changed, deleted); err != nil {
+		return nil, err
+	}
+
+	for _, checkCmd := range t.TargetedChecks {
+		if strings.TrimSpace(checkCmd) == "" {
+			continue
+		}
+		out, err := RunShellCommand(ctx, wtDir, checkCmd, nil)
+		if err != nil {
+			return nil, fmt.Errorf("targeted_check %q failed: %w\n%s", checkCmd, err, TrimTailLines(out, maxErrorTailLines))
+		}
+		if !t.NonTestable && IsGoTestCommand(checkCmd) && strings.Contains(out, "[no tests to run]") {
+			return nil, fmt.Errorf("targeted_check %q produced [no tests to run] (dummy or unmatched test pattern)", checkCmd)
+		}
+	}
+
+	if strings.TrimSpace(auditorModel) != "" {
+		if err := verifier.RunCrossModelAudit(ctx, wtDir, auditorModel, t.Requirements, t.AcceptanceCriteria); err != nil {
+			return nil, err
+		}
+	}
+
+	return changed, nil
+}
+
+// ShouldSkipWaveChecks reports whether waveChecks can be skipped for waveTasks/waveChangedFiles.
+func ShouldSkipWaveChecks(waveChecks []string, waveTasks []plan.Task, waveChangedFiles []string) (bool, string) {
+	var nonEmptyChecks []string
+	for _, c := range waveChecks {
+		if trimmed := strings.TrimSpace(c); trimmed != "" {
+			nonEmptyChecks = append(nonEmptyChecks, trimmed)
+		}
+	}
+	if len(nonEmptyChecks) == 0 {
+		return true, ""
+	}
+	if len(waveChangedFiles) > 0 {
+		allNonCode := true
+		for _, f := range waveChangedFiles {
+			if !vcs.IsNonCodeFile(f) {
+				allNonCode = false
+				break
+			}
+		}
+		if allNonCode {
+			return true, "all modified files in wave are non-code"
+		}
+	}
+	if len(waveTasks) == 1 {
+		covered := make(map[string]bool, len(waveTasks[0].TargetedChecks))
+		for _, tc := range waveTasks[0].TargetedChecks {
+			if trimmed := strings.TrimSpace(tc); trimmed != "" {
+				covered[trimmed] = true
+			}
+		}
+		allCovered := true
+		for _, wc := range nonEmptyChecks {
+			if !covered[wc] {
+				allCovered = false
+				break
+			}
+		}
+		if allCovered {
+			return true, "already covered by single-task targeted_checks"
+		}
+	}
+	return false, ""
+}
+
+// RunWaveChecks executes wave-level checks in repoRoot unless skipped.
+func RunWaveChecks(ctx context.Context, repoRoot string, waveNum int, checks []string, waveTasks []plan.Task, waveChangedFiles []string) error {
+	if len(checks) == 0 {
+		return nil
+	}
+	if skip, reason := ShouldSkipWaveChecks(checks, waveTasks, waveChangedFiles); skip {
+		if reason != "" {
+			fmt.Printf("==> Skipping wave_checks (wave %d: %s)\n", waveNum, reason)
+		}
+		return nil
+	}
+	fmt.Printf("==> Running wave_checks (wave %d)\n", waveNum)
+	for _, cmdStr := range checks {
+		if strings.TrimSpace(cmdStr) == "" {
+			continue
+		}
+		fmt.Printf("  $ %s\n", cmdStr)
+		if out, err := RunShellCommand(ctx, repoRoot, cmdStr, nil); err != nil {
+			return fmt.Errorf("wave_check %q (wave %d) failed: %w\n%s", cmdStr, waveNum, err, TrimTailLines(out, maxErrorTailLines))
+		}
+	}
+	return nil
+}
+
+// VerifyGoDiffSemantics checks for untested behavioral Go changes and unreferenced newly added symbols.
+func VerifyGoDiffSemantics(wtDir string, t plan.Task, changed []string, deleted map[string]bool) error {
+	if _, err := os.Stat(filepath.Join(wtDir, "go.mod")); err != nil {
+		return nil
+	}
+	var nonTestGo []string
+	hasTestGoChange := false
+	for _, f := range changed {
+		if deleted[f] {
+			continue
+		}
+		if strings.HasSuffix(f, "_test.go") {
+			hasTestGoChange = true
+			continue
+		}
+		if strings.HasSuffix(f, ".go") {
+			nonTestGo = append(nonTestGo, f)
+		}
+	}
+	if len(nonTestGo) == 0 {
+		return nil
+	}
+
+	diffLines, addedCodeLines, err := collectGoAddedDiffLines(wtDir, nonTestGo)
+	if err != nil {
+		return nil
+	}
+
+	if !t.NonTestable && !hasTestGoChange && allowsTestFile(t.WritableFiles, "_test.go") {
+		if addedCodeLines >= 5 || hasAddedFuncDecl(diffLines) {
+			return errors.New(`behavioral Go changes require new or updated *_test.go tests (set "non_testable": true if untestable)`)
+		}
+	}
+
+	addedFuncs := extractAddedGoFuncNames(diffLines)
+	if len(addedFuncs) > 0 {
+		allGoContent, err := readAllRepoGoFiles(wtDir)
+		if err == nil {
+			var unreferenced []string
+			for _, fn := range addedFuncs {
+				re := regexp.MustCompile(`\b` + regexp.QuoteMeta(fn) + `\b`)
+				if len(re.FindAllStringIndex(allGoContent, 2)) <= 1 {
+					unreferenced = append(unreferenced, fn)
+				}
+			}
+			if len(unreferenced) > 0 {
+				return fmt.Errorf("unreferenced newly added Go symbol(s) in diff: %s", strings.Join(unreferenced, ", "))
+			}
+		}
+	}
+	return nil
+}
+
+func allowsTestFile(allowlist []string, suffix string) bool {
+	for _, raw := range allowlist {
+		entry := vcs.NormalizeAllowlistEntry(raw)
+		if entry == "" {
+			continue
+		}
+		if strings.HasSuffix(entry, "/") || strings.HasSuffix(entry, suffix) || strings.Contains(entry, "*") {
+			return true
+		}
+	}
+	return false
+}
+
+func collectGoAddedDiffLines(wtDir string, files []string) ([]string, int, error) {
+	var tracked []string
+	var untracked []string
+	for _, f := range files {
+		if err := vcs.GitRun(wtDir, "ls-files", "--error-unmatch", f); err == nil {
+			tracked = append(tracked, f)
+		} else {
+			untracked = append(untracked, f)
+		}
+	}
+
+	var lines []string
+	addedCode := 0
+	if len(tracked) > 0 {
+		args := append([]string{"diff", "-U0", "HEAD", "--"}, tracked...)
+		if out, err := vcs.GitOutput(wtDir, args...); err == nil {
+			for _, ln := range strings.Split(out, "\n") {
+				if strings.HasPrefix(ln, "+++") || !strings.HasPrefix(ln, "+") {
+					continue
+				}
+				lines = append(lines, ln)
+				trimmed := strings.TrimSpace(strings.TrimPrefix(ln, "+"))
+				if trimmed != "" && !strings.HasPrefix(trimmed, "//") {
+					addedCode++
+				}
+			}
+		}
+	}
+	for _, f := range untracked {
+		data, err := os.ReadFile(filepath.Join(wtDir, filepath.FromSlash(f)))
+		if err != nil {
+			continue
+		}
+		for _, ln := range strings.Split(string(data), "\n") {
+			lines = append(lines, "+"+ln)
+			trimmed := strings.TrimSpace(ln)
+			if trimmed != "" && !strings.HasPrefix(trimmed, "//") {
+				addedCode++
+			}
+		}
+	}
+	return lines, addedCode, nil
+}
+
+func hasAddedFuncDecl(diffLines []string) bool {
+	for _, ln := range diffLines {
+		if addedGoTopFuncRegex.MatchString(ln) || addedGoMethodRegex.MatchString(ln) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractAddedGoFuncNames(diffLines []string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, ln := range diffLines {
+		name := ""
+		if m := addedGoTopFuncRegex.FindStringSubmatch(ln); len(m) > 1 {
+			name = m[1]
+		} else if m := addedGoMethodRegex.FindStringSubmatch(ln); len(m) > 1 {
+			name = m[1]
+		}
+		if name == "" || name == "init" || name == "main" {
+			continue
+		}
+		if strings.HasPrefix(name, "Test") || strings.HasPrefix(name, "Benchmark") || strings.HasPrefix(name, "Example") || strings.HasPrefix(name, "Fuzz") {
+			continue
+		}
+		if !seen[name] {
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+func readAllRepoGoFiles(wtDir string) (string, error) {
+	var b strings.Builder
+	err := filepath.WalkDir(wtDir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			name := d.Name()
+			if name == ".git" || name == ".worktrees" || name == "node_modules" || name == "vendor" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasSuffix(d.Name(), ".go") {
+			if data, readErr := os.ReadFile(p); readErr == nil {
+				b.Write(data)
+				b.WriteByte('\n')
+			}
+		}
+		return nil
+	})
+	return b.String(), err
+}

@@ -1,0 +1,650 @@
+package plan
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+	"unicode/utf8"
+)
+
+func TestValidateBranchName(t *testing.T) {
+	valid := []string{
+		"feat/user-auth",
+		"fix/cache-race",
+		"refactor/router-cleanup",
+		"docs/api-overview",
+		"test/worker-gate",
+		"chore/lint-config",
+	}
+	for _, b := range valid {
+		if err := ValidateBranchName(b); err != nil {
+			t.Errorf("ValidateBranchName(%q) unexpected error: %v", b, err)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"main",
+		"feature/user-auth",
+		"feat/User_Auth",
+		"feat/auth-plan",
+		"feat/phase-one",
+		"fix/p0-crash",
+		"fix/p1-bug",
+		"fix/p2-cleanup",
+		"refactor/batch-job",
+		"feat/sprint-two",
+		"feat/wave-1",
+		"feat/step-two",
+	}
+	for _, b := range invalid {
+		if err := ValidateBranchName(b); err == nil {
+			t.Errorf("ValidateBranchName(%q) expected error, got nil", b)
+		}
+	}
+}
+
+func TestValidateCommitMessage(t *testing.T) {
+	valid := []string{
+		"feat(auth): add jwt token parser",
+		"fix: handle empty payload safely",
+		"refactor(core): extract worker runner",
+	}
+	for _, m := range valid {
+		if err := ValidateCommitMessage(m); err != nil {
+			t.Errorf("ValidateCommitMessage(%q) unexpected error: %v", m, err)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"   ",
+		"feat: implement plan parser",
+		"fix: phase 2 cleanup",
+		"fix: resolve p0 issue",
+		"fix: p1 regression",
+		"chore: p2 polish",
+		"feat: batch processing",
+		"chore: sprint cleanup",
+		"feat: wave execution",
+		"fix: step handler",
+	}
+	for _, m := range invalid {
+		if err := ValidateCommitMessage(m); err == nil {
+			t.Errorf("ValidateCommitMessage(%q) expected error, got nil", m)
+		}
+	}
+}
+
+func TestAssertDisjointWritableFiles(t *testing.T) {
+	okTasks := []Task{
+		{ID: "t1", WritableFiles: []string{"internal/a.go", "internal/a_test.go"}},
+		{ID: "t2", WritableFiles: []string{"internal/b.go", "web/app.ts"}},
+	}
+	if err := AssertDisjointWritableFiles(okTasks); err != nil {
+		t.Fatalf("expected disjoint tasks to pass, got: %v", err)
+	}
+
+	overlapExact := []Task{
+		{ID: "t1", WritableFiles: []string{"internal/a.go"}},
+		{ID: "t2", WritableFiles: []string{"./internal/a.go"}},
+	}
+	if err := AssertDisjointWritableFiles(overlapExact); err == nil {
+		t.Fatal("expected overlap error for normalized duplicate file, got nil")
+	}
+
+	overlapDir := []Task{
+		{ID: "t1", WritableFiles: []string{"web/components/"}},
+		{ID: "t2", WritableFiles: []string{"web/components/Button.tsx"}},
+	}
+	if err := AssertDisjointWritableFiles(overlapDir); err == nil {
+		t.Fatal("expected overlap error for overlapping directory/file, got nil")
+	}
+}
+
+func TestResolveThinking(t *testing.T) {
+	cases := []struct {
+		base    string
+		attempt int
+		want    string
+	}{
+		{"low", 1, "low"},
+		{"", 1, "low"},
+		{"low", 2, "medium"},
+		{"low", 3, "high"},
+		{"medium", 1, "medium"},
+		{"medium", 2, "medium"},
+		{"medium", 3, "high"},
+		{"high", 1, "high"},
+	}
+	for _, tc := range cases {
+		if got := ResolveThinking(tc.base, tc.attempt); got != tc.want {
+			t.Errorf("ResolveThinking(%q, %d) = %q, want %q", tc.base, tc.attempt, got, tc.want)
+		}
+	}
+}
+
+func TestNeedsNodeModules(t *testing.T) {
+	cases := []struct {
+		name string
+		task Task
+		want bool
+	}{
+		{name: "explicit flag", task: Task{NeedsNodeModules: true}, want: true},
+		{name: "writable under web/", task: Task{WritableFiles: []string{"web/src/index.ts"}}, want: true},
+		{name: "check uses pnpm", task: Task{TargetedChecks: []string{"pnpm test"}}, want: true},
+		{name: "check uses npm", task: Task{TargetedChecks: []string{"npm run build"}}, want: true},
+		{name: "check uses playwright", task: Task{TargetedChecks: []string{"npx playwright test"}}, want: true},
+		{name: "go only task", task: Task{WritableFiles: []string{"cmd/server/main.go"}, TargetedChecks: []string{"go test ./..."}}, want: false},
+	}
+	for _, tc := range cases {
+		if got := NeedsNodeModules(tc.task); got != tc.want {
+			t.Errorf("%s: NeedsNodeModules() = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestBuildWorkerPromptStaticPrefixStability(t *testing.T) {
+	tmp := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmp, "b.go"), []byte("package b\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "a.go"), []byte("package a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	t1 := Task{
+		ID:                 "task-1",
+		Title:              "First task",
+		WritableFiles:      []string{"a.go"},
+		ContextFiles:       []string{"b.go", "a.go"},
+		Requirements:       []string{"Do A"},
+		AcceptanceCriteria: []string{"A works"},
+		TargetedChecks:     []string{"go test ./..."},
+	}
+	t2 := Task{
+		ID:                 "task-2",
+		Title:              "Second task",
+		WritableFiles:      []string{"b.go"},
+		ContextFiles:       []string{"a.go"},
+		Requirements:       []string{"Do B"},
+		AcceptanceCriteria: []string{"B works"},
+		TargetedChecks:     []string{"go vet ./..."},
+		LastError:          "previous failure line 1\nprevious failure line 2",
+	}
+
+	p1, err := BuildWorkerPrompt(t1, nil, tmp, "")
+	if err != nil {
+		t.Fatalf("BuildWorkerPrompt(t1) error: %v", err)
+	}
+	p2, err := BuildWorkerPrompt(t2, nil, tmp, "audit finding")
+	if err != nil {
+		t.Fatalf("BuildWorkerPrompt(t2) error: %v", err)
+	}
+
+	const marker = "## Task Identity"
+	i1 := strings.Index(p1, marker)
+	i2 := strings.Index(p2, marker)
+	if i1 <= 0 || i2 <= 0 {
+		t.Fatalf("expected %q marker in both prompts (i1=%d, i2=%d)", marker, i1, i2)
+	}
+	if p1[:i1] != p2[:i2] {
+		t.Fatal("static prompt prefix differs between tasks")
+	}
+
+	idxA := strings.Index(p1, "### Context File: a.go")
+	idxB := strings.Index(p1, "### Context File: b.go")
+	if idxA < 0 || idxB < 0 || idxA > idxB {
+		t.Fatalf("expected context files sorted alphabetically (a.go=%d, b.go=%d)", idxA, idxB)
+	}
+
+	if !strings.Contains(p2, "## Previous Attempt Error") || !strings.Contains(p2, "## Audit Feedback") {
+		t.Fatal("expected error and feedback sections at bottom of p2")
+	}
+}
+
+func TestPlanSchemaRoundTripAndValidJSON(t *testing.T) {
+	schemaBytes, err := os.ReadFile(filepath.Join("..", "..", "plan.schema.json"))
+	if err != nil {
+		t.Fatalf("read plan.schema.json: %v", err)
+	}
+	if !json.Valid(schemaBytes) {
+		t.Fatal("plan.schema.json is not valid JSON")
+	}
+
+	const schemaRef = "https://local.agents/schemas/takt-plan.schema.json"
+	tmpDir := t.TempDir()
+	planPath := filepath.Join(tmpDir, "PLAN.json")
+	initial := `{
+  "$schema": "` + schemaRef + `",
+  "feature_branch": "feat/schema-check",
+  "tasks": [
+    {
+      "id": "t1",
+      "wave": 1,
+      "title": "Sample task",
+      "status": "TODO",
+      "attempts": 0,
+      "commit_message": "feat: add sample task",
+      "writable_files": ["a.go"],
+      "requirements": ["Do A"],
+      "acceptance_criteria": ["A passes"],
+      "targeted_checks": ["go test ./..."]
+    }
+  ]
+}
+`
+	if err := os.WriteFile(planPath, []byte(initial), 0o644); err != nil {
+		t.Fatalf("write temp plan: %v", err)
+	}
+
+	p, err := LoadPlan(planPath)
+	if err != nil {
+		t.Fatalf("LoadPlan: %v", err)
+	}
+	if p.Schema != schemaRef {
+		t.Fatalf("loaded p.Schema = %q, want %q", p.Schema, schemaRef)
+	}
+	if err := SavePlan(planPath, p); err != nil {
+		t.Fatalf("SavePlan: %v", err)
+	}
+
+	savedBytes, err := os.ReadFile(planPath)
+	if err != nil {
+		t.Fatalf("read saved plan: %v", err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(savedBytes, &raw); err != nil {
+		t.Fatalf("unmarshal saved plan: %v", err)
+	}
+	if got, _ := raw["$schema"].(string); got != schemaRef {
+		t.Fatalf("saved $schema = %q, want %q", got, schemaRef)
+	}
+}
+
+func TestContextFileLineRangeAndPrompt(t *testing.T) {
+	tmp := t.TempDir()
+	content := "line1\nline2\nline3\nline4\nline5\n"
+	if err := os.WriteFile(filepath.Join(tmp, "sample.go"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	task := Task{
+		ID:                 "T1",
+		Wave:               1,
+		Title:              "Range test",
+		WritableFiles:      []string{"out.go"},
+		ContextFiles:       []string{"sample.go:2-4"},
+		Requirements:       []string{"Use range"},
+		AcceptanceCriteria: []string{"Passes"},
+		TargetedChecks:     []string{"go test ./..."},
+	}
+
+	prompt, err := BuildWorkerPrompt(task, nil, tmp, "")
+	if err != nil {
+		t.Fatalf("BuildWorkerPrompt error: %v", err)
+	}
+	if !strings.Contains(prompt, "### Context File: sample.go (lines 2-4)") {
+		t.Fatalf("expected range header in prompt, got:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, "   2: line2\n   3: line3\n   4: line4") {
+		t.Fatalf("expected numbered lines 2-4, got:\n%s", prompt)
+	}
+	if strings.Contains(prompt, "line1") || strings.Contains(prompt, "line5") {
+		t.Fatalf("unexpected lines outside range in prompt:\n%s", prompt)
+	}
+
+	if _, _, _, _, err := ParseContextFileSpec("sample.go:5-2"); err == nil {
+		t.Fatal("expected error for inverted range 5-2")
+	}
+}
+
+func TestValidatePlanDAG(t *testing.T) {
+	valid := []Task{
+		{ID: "T1"},
+		{ID: "T2", DependsOn: []string{"T1"}},
+		{ID: "T3", DependsOn: []string{"T1", "T2"}},
+	}
+	if err := ValidateDAG(valid); err != nil {
+		t.Fatalf("expected valid DAG, got %v", err)
+	}
+
+	unknownDep := []Task{{ID: "T1", DependsOn: []string{"T99"}}}
+	if err := ValidateDAG(unknownDep); err == nil {
+		t.Fatal("expected error for unknown dependency")
+	}
+
+	selfDep := []Task{{ID: "T1", DependsOn: []string{"T1"}}}
+	if err := ValidateDAG(selfDep); err == nil {
+		t.Fatal("expected error for self dependency")
+	}
+
+	cycle := []Task{
+		{ID: "T1", DependsOn: []string{"T2"}},
+		{ID: "T2", DependsOn: []string{"T1"}},
+	}
+	if err := ValidateDAG(cycle); err == nil {
+		t.Fatal("expected error for dependency cycle")
+	}
+}
+
+func TestResolveModel(t *testing.T) {
+	if got := ResolveModel("plan-m", "esc-m", "", 1); got != "plan-m" {
+		t.Fatalf("attempt 1 default = %q, want plan-m", got)
+	}
+	if got := ResolveModel("plan-m", "esc-m", "task-m", 2); got != "task-m" {
+		t.Fatalf("attempt 2 task override = %q, want task-m", got)
+	}
+	if got := ResolveModel("plan-m", "esc-m", "task-m", 3); got != "esc-m" {
+		t.Fatalf("attempt 3 escalation = %q, want esc-m", got)
+	}
+	if got := ResolveModel("plan-m", "", "task-m", 3); got != "task-m" {
+		t.Fatalf("attempt 3 without escalation = %q, want task-m", got)
+	}
+	if got := ResolveModelForAttempt("base-m", "strong-m", "", 2, true); got != "strong-m" {
+		t.Fatalf("expected escalation on repeated attempt 2, got %q", got)
+	}
+	if got := ResolveModelForAttempt("base-m", "strong-m", "", 2, false); got != "base-m" {
+		t.Fatalf("expected base model on non-repeated attempt 2, got %q", got)
+	}
+}
+
+func TestSharedContextOrderAndNoDuplicateVerification(t *testing.T) {
+	tmp := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmp, "shared.go"), []byte("package shared\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	task := Task{
+		ID:                 "T1",
+		Wave:               1,
+		Title:              "Shared prefix",
+		WritableFiles:      []string{"out.go"},
+		Requirements:       []string{"Do it"},
+		AcceptanceCriteria: []string{"Done"},
+		TargetedChecks:     []string{"go test ./..."},
+	}
+
+	prompt, err := BuildWorkerPrompt(task, []string{"shared.go"}, tmp, "")
+	if err != nil {
+		t.Fatalf("BuildWorkerPrompt error: %v", err)
+	}
+	sharedIdx := strings.Index(prompt, "## Shared Context")
+	identityIdx := strings.Index(prompt, "## Task Identity")
+	if sharedIdx == -1 || identityIdx == -1 || sharedIdx > identityIdx {
+		t.Fatalf("expected ## Shared Context before ## Task Identity; shared=%d identity=%d", sharedIdx, identityIdx)
+	}
+	if strings.Contains(prompt, "## Targeted Verification") {
+		t.Fatalf("expected ## Targeted Verification to be omitted from worker prompt")
+	}
+}
+
+func TestCheckContextBudgets(t *testing.T) {
+	tmp := t.TempDir()
+	var bigLines []string
+	for i := 0; i < 850; i++ {
+		bigLines = append(bigLines, "package main // line")
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "big.go"), []byte(strings.Join(bigLines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatalf("write big.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "small.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatalf("write small.go: %v", err)
+	}
+
+	p := &Plan{
+		SharedContext: []string{"small.go"},
+		Tasks: []Task{
+			{ID: "T1", Status: StatusTodo, ContextFiles: []string{"big.go"}},
+			{ID: "T2", Status: StatusTodo, ContextFiles: []string{"big.go:1-50"}},
+			{ID: "T3", Status: StatusDone, ContextFiles: []string{"big.go"}},
+		},
+	}
+
+	warnings := CheckContextBudgets(tmp, p)
+	if len(warnings) != 1 {
+		t.Fatalf("expected 1 warning (only T1), got %d: %v", len(warnings), warnings)
+	}
+	if !strings.Contains(warnings[0], "[BUDGET] T1:") || !strings.Contains(warnings[0], "big.go") {
+		t.Fatalf("unexpected warning format: %s", warnings[0])
+	}
+}
+
+func TestResetInProgressTasks(t *testing.T) {
+	tmp := t.TempDir()
+	planPath := filepath.Join(tmp, "PLAN.json")
+	p := &Plan{
+		FeatureBranch: "feat/reset-check",
+		Tasks: []Task{
+			{ID: "T1", Status: StatusDone},
+			{ID: "T2", Status: StatusInProgress},
+			{ID: "T3", Status: StatusBlocked},
+			{ID: "T4", Status: StatusTodo},
+		},
+	}
+	var mu sync.Mutex
+	ResetInProgressTasks(planPath, p, &mu)
+	if p.Tasks[0].Status != StatusDone || p.Tasks[1].Status != StatusTodo || p.Tasks[2].Status != StatusBlocked || p.Tasks[3].Status != StatusTodo {
+		t.Fatalf("unexpected statuses after reset: %+v", p.Tasks)
+	}
+	loaded, err := LoadPlan(planPath)
+	if err != nil {
+		t.Fatalf("LoadPlan after reset: %v", err)
+	}
+	if loaded.Tasks[1].Status != StatusTodo {
+		t.Fatalf("expected saved T2 status TODO, got %s", loaded.Tasks[1].Status)
+	}
+}
+
+func TestResolveTaskTimeout(t *testing.T) {
+	d, err := ResolveTaskTimeout("", 6*time.Minute)
+	if err != nil || d != 6*time.Minute {
+		t.Fatalf("empty timeout: got (%v, %v), want (6m, nil)", d, err)
+	}
+	d, err = ResolveTaskTimeout("15m", 6*time.Minute)
+	if err != nil || d != 15*time.Minute {
+		t.Fatalf("15m timeout: got (%v, %v), want (15m, nil)", d, err)
+	}
+	if _, err := ResolveTaskTimeout("invalid", 6*time.Minute); err == nil {
+		t.Fatalf("expected error for invalid timeout")
+	}
+	if _, err := ResolveTaskTimeout("0s", 6*time.Minute); err == nil {
+		t.Fatalf("expected error for non-positive timeout")
+	}
+}
+
+func TestValidatePlanSchema(t *testing.T) {
+	tmp := t.TempDir()
+	validPath := filepath.Join(tmp, "valid.json")
+	validJSON := `{
+  "$schema": "./plan.schema.json",
+  "feature_branch": "feat/schema-check",
+  "tasks": [
+    {
+      "id": "T1",
+      "wave": 1,
+      "title": "Valid task",
+      "status": "TODO",
+      "attempts": 0,
+      "thinking": "low",
+      "timeout": "12m",
+      "commit_message": "feat: add valid task",
+      "writable_files": ["a.go"],
+      "requirements": ["req"],
+      "acceptance_criteria": ["ac"],
+      "targeted_checks": ["go vet ./..."]
+    }
+  ]
+}`
+	if err := os.WriteFile(validPath, []byte(validJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidatePlanSchema(validPath); err != nil {
+		t.Fatalf("expected valid schema to pass, got: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		body string
+	}{
+		{name: "unknown_field", body: `{"feature_branch":"feat/x","unknown_top":1,"tasks":[{"id":"T1","wave":1,"status":"TODO"}]}`},
+		{name: "invalid_thinking", body: `{"feature_branch":"feat/x","tasks":[{"id":"T1","wave":1,"status":"TODO","thinking":"ultra"}]}`},
+		{name: "invalid_status", body: `{"feature_branch":"feat/x","tasks":[{"id":"T1","wave":1,"status":"RUNNING","thinking":"low"}]}`},
+		{name: "invalid_timeout", body: `{"feature_branch":"feat/x","tasks":[{"id":"T1","wave":1,"status":"TODO","thinking":"low","timeout":"bad"}]}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(tmp, tc.name+".json")
+			if err := os.WriteFile(p, []byte(tc.body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := ValidatePlanSchema(p); err == nil {
+				t.Fatalf("expected ValidatePlanSchema error for %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestLoadPlanForRepoWithOrchestratorConfig(t *testing.T) {
+	repo := t.TempDir()
+	agentsDir := filepath.Join(repo, ".agents")
+	if err := os.MkdirAll(agentsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repoCfg := `{
+  "default_model": "custom/repo-model",
+  "escalation_model": "custom/strong-model",
+  "worktree_copies": ["web/static"],
+  "worktree_setup_cmd": "echo setup",
+  "wave_checks": ["npm test"],
+  "final_checks": ["npm run build"]
+}`
+	if err := os.WriteFile(filepath.Join(agentsDir, "orchestrator.json"), []byte(repoCfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	planPath := filepath.Join(agentsDir, "PLAN.json")
+	planJSON := `{
+  "feature_branch": "feat/repo-preset",
+  "escalation_model": "override/strong",
+  "tasks": [
+    {
+      "id": "T1",
+      "wave": 1,
+      "title": "Test task",
+      "status": "TODO",
+      "attempts": 0,
+      "commit_message": "feat: test preset",
+      "writable_files": ["src/app.ts"],
+      "requirements": ["req"],
+      "acceptance_criteria": ["ac"],
+      "targeted_checks": ["echo ok"]
+    }
+  ]
+}`
+	if err := os.WriteFile(planPath, []byte(planJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	p, err := LoadPlanForRepo(repo, planPath)
+	if err != nil {
+		t.Fatalf("LoadPlanForRepo failed: %v", err)
+	}
+	if p.Model != "custom/repo-model" {
+		t.Fatalf("Model = %q, want custom/repo-model", p.Model)
+	}
+	if p.EscalationModel != "override/strong" {
+		t.Fatalf("EscalationModel = %q, want override/strong", p.EscalationModel)
+	}
+	if len(p.WorktreeCopies) != 1 || p.WorktreeCopies[0] != "web/static" {
+		t.Fatalf("WorktreeCopies = %v, want [web/static]", p.WorktreeCopies)
+	}
+	if p.WorktreeSetupCmd != "echo setup" {
+		t.Fatalf("WorktreeSetupCmd = %q, want echo setup", p.WorktreeSetupCmd)
+	}
+	if len(p.FinalChecks) != 1 || p.FinalChecks[0] != "npm run build" {
+		t.Fatalf("FinalChecks = %v, want [npm run build]", p.FinalChecks)
+	}
+}
+
+func TestContextIntelligenceAndSynthesizeWaveDependencies(t *testing.T) {
+	tmp := t.TempDir()
+	goSrc := "package demo\n\nfunc Helper() int {\n\treturn 1\n}\n\nfunc TargetFunc() int {\n\treturn 42\n}\n"
+	tsSrc := "export function unused() {\n  return 0;\n}\n\nexport function renderWidget(name: string) {\n  return `<span>${name}</span>`;\n}\n"
+	if err := os.WriteFile(filepath.Join(tmp, "sample.go"), []byte(goSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "app.ts"), []byte(tsSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	task := Task{
+		ID:                 "T-CTX",
+		Wave:               1,
+		Title:              "Context intelligence",
+		WritableFiles:      []string{"out.go"},
+		ContextFiles:       []string{"sample.go#TargetFunc", "app.ts#renderWidget"},
+		Requirements:       []string{"Use TargetFunc"},
+		AcceptanceCriteria: []string{"Done"},
+	}
+	prompt, err := BuildWorkerPrompt(task, []string{"sample.go"}, tmp, "")
+	if err != nil {
+		t.Fatalf("BuildWorkerPrompt: %v", err)
+	}
+	if !strings.Contains(prompt, "L1: package demo") {
+		t.Fatalf("expected L1: prefix for unsliced context file, got:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, "### Context File: sample.go#TargetFunc (lines 7-9)") || !strings.Contains(prompt, "return 42") {
+		t.Fatalf("expected Go AST symbol slice for TargetFunc, got:\n%s", prompt)
+	}
+	if strings.Contains(prompt, "### Context File: sample.go#TargetFunc (lines 7-9)\n```\n   3: func Helper") {
+		t.Fatalf("unexpected Helper inside TargetFunc slice")
+	}
+	if !strings.Contains(prompt, "### Context File: app.ts#renderWidget (lines 5-7)") || !strings.Contains(prompt, "renderWidget") {
+		t.Fatalf("expected TS symbol slice for renderWidget, got:\n%s", prompt)
+	}
+
+	utf8Str := "L1: halo dunia\nL2: こんにちは世界\nL3: akhir\n"
+	trunc, wasTrunc := TruncateUTF8Safe(utf8Str, 25)
+	if !wasTrunc || !utf8.ValidString(trunc) || strings.Contains(trunc, "こんにちは") {
+		t.Fatalf("expected valid UTF-8 newline-safe truncation, got %q (wasTrunc=%v)", trunc, wasTrunc)
+	}
+
+	p := &Plan{
+		Tasks: []Task{
+			{ID: "A", Status: StatusTodo, WritableFiles: []string{"a.go"}, ContextFiles: []string{"shared.md", "a.go", "b.go"}},
+			{ID: "B", Status: StatusTodo, WritableFiles: []string{"b.go"}, ContextFiles: []string{"shared.md", "only_b.md"}},
+		},
+	}
+	PromoteSharedContext(p)
+	if len(p.SharedContext) != 1 || p.SharedContext[0] != "shared.md" {
+		t.Fatalf("expected shared.md promoted to SharedContext, got %v", p.SharedContext)
+	}
+	if len(p.Tasks[0].ContextFiles) != 2 || len(p.Tasks[1].ContextFiles) != 1 {
+		t.Fatalf("expected shared.md deduplicated from task ContextFiles, got A=%v B=%v", p.Tasks[0].ContextFiles, p.Tasks[1].ContextFiles)
+	}
+
+	wt := t.TempDir()
+	if err := os.WriteFile(filepath.Join(wt, "sample.go"), []byte("package demo\n// mutated in worktree\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	retryPrompt, err := BuildWorkerPromptWithBaseline(Task{ID: "R1", Wave: 1, Title: "Retry", WritableFiles: []string{"sample.go"}, ContextFiles: []string{"sample.go"}}, nil, tmp, wt, "", "### Retry Handoff\n")
+	if err != nil {
+		t.Fatalf("BuildWorkerPromptWithBaseline: %v", err)
+	}
+	if !strings.Contains(retryPrompt, "TargetFunc") || strings.Contains(retryPrompt, "mutated in worktree") {
+		t.Fatalf("expected baseline context from repoRoot, not mutated worktree:\n%s", retryPrompt)
+	}
+
+	dagTasks := SynthesizeWaveDependencies([]Task{
+		{ID: "w1-a", Wave: 1},
+		{ID: "w1-b", Wave: 1},
+		{ID: "w2-a", Wave: 2},
+	})
+	if len(dagTasks[0].DependsOn) != 0 || len(dagTasks[2].DependsOn) != 2 {
+		t.Fatalf("expected wave 2 to depend on both wave 1 tasks, got %+v", dagTasks[2].DependsOn)
+	}
+}

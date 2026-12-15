@@ -1,0 +1,236 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://local.agents/schemas/takt-plan.schema.json",
+  "title": "Pi Orchestrator Execution Plan",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["feature_branch", "tasks"],
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Optional JSON Schema reference."
+    },
+    "feature_branch": {
+      "type": "string",
+      "pattern": "^(feat|fix|refactor|docs|test|chore)/[a-z0-9-]+$",
+      "not": {
+        "pattern": "(^|[-/])(plan|phase|p0|p1|p2|batch|sprint|wave|step)($|[-/])"
+      },
+      "description": "Target feature branch name compliant with git-workflow.md."
+    },
+    "base_commit": {
+      "type": "string",
+      "pattern": "^(|[0-9a-f]{7,40})$",
+      "description": "Short commit hash recorded automatically by takt during preflight."
+    },
+    "model": {
+      "type": "string",
+      "minLength": 1,
+      "default": "9router/cmc/deepseek/deepseek-v4.1-flash",
+      "description": "Default model identifier passed to pi --model."
+    },
+    "escalation_model": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional stronger model identifier used automatically on attempt >= 3 or repeated identical errors."
+    },
+    "auditor_model": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional read-only cross-model micro-auditor run against git diff and acceptance criteria before integration."
+    },
+    "shared_context": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1 },
+      "description": "Read-only reference files shared across all workers at the top of the prompt to maximize KV prompt-cache hits (supports path:start-end)."
+    },
+    "exclude_rules": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1 },
+      "default": ["communication-protocol.md", "git-workflow.md"],
+      "description": "Rule filenames passed via AGY_RULES_EXCLUDE to worker processes."
+    },
+    "force_inline_rules": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1 },
+      "default": [
+        "debugging-protocol.md",
+        "engineering-preferences.md",
+        "security-hygiene.md"
+      ],
+      "description": "Rule filenames promoted to inline via AGY_RULES_FORCE_INLINE."
+    },
+    "wave_checks": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "description": "Language-agnostic verification commands run on the main repo after each wave finishes integrating."
+    },
+    "final_checks": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "description": "Repository-wide verification commands run once after all tasks reach DONE."
+    },
+    "worktree_copies": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1 },
+      "description": "Relative paths (files or directories) copied from main repo into each isolated worktree (e.g., gitignored build assets for //go:embed)."
+    },
+    "worktree_setup_cmd": {
+      "type": "string",
+      "description": "Optional shell command run inside a newly created worktree after worktree_copies sync."
+    },
+    "tasks": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/task" }
+    }
+  },
+  "$defs": {
+    "task": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "wave",
+        "title",
+        "status",
+        "attempts",
+        "commit_message",
+        "writable_files",
+        "requirements",
+        "acceptance_criteria",
+        "targeted_checks"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$",
+          "description": "Unique task identifier used for .worktrees/<id> and branch wt/<id>."
+        },
+        "wave": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Execution wave order; tasks sharing a wave run concurrently and must have disjoint writable_files unless ordered via depends_on."
+        },
+        "depends_on": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$" },
+          "description": "Optional task IDs that must reach DONE before this task starts (enables DAG scheduling)."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 3,
+          "description": "Concise English summary of the atomic task."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["TODO", "IN_PROGRESS", "GATE_PASSED", "INTEGRATE_FAILED", "DONE", "BLOCKED"],
+          "default": "TODO"
+        },
+        "attempts": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3,
+          "default": 0,
+          "description": "Retry counter managed by takt."
+        },
+        "thinking": {
+          "type": "string",
+          "enum": ["low", "medium", "high"],
+          "default": "low",
+          "description": "Initial pi --thinking budget; runner auto-escalates low to medium on attempt >= 2 and any level to high on attempt >= 3."
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional per-task model override (escalation_model still applies on attempt >= 3 if configured)."
+        },
+        "timeout": {
+          "type": "string",
+          "minLength": 2,
+          "description": "Optional Go duration override for this task (e.g., 15m); defaults to -timeout flag (6m)."
+        },
+        "commit_message": {
+          "type": "string",
+          "pattern": "^(feat|fix|refactor|perf|test|docs|style|build|ci|chore|revert|ref)(\\([a-z0-9._/-]+\\))?!?: [A-Za-z0-9].*[^.]$",
+          "description": "Conventional Commit subject in English without trailing period or forbidden work-order terms (plan, phase, p0-p2, batch, sprint, wave, step)."
+        },
+        "writable_files": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Strict relative-path allowlist the worker is permitted to create or modify."
+        },
+        "context_files": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Read-only reference files preloaded into the worker prompt (supports optional path:start-end 1-based inclusive line range; up to 24KB each)."
+        },
+        "requirements": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "acceptance_criteria": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "targeted_checks": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Fast package-scoped verification commands (use pnpm for Node projects)."
+        },
+        "needs_node_modules": {
+          "type": "boolean",
+          "default": false,
+          "description": "Optional override to force symlinking root node_modules into the worktree."
+        },
+        "non_testable": {
+          "type": "boolean",
+          "default": false,
+          "description": "Optional opt-out from semantic gate test-coverage checks for pure refactor, docs, or scaffold tasks."
+        },
+        "worktree_copies": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Task-specific relative paths (files or directories) copied from main repo into this task's isolated worktree."
+        },
+        "commit_hash": {
+          "type": "string",
+          "pattern": "^(|[0-9a-f]{7,40})$",
+          "description": "Integrated commit hash written automatically by takt on DONE."
+        },
+        "last_error": {
+          "type": "string",
+          "description": "Trimmed failure log managed automatically by takt for retries or BLOCKED state."
+        },
+        "duration_sec": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Cumulative execution duration in seconds persisted across runs."
+        },
+        "usage": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "Input": { "type": "integer", "minimum": 0 },
+            "Output": { "type": "integer", "minimum": 0 },
+            "CacheRead": { "type": "integer", "minimum": 0 },
+            "CacheWrite": { "type": "integer", "minimum": 0 },
+            "Cost": { "type": "number", "minimum": 0 }
+          }
+        }
+      }
+    }
+  }
+}
