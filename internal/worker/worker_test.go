@@ -323,7 +323,7 @@ func TestProcessPiLineSinglePassParity(t *testing.T) {
 
 func TestDefaultRunnerSpecsAndBuildArgs(t *testing.T) {
 	specs := DefaultRunnerSpecs()
-	for _, name := range []string{"opencode", "commandcode", "kiro", "kilo", "kilocode", "cursor", "claude", "codex"} {
+	for _, name := range []string{"opencode", "commandcode", "kiro", "kilo", "kilocode", "cursor", "claude", "codex", "copilot", "github-copilot"} {
 		spec, ok := specs[name]
 		if !ok {
 			t.Fatalf("expected built-in runner spec %q", name)

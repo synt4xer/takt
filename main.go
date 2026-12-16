@@ -93,7 +93,7 @@ func parseFlagsFromArgs(fs *flag.FlagSet, args []string) Config {
 	fs.StringVar(&cfg.StatusPath, "status", ".agents/status.json", "Path to write live atomic JSON progress status (empty disables)")
 	fs.BoolVar(&cfg.Watch, "watch", false, "Watch live progress from status JSON file and exit when all tasks finish")
 	fs.BoolVar(&cfg.Sandbox, "sandbox", false, "Run workers inside OS sandbox (sandbox-exec on macOS, bwrap on Linux)")
-	fs.StringVar(&cfg.Runner, "runner", "pi", "Worker adapter name (pi, opencode, commandcode, kiro, kilo, cursor, claude, codex, or custom runner in orchestrator.json)")
+	fs.StringVar(&cfg.Runner, "runner", "pi", "Worker adapter name (pi, opencode, commandcode, kiro, kilo, cursor, copilot, claude, codex, or custom runner in orchestrator.json)")
 	fs.StringVar(&cfg.Events, "events", ui.EventFormatText, "Stdout progress event format: text (human-readable) or json (NDJSON)")
 	_ = fs.Parse(args)
 	return cfg

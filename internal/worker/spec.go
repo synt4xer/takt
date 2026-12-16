@@ -96,6 +96,22 @@ func DefaultRunnerSpecs() map[string]RunnerSpec {
 			PromptMode:   PromptModeArg,
 			OutputFormat: OutputFormatText,
 		},
+		"copilot": {
+			Binary:       "copilot",
+			Args:         []string{"-p", "{{prompt}}", "--allow-all-tools"},
+			ModelArgs:    []string{"--model", "{{model}}"},
+			PromptMode:   PromptModeArg,
+			OutputFormat: OutputFormatText,
+			EnvAllow:     []string{"COPILOT_GITHUB_TOKEN"},
+		},
+		"github-copilot": {
+			Binary:       "copilot",
+			Args:         []string{"-p", "{{prompt}}", "--allow-all-tools"},
+			ModelArgs:    []string{"--model", "{{model}}"},
+			PromptMode:   PromptModeArg,
+			OutputFormat: OutputFormatText,
+			EnvAllow:     []string{"COPILOT_GITHUB_TOKEN"},
+		},
 	}
 }
 

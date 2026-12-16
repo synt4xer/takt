@@ -116,7 +116,7 @@ Merged into `PLAN.json` whenever top-level fields in `PLAN.json` are empty:
 
 User-level custom runners can also be defined globally in `~/.config/takt/runners.json` (or `$TAKT_RUNNERS_CONFIG`), and per-repo `runners` in `.agents/orchestrator.json` override them.
 
-Built-in runners: `pi`, `opencode`, `commandcode` (`cmd`), `kiro` (`kiro-cli`), `kilo` / `kilocode` (`kilo`), `cursor` (`cursor-agent`), `claude`, `codex`.
+Built-in runners: `pi`, `opencode`, `commandcode` (`cmd`), `kiro` (`kiro-cli`), `kilo` / `kilocode` (`kilo`), `cursor` (`cursor-agent`), `copilot` / `github-copilot` (`copilot`), `claude`, `codex`.
 
 ### `.agents/PLAN.json` Key Fields
 
@@ -145,7 +145,7 @@ Schema definition: [`plan.schema.json`](../plan.schema.json).
 | `-timeout` | `6m` | Default per-task timeout |
 | `-idle-timeout` | `2m` | Kill worker if no stdout JSON events arrive (`0` disables) |
 | `-sandbox` | `false` | OS sandbox (`sandbox-exec` on macOS, `bwrap` on Linux) |
-| `-runner` | `pi` | Worker adapter (`pi`, `opencode`, `commandcode`, `kiro`, `kilo`, `cursor`, `claude`, `codex`, or custom runner in `orchestrator.json` / `runners.json`) |
+| `-runner` | `pi` | Worker adapter (`pi`, `opencode`, `commandcode`, `kiro`, `kilo`, `cursor`, `copilot`, `claude`, `codex`, or custom runner in `orchestrator.json` / `runners.json`) |
 | `-task` | `""` | Execute or recover a single task ID |
 | `-skip-worker` | `false` | Skip worker and run gate + integration on existing worktree |
 | `-feedback` | `""` | Feedback file path for `-task` recovery |

@@ -32,7 +32,7 @@
     "runner": {
       "type": "string",
       "minLength": 1,
-      "description": "Default worker runner name (e.g. pi, opencode, commandcode, kiro, kilo, cursor, claude, codex, or custom runner)."
+      "description": "Default worker runner name (e.g. pi, opencode, commandcode, kiro, kilo, cursor, copilot, claude, codex, or custom runner)."
     },
     "escalation_model": {
       "type": "string",
