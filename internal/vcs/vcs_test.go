@@ -428,3 +428,84 @@ func TestPrepareWorktreeSetupCmdSanitizesEnvAndHonorsContext(t *testing.T) {
 		t.Fatal("expected canceled context to abort worktree_setup_cmd")
 	}
 }
+
+func TestPrepareWorktreeSkipsSetupOnExistingAndCachesByLockfile(t *testing.T) {
+	repo := initTestGitRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, "pnpm-lock.yaml"), []byte("lockfileVersion: '9.0'\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("add", "pnpm-lock.yaml")
+	runGit("commit", "-m", "chore: add lockfile")
+
+	counterFile := filepath.Join(t.TempDir(), "setup-count.txt")
+	setupCmd := "mkdir -p node_modules && printf 'cached-dep\n' > node_modules/dep.txt && printf 'x' >> " + counterFile
+
+	// Task 1: cache miss -> runs SetupCmd and populates .agents/cache/<hash>.
+	wt1, err := PrepareWorktree(repo, WorktreeOptions{
+		TaskID:   "T-CACHE-1",
+		SetupCmd: setupCmd,
+	})
+	if err != nil {
+		t.Fatalf("PrepareWorktree T-CACHE-1: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(wt1, "node_modules", "dep.txt")); err != nil || string(data) != "cached-dep\n" {
+		t.Fatalf("expected node_modules/dep.txt in wt1, got %q err=%v", string(data), err)
+	}
+
+	// Reusing existing worktree (resume/retry) must NOT re-run SetupCmd.
+	if _, err := PrepareWorktree(repo, WorktreeOptions{
+		TaskID:   "T-CACHE-1",
+		SetupCmd: setupCmd,
+	}); err != nil {
+		t.Fatalf("PrepareWorktree T-CACHE-1 reuse: %v", err)
+	}
+
+	// Task 2 (fresh worktree, same lockfile): cache hit -> restores node_modules/dep.txt without running SetupCmd.
+	wt2, err := PrepareWorktree(repo, WorktreeOptions{
+		TaskID:   "T-CACHE-2",
+		SetupCmd: setupCmd,
+	})
+	if err != nil {
+		t.Fatalf("PrepareWorktree T-CACHE-2: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(wt2, "node_modules", "dep.txt")); err != nil || string(data) != "cached-dep\n" {
+		t.Fatalf("expected cached node_modules/dep.txt in wt2, got %q err=%v", string(data), err)
+	}
+
+	counts, err := os.ReadFile(counterFile)
+	if err != nil {
+		t.Fatalf("read counterFile: %v", err)
+	}
+	if len(counts) != 1 {
+		t.Fatalf("expected SetupCmd to run exactly once across reuse and cache hit, ran %d times", len(counts))
+	}
+
+	// Changing lockfile must invalidate cache and re-run SetupCmd.
+	if err := os.WriteFile(filepath.Join(repo, "pnpm-lock.yaml"), []byte("lockfileVersion: '9.1'\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "pnpm-lock.yaml")
+	runGit("commit", "-m", "chore: bump lockfile")
+
+	if _, err := PrepareWorktree(repo, WorktreeOptions{
+		TaskID:   "T-CACHE-3",
+		SetupCmd: setupCmd,
+	}); err != nil {
+		t.Fatalf("PrepareWorktree T-CACHE-3: %v", err)
+	}
+	counts, err = os.ReadFile(counterFile)
+	if err != nil {
+		t.Fatalf("read counterFile after lockfile change: %v", err)
+	}
+	if len(counts) != 2 {
+		t.Fatalf("expected SetupCmd to run again after lockfile change (2 total), ran %d times", len(counts))
+	}
+}

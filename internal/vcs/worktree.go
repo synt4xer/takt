@@ -15,8 +15,6 @@ import (
 	"sync"
 	"syscall"
 	"time"
-
-	"github.com/synt4xer/takt/internal/worker"
 )
 
 const maxCopyDepth = 32
@@ -68,6 +66,7 @@ func AcquireOrchestratorLock(repoRoot string) (func(), error) {
 func PrepareWorktree(repoRoot string, opts WorktreeOptions) (string, error) {
 	wtDir := filepath.Join(repoRoot, ".worktrees", opts.TaskID)
 	branch := "wt/" + opts.TaskID
+	created := false
 
 	if err := func() error {
 		if opts.GitLock != nil {
@@ -91,6 +90,7 @@ func PrepareWorktree(repoRoot string, opts WorktreeOptions) (string, error) {
 			} else if err := GitRun(repoRoot, "worktree", "add", "-B", branch, wtDir, "HEAD"); err != nil {
 				return err
 			}
+			created = true
 		} else if !opts.SkipWorker && statErr == nil {
 			AutoRebaseWorktreeIfStale(repoRoot, wtDir)
 		}
@@ -115,19 +115,13 @@ func PrepareWorktree(repoRoot string, opts WorktreeOptions) (string, error) {
 		return "", err
 	}
 
-	if !opts.SkipWorker && strings.TrimSpace(opts.SetupCmd) != "" {
+	if created && strings.TrimSpace(opts.SetupCmd) != "" {
 		ctx := opts.Context
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		cmd, err := worker.WrapSandboxCmd(ctx, wtDir, opts.Sandbox, "sh", "-c", opts.SetupCmd)
-		if err != nil {
-			return "", fmt.Errorf("worktree_setup_cmd sandbox: %w", err)
-		}
-		cmd.Dir = wtDir
-		cmd.Env = worker.SanitizeWorkerEnv(os.Environ(), opts.ExcludeRules, opts.ForceInlineRules)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return "", fmt.Errorf("worktree_setup_cmd %q failed: %w\n%s", opts.SetupCmd, err, strings.TrimSpace(string(out)))
+		if err := runCachedSetupCmd(ctx, repoRoot, wtDir, opts); err != nil {
+			return "", err
 		}
 	}
 
