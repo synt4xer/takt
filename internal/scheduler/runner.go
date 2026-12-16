@@ -35,6 +35,7 @@ type RunConfig struct {
 	CommitMsg     string
 	Sandbox       bool
 	Runner        string
+	Events        string
 }
 
 // BuildRetryHandoffContext formats diff stat and patch tail for retry attempt >= 2.
@@ -158,6 +159,7 @@ func ExecuteTaskWithRetries(
 				tracker.UpdateMilestone(t.ID, milestone)
 			})
 		} else {
+			var lastMilestone string
 			workerOut, attemptUsage, runErr = runTaskWithAdapter(ctx, registry, runnerName, worker.RunRequest{
 				TaskID:   t.ID,
 				WorkDir:  wtDir,
@@ -168,6 +170,12 @@ func ExecuteTaskWithRetries(
 				Timeout:  taskTimeout,
 				Sandbox:  cfg.Sandbox,
 				OnProgress: func(milestone string) {
+					if !strings.EqualFold(cfg.Events, ui.EventFormatJSON) && milestone != "" && milestone != lastMilestone {
+						lastMilestone = milestone
+						if line := ui.FormatMilestoneLine(t.ID, milestone); line != "" {
+							fmt.Println(line)
+						}
+					}
 					tracker.UpdateMilestone(t.ID, milestone)
 				},
 			})
@@ -358,6 +366,7 @@ func RunDAG(
 				taskSnapshot := snapshots[i]
 				running[idx] = true
 				fmt.Printf("[START] %s (wave %d)\n", taskSnapshot.ID, taskSnapshot.Wave)
+				tracker.MarkStarted(taskSnapshot.ID, taskSnapshot.Wave)
 				go func(taskIdx int, snap plan.Task) {
 					taskStart := time.Now()
 					if limiter != nil {
@@ -450,6 +459,7 @@ func RunDAG(
 			_ = telemetry.AppendRunLedger(repoRoot, runID, updatedBlocked, res.duration, res.usage)
 			telemetry.RecordTaskHistory(repoRoot, runID, updatedBlocked, res.duration, res.usage, res.err.Error())
 			tracker.MarkFinished(t.ID, plan.StatusBlocked)
+			fmt.Printf("[BLOCKED] %s: %v\n", t.ID, res.err)
 			dagErrors = append(dagErrors, fmt.Sprintf("%s: %v", t.ID, res.err))
 			continue
 		}
@@ -474,6 +484,7 @@ func RunDAG(
 			planMu.Unlock()
 			_ = telemetry.AppendRunLedger(repoRoot, runID, updatedIntFailed, res.duration, res.usage)
 			tracker.MarkFinished(t.ID, plan.StatusIntegrateFailed)
+			fmt.Printf("[INTEGRATE_FAILED] %s: %v\n", t.ID, intErr)
 			dagErrors = append(dagErrors, fmt.Sprintf("%s integrate: %v", t.ID, intErr))
 			continue
 		}
@@ -664,6 +675,7 @@ func RunSingleTask(
 				_ = plan.SavePlan(cfg.PlanPath, p)
 				planMu.Unlock()
 
+				tracker.MarkStarted(taskSnapshot.ID, taskSnapshot.Wave)
 				wtDir := worktreeDirs[taskSnapshot.ID]
 				taskStart := time.Now()
 				changed, updatedTask, usage, execErr := ExecuteTaskWithRetries(

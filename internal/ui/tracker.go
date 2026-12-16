@@ -17,6 +17,7 @@ type StatusTracker struct {
 	order         []string
 	tasks         map[string]TaskLiveStatus
 	maxAttempts   int
+	emitter       *EventEmitter
 }
 
 // TaskInit describes a task's initial status for StatusTracker.
@@ -30,7 +31,13 @@ type TaskInit struct {
 
 // NewStatusTracker initializes a StatusTracker and writes the initial snapshot to statusPath.
 func NewStatusTracker(statusPath, featureBranch string, tasks []TaskInit, maxAttempts int) *StatusTracker {
-	if statusPath == "" {
+	return NewStatusTrackerWithEvents(statusPath, featureBranch, tasks, maxAttempts, nil)
+}
+
+// NewStatusTrackerWithEvents initializes a StatusTracker with an optional stdout EventEmitter.
+// It returns nil only when both statusPath is empty and emitter is nil.
+func NewStatusTrackerWithEvents(statusPath, featureBranch string, tasks []TaskInit, maxAttempts int, emitter *EventEmitter) *StatusTracker {
+	if statusPath == "" && emitter == nil {
 		return nil
 	}
 	if maxAttempts <= 0 {
@@ -44,6 +51,7 @@ func NewStatusTracker(statusPath, featureBranch string, tasks []TaskInit, maxAtt
 		order:         make([]string, 0, len(tasks)),
 		tasks:         make(map[string]TaskLiveStatus, len(tasks)),
 		maxAttempts:   maxAttempts,
+		emitter:       emitter,
 	}
 	for _, t := range tasks {
 		st.order = append(st.order, t.ID)
@@ -63,13 +71,39 @@ func NewStatusTracker(statusPath, featureBranch string, tasks []TaskInit, maxAtt
 	return st
 }
 
+// MarkStarted records that task id has started in the given wave and emits a start event.
+func (st *StatusTracker) MarkStarted(id string, wave int) {
+	if st == nil {
+		return
+	}
+	st.mu.Lock()
+	now := time.Now().UTC().Format(time.RFC3339)
+	cur := st.tasks[id]
+	cur.ID = id
+	if wave > 0 {
+		cur.Wave = wave
+	}
+	cur.UpdatedAt = now
+	st.tasks[id] = cur
+	emitter := st.emitter
+	st.mu.Unlock()
+
+	if emitter != nil {
+		emitter.Emit(ProgressEvent{
+			Timestamp: now,
+			Type:      "task_started",
+			TaskID:    id,
+			Wave:      cur.Wave,
+		})
+	}
+}
+
 // MarkRunning updates task id as IN_PROGRESS with the given attempt and thinking level.
 func (st *StatusTracker) MarkRunning(id string, attempt int, thinking string) {
 	if st == nil {
 		return
 	}
 	st.mu.Lock()
-	defer st.mu.Unlock()
 	now := time.Now().UTC().Format(time.RFC3339)
 	cur := st.tasks[id]
 	cur.ID = id
@@ -85,6 +119,21 @@ func (st *StatusTracker) MarkRunning(id string, attempt int, thinking string) {
 	cur.UpdatedAt = now
 	st.tasks[id] = cur
 	st.flushLocked(now)
+	emitter := st.emitter
+	st.mu.Unlock()
+
+	if emitter != nil {
+		emitter.Emit(ProgressEvent{
+			Timestamp:   now,
+			Type:        "task_attempt",
+			TaskID:      id,
+			Wave:        cur.Wave,
+			Status:      cur.Status,
+			Attempt:     cur.Attempt,
+			MaxAttempts: cur.MaxAttempts,
+			Thinking:    cur.Thinking,
+		})
+	}
 }
 
 // UpdateMilestone records the latest milestone for task id.
@@ -93,14 +142,26 @@ func (st *StatusTracker) UpdateMilestone(id, milestone string) {
 		return
 	}
 	st.mu.Lock()
-	defer st.mu.Unlock()
 	now := time.Now().UTC().Format(time.RFC3339)
 	cur := st.tasks[id]
+	changed := cur.LastMilestone != milestone
 	cur.ID = id
 	cur.LastMilestone = milestone
 	cur.UpdatedAt = now
 	st.tasks[id] = cur
 	st.flushLocked(now)
+	emitter := st.emitter
+	st.mu.Unlock()
+
+	if emitter != nil && changed {
+		emitter.Emit(ProgressEvent{
+			Timestamp: now,
+			Type:      "task_milestone",
+			TaskID:    id,
+			Wave:      cur.Wave,
+			Milestone: milestone,
+		})
+	}
 }
 
 // MarkFinished updates task id to its terminal or intermediate status.
@@ -109,7 +170,6 @@ func (st *StatusTracker) MarkFinished(id, status string) {
 		return
 	}
 	st.mu.Lock()
-	defer st.mu.Unlock()
 	now := time.Now().UTC().Format(time.RFC3339)
 	cur := st.tasks[id]
 	cur.ID = id
@@ -117,6 +177,19 @@ func (st *StatusTracker) MarkFinished(id, status string) {
 	cur.UpdatedAt = now
 	st.tasks[id] = cur
 	st.flushLocked(now)
+	emitter := st.emitter
+	st.mu.Unlock()
+
+	if emitter != nil {
+		emitter.Emit(ProgressEvent{
+			Timestamp: now,
+			Type:      "task_finished",
+			TaskID:    id,
+			Wave:      cur.Wave,
+			Status:    status,
+			Attempt:   cur.Attempt,
+		})
+	}
 }
 
 func (st *StatusTracker) flushLocked(now string) {

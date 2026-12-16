@@ -46,6 +46,7 @@ type Config struct {
 	Watch         bool
 	Sandbox       bool
 	Runner        string
+	Events        string
 }
 
 func main() {
@@ -93,6 +94,7 @@ func parseFlagsFromArgs(fs *flag.FlagSet, args []string) Config {
 	fs.BoolVar(&cfg.Watch, "watch", false, "Watch live progress from status JSON file and exit when all tasks finish")
 	fs.BoolVar(&cfg.Sandbox, "sandbox", false, "Run workers inside OS sandbox (sandbox-exec on macOS, bwrap on Linux)")
 	fs.StringVar(&cfg.Runner, "runner", "pi", "Worker adapter name (pi, claude, codex, or registered custom adapter)")
+	fs.StringVar(&cfg.Events, "events", ui.EventFormatText, "Stdout progress event format: text (human-readable) or json (NDJSON)")
 	_ = fs.Parse(args)
 	return cfg
 }
@@ -121,6 +123,9 @@ func runCtx(ctx context.Context, cfg Config) (retErr error) {
 
 	if cfg.Concurrency < 1 {
 		cfg.Concurrency = 1
+	}
+	if err := ui.ValidateEventFormat(cfg.Events); err != nil {
+		return err
 	}
 
 	var feedbackText string
@@ -168,7 +173,8 @@ func runCtx(ctx context.Context, cfg Config) (retErr error) {
 			Thinking: t.Thinking,
 		}
 	}
-	tracker := ui.NewStatusTracker(cfg.StatusPath, p.FeatureBranch, taskInits, plan.MaxAttempts)
+	emitter := ui.NewEventEmitter(os.Stdout, cfg.Events)
+	tracker := ui.NewStatusTrackerWithEvents(cfg.StatusPath, p.FeatureBranch, taskInits, plan.MaxAttempts, emitter)
 	defer func() {
 		if len(p.Tasks) > 0 {
 			fmt.Print(telemetry.FormatExecutionSummary(p.Tasks, statsByID))
@@ -195,6 +201,7 @@ func runCtx(ctx context.Context, cfg Config) (retErr error) {
 		CommitMsg:     cfg.CommitMsg,
 		Sandbox:       cfg.Sandbox,
 		Runner:        cfg.Runner,
+		Events:        cfg.Events,
 	}
 
 	if cfg.TaskID == "" {

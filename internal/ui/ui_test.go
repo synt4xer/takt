@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
@@ -89,5 +90,74 @@ func TestWatchStatusAndFormat(t *testing.T) {
 	defer cancel()
 	if err := WatchStatus(ctx, statusPath, 50*time.Millisecond); err != nil {
 		t.Fatalf("WatchStatus failed on terminal status: %v", err)
+	}
+}
+
+func TestEventEmitterAndTrackerStreaming(t *testing.T) {
+	if err := ValidateEventFormat("text"); err != nil {
+		t.Fatalf("unexpected error for text: %v", err)
+	}
+	if err := ValidateEventFormat("JSON"); err != nil {
+		t.Fatalf("unexpected error for JSON: %v", err)
+	}
+	if err := ValidateEventFormat("xml"); err == nil {
+		t.Fatal("expected error for unsupported format")
+	}
+
+	if got := FormatMilestoneLine("T1", "edit: main.go"); got != "[T1] edit: main.go" {
+		t.Fatalf("unexpected formatted line: %q", got)
+	}
+	if got := FormatMilestoneLine("T1", "[T1] edit: main.go"); got != "[T1] edit: main.go" {
+		t.Fatalf("expected no duplicate prefix, got: %q", got)
+	}
+
+	var buf bytes.Buffer
+	if NewEventEmitter(&buf, "text") != nil {
+		t.Fatal("expected nil emitter for text format")
+	}
+	emitter := NewEventEmitter(&buf, "json")
+	if emitter == nil {
+		t.Fatal("expected non-nil json emitter")
+	}
+
+	tasks := []TaskInit{
+		{ID: "T1", Wave: 1, Status: "TODO", Thinking: "low"},
+		{ID: "T2", Wave: 1, Status: "TODO", Thinking: "medium"},
+	}
+	tracker := NewStatusTrackerWithEvents("", "feat/events", tasks, 3, emitter)
+	if tracker == nil {
+		t.Fatal("expected non-nil tracker when emitter is set even with empty statusPath")
+	}
+
+	var wg sync.WaitGroup
+	for _, id := range []string{"T1", "T2"} {
+		wg.Add(1)
+		go func(taskID string) {
+			defer wg.Done()
+			tracker.MarkStarted(taskID, 1)
+			tracker.MarkRunning(taskID, 1, "low")
+			tracker.UpdateMilestone(taskID, "edit: a.go")
+			tracker.UpdateMilestone(taskID, "edit: a.go") // duplicate should be suppressed
+			tracker.UpdateMilestone(taskID, "test: go test")
+			tracker.MarkFinished(taskID, "DONE")
+		}(id)
+	}
+	wg.Wait()
+
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	// Expected per task: task_started, task_attempt, 2 unique task_milestone, task_finished = 5 * 2 = 10
+	if len(lines) != 10 {
+		t.Fatalf("expected 10 deduplicated NDJSON lines, got %d:\n%s", len(lines), buf.String())
+	}
+	counts := make(map[string]int)
+	for _, line := range lines {
+		var ev ProgressEvent
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatalf("invalid NDJSON line %q: %v", line, err)
+		}
+		counts[ev.Type]++
+	}
+	if counts["task_started"] != 2 || counts["task_attempt"] != 2 || counts["task_milestone"] != 4 || counts["task_finished"] != 2 {
+		t.Fatalf("unexpected event counts: %+v", counts)
 	}
 }
