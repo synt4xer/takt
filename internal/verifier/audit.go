@@ -26,12 +26,40 @@ func RunCrossModelAudit(ctx context.Context, wtDir, auditorModel string, require
 	return RunCrossModelAuditWithRunner(ctx, nil, "pi", wtDir, auditorModel, requirements, acceptanceCriteria)
 }
 
+const maxAuditDiffBytes = 24 * 1024
+
+func buildAuditDiff(wtDir string) string {
+	diffOut, _ := vcs.GitOutput(wtDir, "diff", "HEAD")
+	untracked, err := vcs.GitOutput(wtDir, "ls-files", "--others", "--exclude-standard")
+	if err != nil || strings.TrimSpace(untracked) == "" {
+		return diffOut
+	}
+	var b strings.Builder
+	b.WriteString(diffOut)
+	for _, line := range strings.Split(untracked, "\n") {
+		f := strings.TrimSpace(line)
+		if f == "" {
+			continue
+		}
+		cmd := exec.Command("git", "diff", "--no-index", "--", "/dev/null", f)
+		cmd.Dir = wtDir
+		out, _ := cmd.Output()
+		if len(out) > 0 {
+			if b.Len() > 0 && !strings.HasSuffix(b.String(), "\n") {
+				b.WriteByte('\n')
+			}
+			b.Write(out)
+		}
+	}
+	return b.String()
+}
+
 // RunCrossModelAuditWithRunner runs a read-only cross-model diff audit using the specified runner
 // from registry (falling back to RunAuditCommand for "pi" or when registry is nil).
 func RunCrossModelAuditWithRunner(ctx context.Context, registry *worker.Registry, runnerName, wtDir, auditorModel string, requirements, acceptanceCriteria []string) error {
-	diffOut, _ := vcs.GitOutput(wtDir, "diff", "HEAD")
-	if len(diffOut) > 24*1024 {
-		diffOut = diffOut[:24*1024] + "\n... [truncated]"
+	diffOut := buildAuditDiff(wtDir)
+	if len(diffOut) > maxAuditDiffBytes {
+		return fmt.Errorf("cross-model auditor (%s) AUDIT: INCONCLUSIVE: diff size (%d bytes) exceeds %d-byte audit limit", auditorModel, len(diffOut), maxAuditDiffBytes)
 	}
 	var b strings.Builder
 	b.WriteString("You are a strict read-only diff auditor. Verify whether the diff satisfies all requirements and acceptance criteria.\n")
@@ -75,6 +103,9 @@ func RunCrossModelAuditWithRunner(ctx context.Context, registry *worker.Registry
 	}
 	if strings.Contains(out, "AUDIT: FAIL") {
 		return fmt.Errorf("cross-model auditor (%s) rejected diff:\n%s", auditorModel, trimTailLines(out, 20))
+	}
+	if strings.Contains(out, "AUDIT: INCONCLUSIVE") {
+		return fmt.Errorf("cross-model auditor (%s) returned INCONCLUSIVE:\n%s", auditorModel, trimTailLines(out, 20))
 	}
 	return nil
 }
