@@ -244,3 +244,71 @@ func TestAppendRunLedgerDoesNotPruneOldRuns(t *testing.T) {
 		t.Fatalf("expected PruneOldRuns to keep %d runs, got %d", MaxArchivedRuns, len(entries))
 	}
 }
+
+func TestPhaseDurationsReportLedgerAndHistoryBottleneck(t *testing.T) {
+	repo := t.TempDir()
+	phases := PhaseDurations{
+		QueueWait:     0.5,
+		WorktreeSetup: 6.0,
+		Worker:        2.5,
+		Gate:          0.8,
+		Integrate:     0.2,
+	}
+	task := plan.Task{
+		ID:            "T-PHASE",
+		Wave:          1,
+		Status:        plan.StatusDone,
+		Attempts:      1,
+		WritableFiles: []string{"internal/worker/worker.go"},
+	}
+	p := &plan.Plan{
+		FeatureBranch: "feat/phases",
+		Tasks:         []plan.Task{task},
+	}
+	stats := map[string]TaskExecStats{
+		"T-PHASE": {
+			Duration: 10 * time.Second,
+			Phases:   phases,
+		},
+	}
+
+	reportPath := filepath.Join(repo, ".agents", "last-run.json")
+	if err := WriteRunReport(reportPath, p, stats, time.Now().Add(-10*time.Second), nil); err != nil {
+		t.Fatalf("WriteRunReport: %v", err)
+	}
+	repData, err := os.ReadFile(reportPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"phases"`, `"queue_wait": 0.5`, `"worktree_setup": 6`, `"worker": 2.5`, `"gate": 0.8`, `"integrate": 0.2`} {
+		if !strings.Contains(string(repData), want) {
+			t.Fatalf("expected report JSON to contain %s, got:\n%s", want, string(repData))
+		}
+	}
+
+	runID := "20260101T020000Z"
+	if err := AppendRunLedgerWithPhases(repo, runID, task, 10*time.Second, phases, worker.UsageMetrics{}); err != nil {
+		t.Fatalf("AppendRunLedgerWithPhases: %v", err)
+	}
+	ledgerData, err := os.ReadFile(filepath.Join(repo, ".agents", "runs", runID, "ledger.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(ledgerData), `"worktree_setup":6`) {
+		t.Fatalf("expected ledger to record phase durations, got:\n%s", string(ledgerData))
+	}
+
+	RecordTaskHistoryWithPhases(repo, runID, task, 10*time.Second, phases, worker.UsageMetrics{}, "")
+	hist, err := LoadHistory(filepath.Join(repo, ".agents", "history.jsonl"))
+	if err != nil {
+		t.Fatalf("LoadHistory: %v", err)
+	}
+	if len(hist) != 1 || hist[0].Phases == nil || hist[0].Phases.WorktreeSetup != 6.0 {
+		t.Fatalf("expected history record with phases, got: %+v", hist)
+	}
+
+	recs := RecommendForTasks(hist, []string{"T-PHASE"}, map[string][]string{"T-PHASE": {"internal/worker"}})
+	if len(recs) != 1 || !strings.Contains(recs[0].Bottleneck, "worktree_setup (60%") {
+		t.Fatalf("expected worktree_setup bottleneck recommendation, got: %+v", recs)
+	}
+}

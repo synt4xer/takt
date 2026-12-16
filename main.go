@@ -610,8 +610,13 @@ func runDryRun(repoRoot string, cfg Config, p *plan.Plan) error {
 			taskPkgs[t.ID] = telemetry.ExtractPackages(t.WritableFiles)
 		}
 		for _, rec := range telemetry.RecommendForTasks(histRecs, taskIDs, taskPkgs) {
-			fmt.Printf("[HIST] %s: fail_fast=%.2f timeout=%s thinking=%s model=%s (%s)\n",
-				rec.TaskID, rec.FailFastScore, rec.RecommendedTimeout, rec.RecommendedThink, rec.RecommendedModel, rec.Reason)
+			if rec.Bottleneck != "" {
+				fmt.Printf("[HIST] %s: fail_fast=%.2f timeout=%s thinking=%s model=%s bottleneck=%s (%s)\n",
+					rec.TaskID, rec.FailFastScore, rec.RecommendedTimeout, rec.RecommendedThink, rec.RecommendedModel, rec.Bottleneck, rec.Reason)
+			} else {
+				fmt.Printf("[HIST] %s: fail_fast=%.2f timeout=%s thinking=%s model=%s (%s)\n",
+					rec.TaskID, rec.FailFastScore, rec.RecommendedTimeout, rec.RecommendedThink, rec.RecommendedModel, rec.Reason)
+			}
 		}
 	}
 

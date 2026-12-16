@@ -80,17 +80,41 @@ func ExecuteTaskWithRetries(
 	tracker *ui.StatusTracker,
 	registry *worker.Registry,
 ) ([]string, plan.Task, worker.UsageMetrics, error) {
+	changed, updated, usage, _, err := executeTaskWithRetriesPhases(
+		parentCtx, repoRoot, wtDir, p, t, cfg, feedback, planMu, planPath, taskIdx, limiter, tracker, registry,
+	)
+	return changed, updated, usage, err
+}
+
+func executeTaskWithRetriesPhases(
+	parentCtx context.Context,
+	repoRoot string,
+	wtDir string,
+	p *plan.Plan,
+	t plan.Task,
+	cfg RunConfig,
+	feedback string,
+	planMu *sync.Mutex,
+	planPath string,
+	taskIdx int,
+	limiter *worker.RateLimiter,
+	tracker *ui.StatusTracker,
+	registry *worker.Registry,
+) ([]string, plan.Task, worker.UsageMetrics, telemetry.PhaseDurations, error) {
 	var totalUsage worker.UsageMetrics
+	var phases telemetry.PhaseDurations
 	if cfg.SkipWorker || t.Status == plan.StatusGatePassed || t.Status == plan.StatusIntegrateFailed {
 		if !vcs.HasUncommittedWorktreeChanges(wtDir) && vcs.HasUnintegratedWorktreeCommit(repoRoot, t.ID) {
-			return nil, t, totalUsage, nil
+			return nil, t, totalUsage, phases, nil
 		}
 		auditorRunner := plan.ResolveAuditorRunner(p, cfg.Runner)
+		gateStart := time.Now()
 		changed, err := gate.RunDeterministicGateWithRunner(parentCtx, wtDir, t, p.AuditorModel, registry, auditorRunner)
+		phases.Gate += time.Since(gateStart).Seconds()
 		if err != nil {
 			t.LastError = gate.TrimTailLines(err.Error(), maxErrorTailLines)
 		}
-		return changed, t, totalUsage, err
+		return changed, t, totalUsage, phases, err
 	}
 
 	env := worker.SanitizeWorkerEnv(os.Environ(), p.ExcludeRules, p.ForceInlineRules)
@@ -100,7 +124,7 @@ func ExecuteTaskWithRetries(
 	rateLimitRetries := 0
 	for attempt := 1; attempt <= plan.MaxAttempts; attempt++ {
 		if err := parentCtx.Err(); err != nil {
-			return nil, t, totalUsage, err
+			return nil, t, totalUsage, phases, err
 		}
 		t.Attempts++
 		thinking := plan.ResolveThinking(t.Thinking, attempt)
@@ -133,8 +157,10 @@ func ExecuteTaskWithRetries(
 		}
 
 		if limiter != nil {
+			waitStart := time.Now()
 			limiter.WaitIfCoolingDown()
 			limiter.AcquireSlot()
+			phases.QueueWait += time.Since(waitStart).Seconds()
 		}
 
 		taskTimeout, timeoutErr := plan.ResolveTaskTimeout(t.Timeout, cfg.Timeout)
@@ -154,6 +180,7 @@ func ExecuteTaskWithRetries(
 			attemptUsage worker.UsageMetrics
 			runErr       error
 		)
+		workerStart := time.Now()
 		if strings.EqualFold(runnerName, "pi") {
 			workerOut, attemptUsage, runErr = worker.RunPiWorkerWithProgressSandbox(ctx, wtDir, repoRoot, model, thinking, prompt, env, t.ID, attempt, plan.MaxAttempts, cfg.IdleTimeout, cfg.Sandbox, func(milestone string) {
 				tracker.UpdateMilestone(t.ID, milestone)
@@ -184,6 +211,7 @@ func ExecuteTaskWithRetries(
 				},
 			})
 		}
+		phases.Worker += time.Since(workerStart).Seconds()
 		cancel()
 		if limiter != nil {
 			limiter.ReleaseSlot()
@@ -193,7 +221,7 @@ func ExecuteTaskWithRetries(
 		if runErr != nil {
 			if parentCtx.Err() != nil {
 				t.Attempts--
-				return nil, t, totalUsage, parentCtx.Err()
+				return nil, t, totalUsage, phases, parentCtx.Err()
 			}
 			if worker.IsRateLimitError(workerOut, runErr) && rateLimitRetries < worker.MaxRateLimitRetries {
 				rateLimitRetries++
@@ -206,7 +234,7 @@ func ExecuteTaskWithRetries(
 				fmt.Printf("[%s] rate limit (429) detected; backing off %s before retry (%d/%d)\n", t.ID, backoff.Round(time.Millisecond), rateLimitRetries, worker.MaxRateLimitRetries)
 				select {
 				case <-parentCtx.Done():
-					return nil, t, totalUsage, parentCtx.Err()
+					return nil, t, totalUsage, phases, parentCtx.Err()
 				case <-time.After(backoff):
 				}
 				continue
@@ -234,10 +262,12 @@ func ExecuteTaskWithRetries(
 		}
 
 		auditorRunner := plan.ResolveAuditorRunner(p, cfg.Runner)
+		gateStart := time.Now()
 		changed, gateErr := gate.RunDeterministicGateWithRunner(parentCtx, wtDir, t, p.AuditorModel, registry, auditorRunner)
+		phases.Gate += time.Since(gateStart).Seconds()
 		if gateErr != nil {
 			if parentCtx.Err() != nil {
-				return nil, t, totalUsage, parentCtx.Err()
+				return nil, t, totalUsage, phases, parentCtx.Err()
 			}
 			lastErr = gateErr
 			t.LastError = gate.TrimTailLines(gateErr.Error(), maxErrorTailLines)
@@ -249,10 +279,10 @@ func ExecuteTaskWithRetries(
 			continue
 		}
 
-		return changed, t, totalUsage, nil
+		return changed, t, totalUsage, phases, nil
 	}
 
-	return nil, t, totalUsage, lastErr
+	return nil, t, totalUsage, phases, lastErr
 }
 
 func runTaskWithAdapter(ctx context.Context, registry *worker.Registry, runnerName string, req worker.RunRequest) (string, worker.UsageMetrics, error) {
@@ -319,6 +349,7 @@ func RunDAG(
 		changedFiles []string
 		updatedTask  plan.Task
 		usage        worker.UsageMetrics
+		phases       telemetry.PhaseDurations
 		duration     time.Duration
 		err          error
 	}
@@ -386,20 +417,26 @@ func RunDAG(
 				tracker.MarkStarted(taskSnapshot.ID, taskSnapshot.Wave)
 				go func(taskIdx int, snap plan.Task) {
 					taskStart := time.Now()
+					var phases telemetry.PhaseDurations
 					if limiter != nil {
+						waitStart := time.Now()
 						limiter.WaitIfCoolingDown()
+						phases.QueueWait += time.Since(waitStart).Seconds()
 					}
+					setupStart := time.Now()
 					dir, prepErr := prewarmer.TakeOrPrepare(snap)
+					phases.WorktreeSetup += time.Since(setupStart).Seconds()
 					if prepErr != nil {
 						doneCh <- dagResult{
 							idx:         taskIdx,
 							updatedTask: snap,
+							phases:      phases,
 							duration:    time.Since(taskStart),
 							err:         fmt.Errorf("prepare worktree: %w", prepErr),
 						}
 						return
 					}
-					changed, updated, usage, execErr := ExecuteTaskWithRetries(
+					changed, updated, usage, execPhases, execErr := executeTaskWithRetriesPhases(
 						ctx,
 						repoRoot,
 						dir,
@@ -414,14 +451,17 @@ func RunDAG(
 						tracker,
 						registry,
 					)
+					phases.Add(execPhases)
 					var wtHead string
 					var commitErr error
 					if execErr == nil {
+						intStart := time.Now()
 						if err := plan.ValidateCommitMessage(updated.CommitMessage); err != nil {
 							commitErr = fmt.Errorf("invalid commit_message: %w", err)
 						} else {
 							wtHead, commitErr = vcs.CommitWorktree(repoRoot, dir, updated.ID, updated.CommitMessage, changed)
 						}
+						phases.Integrate += time.Since(intStart).Seconds()
 					}
 					doneCh <- dagResult{
 						idx:          taskIdx,
@@ -431,6 +471,7 @@ func RunDAG(
 						changedFiles: changed,
 						updatedTask:  updated,
 						usage:        usage,
+						phases:       phases,
 						duration:     time.Since(taskStart),
 						err:          execErr,
 					}
@@ -450,7 +491,7 @@ func RunDAG(
 		planMu.Lock()
 		p.Tasks[res.idx] = res.updatedTask
 		t := p.Tasks[res.idx]
-		statsByID[t.ID] = telemetry.TaskExecStats{Duration: res.duration, Usage: res.usage}
+		statsByID[t.ID] = telemetry.TaskExecStats{Duration: res.duration, Usage: res.usage, Phases: res.phases}
 		if ctx.Err() != nil {
 			planMu.Unlock()
 			continue
@@ -462,8 +503,8 @@ func RunDAG(
 			_ = plan.SavePlan(cfg.PlanPath, p)
 			updatedBlocked := p.Tasks[res.idx]
 			planMu.Unlock()
-			_ = telemetry.AppendRunLedger(repoRoot, runID, updatedBlocked, res.duration, res.usage)
-			telemetry.RecordTaskHistory(repoRoot, runID, updatedBlocked, res.duration, res.usage, res.err.Error())
+			_ = telemetry.AppendRunLedgerWithPhases(repoRoot, runID, updatedBlocked, res.duration, res.phases, res.usage)
+			telemetry.RecordTaskHistoryWithPhases(repoRoot, runID, updatedBlocked, res.duration, res.phases, res.usage, res.err.Error())
 			tracker.MarkFinished(t.ID, plan.StatusBlocked)
 			fmt.Printf("[BLOCKED] %s: %v\n", t.ID, res.err)
 			dagErrors = append(dagErrors, fmt.Sprintf("%s: %v", t.ID, res.err))
@@ -475,6 +516,7 @@ func RunDAG(
 
 		var hash string
 		var intErr error
+		intStart := time.Now()
 		if res.commitErr != nil {
 			intErr = res.commitErr
 		} else {
@@ -483,15 +525,17 @@ func RunDAG(
 				return ResolveMergeConflicts(ctx, repoRoot, p, t, cfg, registry, conflictFiles)
 			})
 		}
+		res.phases.Integrate += time.Since(intStart).Seconds()
 		if intErr != nil {
 			planMu.Lock()
 			p.Tasks[res.idx].Status = plan.StatusIntegrateFailed
 			p.Tasks[res.idx].LastError = gate.TrimTailLines(intErr.Error(), maxErrorTailLines)
 			telemetry.RecordTaskTelemetry(p, res.idx, res.duration, res.usage)
+			statsByID[t.ID] = telemetry.TaskExecStats{Duration: res.duration, Usage: res.usage, Phases: res.phases}
 			_ = plan.SavePlan(cfg.PlanPath, p)
 			updatedIntFailed := p.Tasks[res.idx]
 			planMu.Unlock()
-			_ = telemetry.AppendRunLedger(repoRoot, runID, updatedIntFailed, res.duration, res.usage)
+			_ = telemetry.AppendRunLedgerWithPhases(repoRoot, runID, updatedIntFailed, res.duration, res.phases, res.usage)
 			tracker.MarkFinished(t.ID, plan.StatusIntegrateFailed)
 			fmt.Printf("[INTEGRATE_FAILED] %s: %v\n", t.ID, intErr)
 			dagErrors = append(dagErrors, fmt.Sprintf("%s integrate: %v", t.ID, intErr))
@@ -503,7 +547,7 @@ func RunDAG(
 		p.Tasks[res.idx].CommitHash = hash
 		p.Tasks[res.idx].LastError = ""
 		telemetry.RecordTaskTelemetry(p, res.idx, res.duration, res.usage)
-		statsByID[t.ID] = telemetry.TaskExecStats{Duration: res.duration, Usage: res.usage, CommitHash: hash}
+		statsByID[t.ID] = telemetry.TaskExecStats{Duration: res.duration, Usage: res.usage, CommitHash: hash, Phases: res.phases}
 		if err := plan.SavePlan(cfg.PlanPath, p); err != nil {
 			planMu.Unlock()
 			return err
@@ -524,8 +568,8 @@ func RunDAG(
 				onClean(taskID)
 			}
 		}(t.ID)
-		_ = telemetry.AppendRunLedger(repoRoot, runID, updatedDoneTask, res.duration, res.usage)
-		telemetry.RecordTaskHistory(repoRoot, runID, updatedDoneTask, res.duration, res.usage, "")
+		_ = telemetry.AppendRunLedgerWithPhases(repoRoot, runID, updatedDoneTask, res.duration, res.phases, res.usage)
+		telemetry.RecordTaskHistoryWithPhases(repoRoot, runID, updatedDoneTask, res.duration, res.phases, res.usage, "")
 		tracker.MarkFinished(t.ID, plan.StatusDone)
 
 		if err := telemetry.AppendReviewEntry(cfg.ReviewPath, updatedDoneTask, t.CommitMessage, hash, res.changedFiles, res.usage); err != nil {
@@ -636,11 +680,13 @@ func RunSingleTask(
 		fmt.Printf("==> Wave %d (%d task(s))\n", waveNum, len(indices))
 
 		worktreeDirs := make(map[string]string, len(indices))
+		setupDurByID := make(map[string]float64, len(indices))
 		for _, idx := range indices {
 			t := p.Tasks[idx]
 			copies := make([]string, 0, len(p.WorktreeCopies)+len(t.WorktreeCopies))
 			copies = append(copies, p.WorktreeCopies...)
 			copies = append(copies, t.WorktreeCopies...)
+			setupStart := time.Now()
 			wtDir, err := vcs.PrepareWorktree(repoRoot, vcs.WorktreeOptions{
 				Context:          ctx,
 				TaskID:           t.ID,
@@ -653,6 +699,7 @@ func RunSingleTask(
 				ExcludeRules:     p.ExcludeRules,
 				ForceInlineRules: p.ForceInlineRules,
 			})
+			setupDurByID[t.ID] = time.Since(setupStart).Seconds()
 			if err != nil {
 				return fmt.Errorf("prepare worktree %s: %w", t.ID, err)
 			}
@@ -663,6 +710,7 @@ func RunSingleTask(
 			idx          int
 			changedFiles []string
 			usage        worker.UsageMetrics
+			phases       telemetry.PhaseDurations
 			duration     time.Duration
 			err          error
 		}
@@ -691,7 +739,7 @@ func RunSingleTask(
 				tracker.MarkStarted(taskSnapshot.ID, taskSnapshot.Wave)
 				wtDir := worktreeDirs[taskSnapshot.ID]
 				taskStart := time.Now()
-				changed, updatedTask, usage, execErr := ExecuteTaskWithRetries(
+				changed, updatedTask, usage, phases, execErr := executeTaskWithRetriesPhases(
 					ctx,
 					repoRoot,
 					wtDir,
@@ -706,10 +754,12 @@ func RunSingleTask(
 					tracker,
 					registry,
 				)
+				phases.WorktreeSetup += setupDurByID[taskSnapshot.ID]
 				results[pos] = workerResult{
 					idx:          taskIdx,
 					changedFiles: changed,
 					usage:        usage,
+					phases:       phases,
 					duration:     time.Since(taskStart),
 					err:          execErr,
 				}
@@ -740,7 +790,7 @@ func RunSingleTask(
 			waveUsage.Add(res.usage)
 			waveChanged = append(waveChanged, res.changedFiles...)
 			t := p.Tasks[res.idx]
-			statsByID[t.ID] = telemetry.TaskExecStats{Duration: res.duration, Usage: res.usage}
+			statsByID[t.ID] = telemetry.TaskExecStats{Duration: res.duration, Usage: res.usage, Phases: res.phases}
 			if res.err != nil {
 				p.Tasks[res.idx].Status = plan.StatusBlocked
 				p.Tasks[res.idx].LastError = gate.TrimTailLines(res.err.Error(), maxErrorTailLines)
@@ -748,7 +798,8 @@ func RunSingleTask(
 				if err := plan.SavePlan(cfg.PlanPath, p); err != nil {
 					return err
 				}
-				_ = telemetry.AppendRunLedger(repoRoot, runID, p.Tasks[res.idx], res.duration, res.usage)
+				_ = telemetry.AppendRunLedgerWithPhases(repoRoot, runID, p.Tasks[res.idx], res.duration, res.phases, res.usage)
+				telemetry.RecordTaskHistoryWithPhases(repoRoot, runID, p.Tasks[res.idx], res.duration, res.phases, res.usage, res.err.Error())
 				tracker.MarkFinished(t.ID, plan.StatusBlocked)
 				waveErrors = append(waveErrors, fmt.Sprintf("%s: %v", t.ID, res.err))
 				continue
@@ -769,19 +820,22 @@ func RunSingleTask(
 			}
 			var hash string
 			var intErr error
+			intStart := time.Now()
 			if err := plan.ValidateCommitMessage(commitMsg); err != nil {
 				intErr = fmt.Errorf("invalid commit_message: %w", err)
 			} else {
 				hash, intErr = vcs.IntegrateWorktree(repoRoot, worktreeDirs[t.ID], t.ID, commitMsg, res.changedFiles, onClean)
 			}
+			res.phases.Integrate += time.Since(intStart).Seconds()
 			if intErr != nil {
 				p.Tasks[res.idx].Status = plan.StatusIntegrateFailed
 				p.Tasks[res.idx].LastError = gate.TrimTailLines(intErr.Error(), maxErrorTailLines)
 				telemetry.RecordTaskTelemetry(p, res.idx, res.duration, res.usage)
+				statsByID[t.ID] = telemetry.TaskExecStats{Duration: res.duration, Usage: res.usage, Phases: res.phases}
 				if err := plan.SavePlan(cfg.PlanPath, p); err != nil {
 					return err
 				}
-				_ = telemetry.AppendRunLedger(repoRoot, runID, p.Tasks[res.idx], res.duration, res.usage)
+				_ = telemetry.AppendRunLedgerWithPhases(repoRoot, runID, p.Tasks[res.idx], res.duration, res.phases, res.usage)
 				tracker.MarkFinished(t.ID, plan.StatusIntegrateFailed)
 				waveErrors = append(waveErrors, fmt.Sprintf("%s integrate: %v", t.ID, intErr))
 				continue
@@ -791,11 +845,12 @@ func RunSingleTask(
 			p.Tasks[res.idx].CommitHash = hash
 			p.Tasks[res.idx].LastError = ""
 			telemetry.RecordTaskTelemetry(p, res.idx, res.duration, res.usage)
-			statsByID[t.ID] = telemetry.TaskExecStats{Duration: res.duration, Usage: res.usage, CommitHash: hash}
+			statsByID[t.ID] = telemetry.TaskExecStats{Duration: res.duration, Usage: res.usage, CommitHash: hash, Phases: res.phases}
 			if err := plan.SavePlan(cfg.PlanPath, p); err != nil {
 				return err
 			}
-			_ = telemetry.AppendRunLedger(repoRoot, runID, p.Tasks[res.idx], res.duration, res.usage)
+			_ = telemetry.AppendRunLedgerWithPhases(repoRoot, runID, p.Tasks[res.idx], res.duration, res.phases, res.usage)
+			telemetry.RecordTaskHistoryWithPhases(repoRoot, runID, p.Tasks[res.idx], res.duration, res.phases, res.usage, "")
 			tracker.MarkFinished(t.ID, plan.StatusDone)
 			if err := telemetry.AppendReviewEntry(cfg.ReviewPath, p.Tasks[res.idx], commitMsg, hash, res.changedFiles, res.usage); err != nil {
 				return err

@@ -18,11 +18,71 @@ import (
 
 const MaxArchivedRuns = 20
 
+// PhaseDurations records per-phase execution timings (in seconds) for a task.
+type PhaseDurations struct {
+	QueueWait     float64 `json:"queue_wait,omitempty"`
+	WorktreeSetup float64 `json:"worktree_setup,omitempty"`
+	Worker        float64 `json:"worker,omitempty"`
+	Gate          float64 `json:"gate,omitempty"`
+	Integrate     float64 `json:"integrate,omitempty"`
+}
+
+// HasData reports whether any phase duration is non-zero.
+func (p PhaseDurations) HasData() bool {
+	return p.QueueWait > 0 || p.WorktreeSetup > 0 || p.Worker > 0 || p.Gate > 0 || p.Integrate > 0
+}
+
+// Add accumulates another PhaseDurations into p.
+func (p *PhaseDurations) Add(other PhaseDurations) {
+	p.QueueWait += other.QueueWait
+	p.WorktreeSetup += other.WorktreeSetup
+	p.Worker += other.Worker
+	p.Gate += other.Gate
+	p.Integrate += other.Integrate
+}
+
+// Ptr returns a heap copy when any phase is non-zero, or nil otherwise.
+func (p PhaseDurations) Ptr() *PhaseDurations {
+	if !p.HasData() {
+		return nil
+	}
+	cp := p
+	return &cp
+}
+
+// Bottleneck returns the phase name with the highest duration, its duration, and its share [0..1].
+func (p PhaseDurations) Bottleneck() (string, float64, float64) {
+	total := p.QueueWait + p.WorktreeSetup + p.Worker + p.Gate + p.Integrate
+	if total <= 0 {
+		return "", 0, 0
+	}
+	phases := []struct {
+		name string
+		val  float64
+	}{
+		{"queue_wait", p.QueueWait},
+		{"worktree_setup", p.WorktreeSetup},
+		{"worker", p.Worker},
+		{"gate", p.Gate},
+		{"integrate", p.Integrate},
+	}
+	bestName := phases[0].name
+	bestVal := phases[0].val
+	for _, ph := range phases[1:] {
+		if ph.val > bestVal {
+			bestName = ph.name
+			bestVal = ph.val
+		}
+	}
+	return bestName, bestVal, bestVal / total
+}
+
 // TaskExecStats captures per-task execution duration, token usage, and integrated commit hash.
 type TaskExecStats struct {
 	Duration   time.Duration
 	Usage      worker.UsageMetrics
 	CommitHash string
+	Phases     PhaseDurations
 }
 
 // TaskReport is the per-task entry in RunReport.
@@ -32,6 +92,7 @@ type TaskReport struct {
 	Status      string              `json:"status"`
 	Attempts    int                 `json:"attempts"`
 	DurationSec float64             `json:"duration_sec"`
+	Phases      *PhaseDurations     `json:"phases,omitempty"`
 	CommitHash  string              `json:"commit_hash,omitempty"`
 	Usage       worker.UsageMetrics `json:"usage,omitempty"`
 	LastError   string              `json:"last_error,omitempty"`
@@ -57,6 +118,7 @@ type runLedgerEntry struct {
 	Status      string              `json:"status"`
 	Attempts    int                 `json:"attempts"`
 	DurationSec float64             `json:"duration_sec"`
+	Phases      *PhaseDurations     `json:"phases,omitempty"`
 	CommitHash  string              `json:"commit_hash,omitempty"`
 	Usage       worker.UsageMetrics `json:"usage"`
 	Timestamp   string              `json:"timestamp"`
@@ -151,6 +213,7 @@ func WriteRunReport(reportPath string, p *plan.Plan, stats map[string]TaskExecSt
 			Status:      t.Status,
 			Attempts:    t.Attempts,
 			DurationSec: durSec,
+			Phases:      st.Phases.Ptr(),
 			CommitHash:  commitHash,
 			Usage:       usage,
 			LastError:   t.LastError,
@@ -193,6 +256,11 @@ func RecordTaskTelemetry(p *plan.Plan, idx int, dur time.Duration, usage worker.
 
 // AppendRunLedger appends a per-task telemetry entry to .agents/runs/<runID>/ledger.jsonl.
 func AppendRunLedger(repoRoot, runID string, t plan.Task, dur time.Duration, usage worker.UsageMetrics) error {
+	return AppendRunLedgerWithPhases(repoRoot, runID, t, dur, PhaseDurations{}, usage)
+}
+
+// AppendRunLedgerWithPhases appends a per-task telemetry entry with phase timings to .agents/runs/<runID>/ledger.jsonl.
+func AppendRunLedgerWithPhases(repoRoot, runID string, t plan.Task, dur time.Duration, phases PhaseDurations, usage worker.UsageMetrics) error {
 	if strings.TrimSpace(repoRoot) == "" || strings.TrimSpace(runID) == "" {
 		return nil
 	}
@@ -207,6 +275,7 @@ func AppendRunLedger(repoRoot, runID string, t plan.Task, dur time.Duration, usa
 		Status:      t.Status,
 		Attempts:    t.Attempts,
 		DurationSec: dur.Seconds(),
+		Phases:      phases.Ptr(),
 		CommitHash:  t.CommitHash,
 		Usage:       usage,
 		Timestamp:   time.Now().UTC().Format(time.RFC3339),
@@ -324,6 +393,11 @@ func AppendReviewEntry(reviewPath string, t plan.Task, commitMsg, hash string, f
 
 // RecordTaskHistory appends a HistoryRecord to .agents/history.jsonl.
 func RecordTaskHistory(repoRoot, runID string, t plan.Task, dur time.Duration, usage worker.UsageMetrics, errMsg string) {
+	RecordTaskHistoryWithPhases(repoRoot, runID, t, dur, PhaseDurations{}, usage, errMsg)
+}
+
+// RecordTaskHistoryWithPhases appends a HistoryRecord with phase timings to .agents/history.jsonl.
+func RecordTaskHistoryWithPhases(repoRoot, runID string, t plan.Task, dur time.Duration, phases PhaseDurations, usage worker.UsageMetrics, errMsg string) {
 	if strings.TrimSpace(repoRoot) == "" {
 		return
 	}
@@ -335,6 +409,7 @@ func RecordTaskHistory(repoRoot, runID string, t plan.Task, dur time.Duration, u
 		Status:          t.Status,
 		Attempts:        t.Attempts,
 		DurationSec:     dur.Seconds(),
+		Phases:          phases.Ptr(),
 		FailureCategory: ClassifyFailure(errMsg),
 		Model:           t.Model,
 		Thinking:        t.Thinking,

@@ -19,10 +19,11 @@ type HistoryRecord struct {
 	RunID           string   `json:"run_id,omitempty"`
 	TaskID          string   `json:"task_id"`
 	Packages        []string `json:"packages,omitempty"`
-	Status          string   `json:"status"`
-	Attempts        int      `json:"attempts"`
-	DurationSec     float64  `json:"duration_sec"`
-	FailureCategory string   `json:"failure_category"` // none, hook, compile, test, timeout, scope, verifier, other
+	Status          string          `json:"status"`
+	Attempts        int             `json:"attempts"`
+	DurationSec     float64         `json:"duration_sec"`
+	Phases          *PhaseDurations `json:"phases,omitempty"`
+	FailureCategory string          `json:"failure_category"` // none, hook, compile, test, timeout, scope, verifier, other
 	Model           string   `json:"model,omitempty"`
 	Thinking        string   `json:"thinking,omitempty"`
 	CacheHitRate    float64  `json:"cache_hit_rate,omitempty"`
@@ -35,6 +36,7 @@ type TaskRecommendation struct {
 	RecommendedModel   string
 	RecommendedThink   string
 	FailFastScore      float64
+	Bottleneck         string
 	Reason             string
 }
 
@@ -155,13 +157,15 @@ func RecommendForTasks(records []HistoryRecord, taskIDs []string, taskPackages m
 	}
 
 	type bucketStats struct {
-		total       int
-		failures    int
-		timeouts    int
-		maxDuration float64
-		modelWins   map[string]int
-		modelTotals map[string]int
-		thinkWins   map[string]int
+		total        int
+		failures     int
+		timeouts     int
+		maxDuration  float64
+		modelWins    map[string]int
+		modelTotals  map[string]int
+		thinkWins    map[string]int
+		phaseTotals  PhaseDurations
+		phaseSamples int
 	}
 
 	newStats := func() *bucketStats {
@@ -194,6 +198,10 @@ func RecommendForTasks(records []HistoryRecord, taskIDs []string, taskPackages m
 			}
 			if rec.Thinking != "" && rec.Status == "DONE" {
 				b.thinkWins[rec.Thinking]++
+			}
+			if rec.Phases != nil && rec.Phases.HasData() {
+				b.phaseTotals.Add(*rec.Phases)
+				b.phaseSamples++
 			}
 		}
 		if rec.TaskID != "" {
@@ -243,6 +251,8 @@ func RecommendForTasks(records []HistoryRecord, taskIDs []string, taskPackages m
 				for t, c := range b.thinkWins {
 					agg.thinkWins[t] += c
 				}
+				agg.phaseTotals.Add(b.phaseTotals)
+				agg.phaseSamples += b.phaseSamples
 			}
 		}
 		if agg.total == 0 {
@@ -291,6 +301,12 @@ func RecommendForTasks(records []HistoryRecord, taskIDs []string, taskPackages m
 		}
 		if bestModel != "" && bestScore >= 0.5 {
 			rec.RecommendedModel = bestModel
+		}
+		if agg.phaseSamples > 0 {
+			if name, totalVal, share := agg.phaseTotals.Bottleneck(); name != "" {
+				avgVal := totalVal / float64(agg.phaseSamples)
+				rec.Bottleneck = fmt.Sprintf("%s (%.0f%%, avg %.1fs)", name, share*100, avgVal)
+			}
 		}
 		if len(reasons) == 0 {
 			reasons = append(reasons, fmt.Sprintf("samples=%d success_rate=%.0f%%", agg.total, (1-failRate)*100))
