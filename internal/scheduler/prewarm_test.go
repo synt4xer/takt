@@ -7,9 +7,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/synt4xer/takt/internal/plan"
 	"github.com/synt4xer/takt/internal/vcs"
+	"github.com/synt4xer/takt/internal/worker"
 )
 
 func initTempGitRepo(t *testing.T) string {
@@ -90,5 +92,46 @@ func TestWorktreePrewarmerRebasesAndCleansUnused(t *testing.T) {
 
 	if _, err := os.Stat(filepath.Join(repo, ".worktrees", "T3")); !os.IsNotExist(err) {
 		t.Fatalf("expected unclaimed prewarmed T3 worktree to be cleaned up, stat err=%v", err)
+	}
+}
+
+func TestPrewarmAndPrepareDecoupledFromRateLimitCooldown(t *testing.T) {
+	repo := initTempGitRepo(t)
+	tasks := []plan.Task{
+		{ID: "T1", Wave: 1, Status: plan.StatusInProgress},
+		{ID: "T2", Wave: 1, Status: plan.StatusTodo},
+	}
+	p := &plan.Plan{Tasks: tasks}
+	var wtMu sync.Mutex
+	pw := newWorktreePrewarmer(repo, p, RunConfig{Concurrency: 2}, &wtMu)
+
+	rl := worker.NewRateLimiter(2)
+	backoff, _ := rl.RecordRunnerRateLimit("pi")
+	if backoff < 2*time.Second {
+		t.Fatalf("expected cooldown backoff >= 2s, got %v", backoff)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		pw.PrewarmCandidates(tasks, map[int]bool{0: true}, 2)
+		dir, _, err := prepareTaskWorktree(pw, tasks[1], nil)
+		if err != nil {
+			done <- err
+			return
+		}
+		if _, statErr := os.Stat(dir); statErr != nil {
+			done <- statErr
+			return
+		}
+		done <- vcs.CleanWorktree(repo, "T2", nil)
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("prewarm/prepare failed during active cooldown: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("prewarm/prepare blocked on active API rate-limit cooldown")
 	}
 }

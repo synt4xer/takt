@@ -377,6 +377,19 @@ func markTasksInProgress(planPath string, p *plan.Plan, mu *sync.Mutex, indices 
 	return snapshots
 }
 
+func prepareTaskWorktree(prewarmer *worktreePrewarmer, snap plan.Task, tracker *ui.StatusTracker) (string, float64, error) {
+	if tracker != nil {
+		tracker.UpdatePhase(snap.ID, "worktree_setup")
+	}
+	setupStart := time.Now()
+	dir, err := prewarmer.TakeOrPrepare(snap)
+	setupSec := time.Since(setupStart).Seconds()
+	if tracker != nil {
+		tracker.RecordPhaseDuration(snap.ID, "worktree_setup", setupSec)
+	}
+	return dir, setupSec, err
+}
+
 // RunDAG executes all pending tasks in p using critical-path DAG scheduling, late worktree
 // materialization, and asynchronous wave_checks.
 func RunDAG(
@@ -477,20 +490,8 @@ func RunDAG(
 				go func(taskIdx int, snap plan.Task) {
 					taskStart := time.Now()
 					var phases telemetry.PhaseDurations
-					if limiter != nil {
-						tracker.UpdatePhase(snap.ID, "queue_wait")
-						waitStart := time.Now()
-						limiter.WaitIfRunnerCoolingDown(plan.ResolveTaskRunner(snap, p, cfg.Runner))
-						waitSec := time.Since(waitStart).Seconds()
-						phases.QueueWait += waitSec
-						tracker.RecordPhaseDuration(snap.ID, "queue_wait", waitSec)
-					}
-					tracker.UpdatePhase(snap.ID, "worktree_setup")
-					setupStart := time.Now()
-					dir, prepErr := prewarmer.TakeOrPrepare(snap)
-					setupSec := time.Since(setupStart).Seconds()
+					dir, setupSec, prepErr := prepareTaskWorktree(prewarmer, snap, tracker)
 					phases.WorktreeSetup += setupSec
-					tracker.RecordPhaseDuration(snap.ID, "worktree_setup", setupSec)
 					if prepErr != nil {
 						doneCh <- dagResult{
 							idx:         taskIdx,
