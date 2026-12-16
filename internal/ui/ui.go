@@ -20,12 +20,14 @@ type TaskLiveStatus struct {
 	ID            string               `json:"id"`
 	Wave          int                  `json:"wave"`
 	Status        string               `json:"status"`
+	Phase         string               `json:"phase,omitempty"`
 	Attempt       int                  `json:"attempt"`
 	MaxAttempts   int                  `json:"max_attempts"`
 	Thinking      string               `json:"thinking,omitempty"`
 	LastMilestone string               `json:"last_milestone,omitempty"`
 	LogTail       string               `json:"log_tail,omitempty"`
 	Usage         *worker.UsageMetrics `json:"usage,omitempty"`
+	PhaseElapsed  map[string]float64   `json:"phase_elapsed,omitempty"`
 	StartedAt     string               `json:"started_at,omitempty"`
 	UpdatedAt     string               `json:"updated_at"`
 }
@@ -36,7 +38,29 @@ type LiveStatus struct {
 	StartedAt     string           `json:"started_at"`
 	UpdatedAt     string           `json:"updated_at"`
 	Paused        bool             `json:"paused,omitempty"`
+	Bottleneck    string           `json:"bottleneck,omitempty"`
 	Tasks         []TaskLiveStatus `json:"tasks"`
+}
+
+// ComputePhaseBottleneck returns a concise "<phase> (<pct>%)" summary for the slowest phase.
+func ComputePhaseBottleneck(phaseTotals map[string]float64) string {
+	var total float64
+	var topPhase string
+	var topVal float64
+	for ph, sec := range phaseTotals {
+		if sec <= 0 {
+			continue
+		}
+		total += sec
+		if sec > topVal || (sec == topVal && ph < topPhase) {
+			topVal = sec
+			topPhase = ph
+		}
+	}
+	if total <= 0 || topPhase == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s (%.0f%%)", topPhase, (topVal/total)*100)
 }
 
 // FormatLiveStatusTable renders the lightweight live TUI table with per-worker
@@ -67,10 +91,14 @@ func FormatLiveStatusTable(live LiveStatus) string {
 	} else if AllStatusTasksTerminal(live.Tasks) {
 		stateLabel = "COMPLETE"
 	}
-	fmt.Fprintf(&buf, "Branch: %s [%s] | Progress: %d/%d done (%d blocked) | CacheHit: %.1f%% | Updated: %s\n",
-		live.FeatureBranch, stateLabel, doneCount, len(live.Tasks), blockedCount, cacheHitRate, live.UpdatedAt)
+	bottleneckPart := ""
+	if live.Bottleneck != "" {
+		bottleneckPart = " | Bottleneck: " + live.Bottleneck
+	}
+	fmt.Fprintf(&buf, "Branch: %s [%s] | Progress: %d/%d done (%d blocked) | CacheHit: %.1f%%%s | Updated: %s\n",
+		live.FeatureBranch, stateLabel, doneCount, len(live.Tasks), blockedCount, cacheHitRate, bottleneckPart, live.UpdatedAt)
 	tw := tabwriter.NewWriter(&buf, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tWAVE\tSTATUS\tATTEMPT\tTHINKING\tMILESTONE / LOG TAIL")
+	fmt.Fprintln(tw, "ID\tWAVE\tSTATUS\tPHASE\tATTEMPT\tTHINKING\tELAPSED\tMILESTONE / LOG TAIL")
 	for _, t := range live.Tasks {
 		milestone := t.LastMilestone
 		if t.LogTail != "" && t.LogTail != milestone {
@@ -90,12 +118,29 @@ func FormatLiveStatusTable(live LiveStatus) string {
 		if thinking == "" {
 			thinking = "-"
 		}
-		fmt.Fprintf(tw, "%s\t%d\t%s\t%d\t%s\t%s\n",
-			t.ID, t.Wave, t.Status, t.Attempt, thinking, milestone)
+		phase := t.Phase
+		if phase == "" {
+			phase = "-"
+		}
+		elapsed := formatTaskElapsed(t.StartedAt, t.UpdatedAt)
+		fmt.Fprintf(tw, "%s\t%d\t%s\t%s\t%d\t%s\t%s\t%s\n",
+			t.ID, t.Wave, t.Status, phase, t.Attempt, thinking, elapsed, milestone)
 	}
 	_ = tw.Flush()
 	fmt.Fprintln(&buf, "Controls: takt retry <id> | approve-scope <id> <file> | inspect <id> | Ctrl+C exit")
 	return buf.String()
+}
+
+func formatTaskElapsed(startedAt, updatedAt string) string {
+	if startedAt == "" || updatedAt == "" {
+		return "-"
+	}
+	start, err1 := time.Parse(time.RFC3339, startedAt)
+	end, err2 := time.Parse(time.RFC3339, updatedAt)
+	if err1 != nil || err2 != nil || end.Before(start) {
+		return "-"
+	}
+	return end.Sub(start).Round(time.Second).String()
 }
 
 // AllStatusTasksTerminal reports whether every task in tasks is DONE or BLOCKED.
@@ -168,6 +213,9 @@ func WatchStatus(ctx context.Context, statusPath string, interval time.Duration)
 		}
 		if live.UpdatedAt != lastUpdated || lastUpdated == "" {
 			lastUpdated = live.UpdatedAt
+			if isStdoutTTY() {
+				fmt.Print("\033[H\033[2J")
+			}
 			fmt.Print(FormatLiveStatusTable(live))
 		}
 		if AllStatusTasksTerminal(live.Tasks) {
@@ -191,4 +239,12 @@ func WatchStatus(ctx context.Context, statusPath string, interval time.Duration)
 			}
 		}
 	}
+}
+
+func isStdoutTTY() bool {
+	info, err := os.Stdout.Stat()
+	if err != nil {
+		return false
+	}
+	return (info.Mode() & os.ModeCharDevice) != 0
 }

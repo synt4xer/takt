@@ -108,9 +108,12 @@ func executeTaskWithRetriesPhases(
 			return nil, t, totalUsage, phases, nil
 		}
 		auditorRunner := plan.ResolveAuditorRunner(p, cfg.Runner)
+		tracker.UpdatePhase(t.ID, "gate")
 		gateStart := time.Now()
 		changed, err := gate.RunDeterministicGateWithRunner(parentCtx, wtDir, t, p.AuditorModel, registry, auditorRunner)
-		phases.Gate += time.Since(gateStart).Seconds()
+		gateSec := time.Since(gateStart).Seconds()
+		phases.Gate += gateSec
+		tracker.RecordPhaseDuration(t.ID, "gate", gateSec)
 		if err != nil {
 			t.LastError = gate.TrimTailLines(err.Error(), maxErrorTailLines)
 		}
@@ -157,10 +160,13 @@ func executeTaskWithRetriesPhases(
 		}
 
 		if limiter != nil {
+			tracker.UpdatePhase(t.ID, "queue_wait")
 			waitStart := time.Now()
 			limiter.WaitIfCoolingDown()
 			limiter.AcquireSlot()
-			phases.QueueWait += time.Since(waitStart).Seconds()
+			waitSec := time.Since(waitStart).Seconds()
+			phases.QueueWait += waitSec
+			tracker.RecordPhaseDuration(t.ID, "queue_wait", waitSec)
 		}
 
 		taskTimeout, timeoutErr := plan.ResolveTaskTimeout(t.Timeout, cfg.Timeout)
@@ -211,7 +217,9 @@ func executeTaskWithRetriesPhases(
 				},
 			})
 		}
-		phases.Worker += time.Since(workerStart).Seconds()
+		workerSec := time.Since(workerStart).Seconds()
+		phases.Worker += workerSec
+		tracker.RecordPhaseDuration(t.ID, "worker", workerSec)
 		cancel()
 		if limiter != nil {
 			limiter.ReleaseSlot()
@@ -262,9 +270,12 @@ func executeTaskWithRetriesPhases(
 		}
 
 		auditorRunner := plan.ResolveAuditorRunner(p, cfg.Runner)
+		tracker.UpdatePhase(t.ID, "gate")
 		gateStart := time.Now()
 		changed, gateErr := gate.RunDeterministicGateWithRunner(parentCtx, wtDir, t, p.AuditorModel, registry, auditorRunner)
-		phases.Gate += time.Since(gateStart).Seconds()
+		gateSec := time.Since(gateStart).Seconds()
+		phases.Gate += gateSec
+		tracker.RecordPhaseDuration(t.ID, "gate", gateSec)
 		if gateErr != nil {
 			if parentCtx.Err() != nil {
 				return nil, t, totalUsage, phases, parentCtx.Err()
@@ -419,13 +430,19 @@ func RunDAG(
 					taskStart := time.Now()
 					var phases telemetry.PhaseDurations
 					if limiter != nil {
+						tracker.UpdatePhase(snap.ID, "queue_wait")
 						waitStart := time.Now()
 						limiter.WaitIfCoolingDown()
-						phases.QueueWait += time.Since(waitStart).Seconds()
+						waitSec := time.Since(waitStart).Seconds()
+						phases.QueueWait += waitSec
+						tracker.RecordPhaseDuration(snap.ID, "queue_wait", waitSec)
 					}
+					tracker.UpdatePhase(snap.ID, "worktree_setup")
 					setupStart := time.Now()
 					dir, prepErr := prewarmer.TakeOrPrepare(snap)
-					phases.WorktreeSetup += time.Since(setupStart).Seconds()
+					setupSec := time.Since(setupStart).Seconds()
+					phases.WorktreeSetup += setupSec
+					tracker.RecordPhaseDuration(snap.ID, "worktree_setup", setupSec)
 					if prepErr != nil {
 						doneCh <- dagResult{
 							idx:         taskIdx,
@@ -455,13 +472,16 @@ func RunDAG(
 					var wtHead string
 					var commitErr error
 					if execErr == nil {
+						tracker.UpdatePhase(updated.ID, "integrate")
 						intStart := time.Now()
 						if err := plan.ValidateCommitMessage(updated.CommitMessage); err != nil {
 							commitErr = fmt.Errorf("invalid commit_message: %w", err)
 						} else {
 							wtHead, commitErr = vcs.CommitWorktree(repoRoot, dir, updated.ID, updated.CommitMessage, changed)
 						}
-						phases.Integrate += time.Since(intStart).Seconds()
+						intSec := time.Since(intStart).Seconds()
+						phases.Integrate += intSec
+						tracker.RecordPhaseDuration(updated.ID, "integrate", intSec)
 					}
 					doneCh <- dagResult{
 						idx:          taskIdx,

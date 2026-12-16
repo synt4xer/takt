@@ -161,3 +161,52 @@ func TestEventEmitterAndTrackerStreaming(t *testing.T) {
 		t.Fatalf("unexpected event counts: %+v", counts)
 	}
 }
+
+func TestPhaseStreamingAndBottleneckFormatting(t *testing.T) {
+	statusPath := filepath.Join(t.TempDir(), "status.json")
+	var buf bytes.Buffer
+	emitter := NewEventEmitter(&buf, "json")
+	tracker := NewStatusTrackerWithEvents(statusPath, "feat/phase-ui", []TaskInit{
+		{ID: "T1", Wave: 1, Status: "TODO", Thinking: "medium"},
+	}, 3, emitter)
+
+	tracker.MarkStarted("T1", 1)
+	tracker.UpdatePhase("T1", "worktree_setup")
+	tracker.RecordPhaseDuration("T1", "worktree_setup", 1.0)
+	tracker.MarkRunning("T1", 1, "medium")
+	tracker.UpdatePhase("T1", "worker") // same as MarkRunning initial phase; should not duplicate task_phase
+	tracker.RecordPhaseDuration("T1", "worker", 7.0)
+	tracker.UpdatePhase("T1", "gate")
+	tracker.RecordPhaseDuration("T1", "gate", 2.0)
+	tracker.MarkFinished("T1", "DONE")
+
+	data, err := os.ReadFile(statusPath)
+	if err != nil {
+		t.Fatalf("read status.json: %v", err)
+	}
+	var live LiveStatus
+	if err := json.Unmarshal(data, &live); err != nil {
+		t.Fatalf("unmarshal status.json: %v", err)
+	}
+	if live.Bottleneck != "worker (70%)" {
+		t.Fatalf("expected bottleneck 'worker (70%%)', got %q", live.Bottleneck)
+	}
+	table := FormatLiveStatusTable(live)
+	if !strings.Contains(table, "PHASE") || !strings.Contains(table, "ELAPSED") || !strings.Contains(table, "Bottleneck: worker (70%)") {
+		t.Fatalf("unexpected formatted table:\n%s", table)
+	}
+
+	var phaseEvents []string
+	for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+		var ev ProgressEvent
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatalf("invalid NDJSON: %v", err)
+		}
+		if ev.Type == "task_phase" {
+			phaseEvents = append(phaseEvents, ev.Phase)
+		}
+	}
+	if len(phaseEvents) != 2 || phaseEvents[0] != "worktree_setup" || phaseEvents[1] != "gate" {
+		t.Fatalf("expected [worktree_setup gate] task_phase events, got %v", phaseEvents)
+	}
+}

@@ -17,15 +17,17 @@ const (
 
 // ProgressEvent represents a single structured task lifecycle or milestone event.
 type ProgressEvent struct {
-	Timestamp   string `json:"ts"`
-	Type        string `json:"type"`
-	TaskID      string `json:"task_id"`
-	Wave        int    `json:"wave,omitempty"`
-	Status      string `json:"status,omitempty"`
-	Attempt     int    `json:"attempt,omitempty"`
-	MaxAttempts int    `json:"max_attempts,omitempty"`
-	Thinking    string `json:"thinking,omitempty"`
-	Milestone   string `json:"milestone,omitempty"`
+	Timestamp   string  `json:"ts"`
+	Type        string  `json:"type"`
+	TaskID      string  `json:"task_id"`
+	Wave        int     `json:"wave,omitempty"`
+	Status      string  `json:"status,omitempty"`
+	Phase       string  `json:"phase,omitempty"`
+	Attempt     int     `json:"attempt,omitempty"`
+	MaxAttempts int     `json:"max_attempts,omitempty"`
+	Thinking    string  `json:"thinking,omitempty"`
+	Milestone   string  `json:"milestone,omitempty"`
+	DurationSec float64 `json:"duration_sec,omitempty"`
 }
 
 // EventEmitter writes thread-safe, deduplicated progress events to an output stream.

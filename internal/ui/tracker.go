@@ -108,6 +108,7 @@ func (st *StatusTracker) MarkRunning(id string, attempt int, thinking string) {
 	cur := st.tasks[id]
 	cur.ID = id
 	cur.Status = "IN_PROGRESS"
+	cur.Phase = "worker"
 	cur.Attempt = attempt
 	if cur.MaxAttempts == 0 {
 		cur.MaxAttempts = st.maxAttempts
@@ -134,6 +135,55 @@ func (st *StatusTracker) MarkRunning(id string, attempt int, thinking string) {
 			Thinking:    cur.Thinking,
 		})
 	}
+}
+
+// UpdatePhase records the active execution phase for task id and emits a task_phase event when changed.
+func (st *StatusTracker) UpdatePhase(id, phase string) {
+	if st == nil || phase == "" {
+		return
+	}
+	st.mu.Lock()
+	now := time.Now().UTC().Format(time.RFC3339)
+	cur := st.tasks[id]
+	changed := cur.Phase != phase
+	cur.ID = id
+	cur.Phase = phase
+	cur.UpdatedAt = now
+	st.tasks[id] = cur
+	st.flushLocked(now)
+	emitter := st.emitter
+	st.mu.Unlock()
+
+	if emitter != nil && changed {
+		emitter.Emit(ProgressEvent{
+			Timestamp: now,
+			Type:      "task_phase",
+			TaskID:    id,
+			Wave:      cur.Wave,
+			Status:    cur.Status,
+			Phase:     phase,
+			Attempt:   cur.Attempt,
+		})
+	}
+}
+
+// RecordPhaseDuration adds elapsed seconds to a task's phase breakdown.
+func (st *StatusTracker) RecordPhaseDuration(id, phase string, seconds float64) {
+	if st == nil || phase == "" || seconds <= 0 {
+		return
+	}
+	st.mu.Lock()
+	now := time.Now().UTC().Format(time.RFC3339)
+	cur := st.tasks[id]
+	cur.ID = id
+	if cur.PhaseElapsed == nil {
+		cur.PhaseElapsed = make(map[string]float64)
+	}
+	cur.PhaseElapsed[phase] += seconds
+	cur.UpdatedAt = now
+	st.tasks[id] = cur
+	st.flushLocked(now)
+	st.mu.Unlock()
 }
 
 // UpdateMilestone records the latest milestone for task id.
@@ -205,11 +255,16 @@ func (st *StatusTracker) flushLocked(now string) {
 		UpdatedAt:     now,
 		Tasks:         make([]TaskLiveStatus, 0, len(st.order)),
 	}
+	phaseTotals := make(map[string]float64)
 	for _, id := range st.order {
 		if t, ok := st.tasks[id]; ok {
 			snapshot.Tasks = append(snapshot.Tasks, t)
+			for ph, sec := range t.PhaseElapsed {
+				phaseTotals[ph] += sec
+			}
 		}
 	}
+	snapshot.Bottleneck = ComputePhaseBottleneck(phaseTotals)
 	data, err := json.MarshalIndent(snapshot, "", "  ")
 	if err != nil {
 		return
