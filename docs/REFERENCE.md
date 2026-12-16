@@ -114,7 +114,7 @@ Merged into `PLAN.json` whenever top-level fields in `PLAN.json` are empty:
 }
 ```
 
-User-level custom runners can also be defined globally in `~/.config/takt/runners.json` (or `$TAKT_RUNNERS_CONFIG`), and per-repo `runners` in `.agents/orchestrator.json` override them.
+User-level custom runners can also be defined globally in `~/.config/takt/runners.json` (or `$TAKT_RUNNERS_CONFIG`), and per-repo `runners` in `.agents/orchestrator.json` override them. Each `RunnerSpec` also supports `output_parser` (`text_paths`, `tool_paths`, `file_paths`, `error_paths`, `usage_path`) for custom `json_lines` dot-path extraction.
 
 Built-in runners: `pi`, `opencode`, `commandcode` (`cmd`), `kiro` (`kiro-cli`), `kilo` / `kilocode` (`kilo`), `cursor` (`cursor-agent`), `copilot` / `github-copilot` (`copilot`), `claude`, `codex`.
 
@@ -122,8 +122,8 @@ Built-in runners: `pi`, `opencode`, `commandcode` (`cmd`), `kiro` (`kiro-cli`), 
 
 Schema definition: [`plan.schema.json`](../plan.schema.json).
 
-- **Top-level**: `feature_branch` (required, `^(feat|fix|refactor|docs|test|chore)/[a-z0-9-]+$`), `base_commit`, `model`, `runner`, `escalation_model`, `auditor_model`, `auditor_runner`, `shared_context`, `exclude_rules`, `force_inline_rules`, `wave_checks`, `final_checks`, `worktree_copies`, `worktree_setup_cmd`, `tasks`.
-- **Per-task**: `id`, `wave`, `depends_on`, `title`, `status`, `attempts`, `thinking` (`low`/`medium`/`high`), `model`, `runner`, `timeout`, `commit_message`, `writable_files`, `context_files`, `requirements`, `acceptance_criteria`, `targeted_checks`, `needs_node_modules`, `non_testable`, `worktree_copies`, `commit_hash`, `last_error`, `duration_sec`, `usage`.
+- **Top-level**: `feature_branch` (required, `^(feat|fix|refactor|docs|test|chore)/[a-z0-9-]+$`), `base_commit`, `model`, `runner`, `escalation_model`, `fallback_runner`, `fallback_model`, `escalation_chain`, `auditor_model`, `auditor_runner`, `shared_context`, `exclude_rules`, `force_inline_rules`, `wave_checks`, `final_checks`, `worktree_copies`, `worktree_setup_cmd`, `tasks`.
+- **Per-task**: `id`, `wave`, `depends_on`, `title`, `status`, `attempts`, `thinking` (`low`/`medium`/`high`), `model`, `runner`, `fallback_runner`, `fallback_model`, `escalation_chain`, `timeout`, `commit_message`, `writable_files`, `context_files`, `requirements`, `acceptance_criteria`, `targeted_checks`, `needs_node_modules`, `non_testable`, `worktree_copies`, `commit_hash`, `last_error`, `duration_sec`, `usage`.
 - **Context file specs**:
   - `path/to/file.go` — full file with `L<num>: ` prefixes (UTF-8 & newline-safe 24 KB cap).
   - `path/to/file.go:10-80` — 1-based inclusive line range.
