@@ -138,13 +138,23 @@ func TestRunPiWorkerIdleWatchdog(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	detail, _, err := RunPiWorkerWithProgressSandbox(ctx, repoRoot, repoRoot, "test-model", "low", "hi", os.Environ(), "T1", 1, 3, 150*time.Millisecond, false, nil)
+	res, err := (&PiAdapter{}).Run(ctx, RunRequest{
+		TaskID:      "T1",
+		WorkDir:     repoRoot,
+		Model:       "test-model",
+		Thinking:    "low",
+		Prompt:      "hi",
+		Env:         os.Environ(),
+		Attempt:     1,
+		MaxAttempts: 3,
+		IdleTimeout: 150 * time.Millisecond,
+	})
 	elapsed := time.Since(start)
 	if err == nil {
 		t.Fatalf("expected idle timeout error, got nil")
 	}
-	if !strings.Contains(err.Error(), "idle timeout") && !strings.Contains(detail, "idle timeout") {
-		t.Fatalf("expected idle timeout error message, got err=%v detail=%q", err, detail)
+	if !strings.Contains(err.Error(), "idle timeout") && !strings.Contains(res.RawOutput, "idle timeout") {
+		t.Fatalf("expected idle timeout error message, got err=%v raw=%q", err, res.RawOutput)
 	}
 	if elapsed > 2*time.Second {
 		t.Fatalf("expected idle watchdog to abort quickly, took %s", elapsed)
@@ -280,39 +290,39 @@ func TestProcessPiLineSinglePassParity(t *testing.T) {
 	var usage UsageMetrics
 
 	startLine := []byte(`{"type":"tool_execution_start","toolName":"read","args":{"path":"internal/auth.go"}}`)
-	req, loopErr, milestone, modelErr, ok := processPiLine("T1", startLine, det, &usage)
+	req, loopErr, milestone, modelErr, _, ok := processPiLine("T1", startLine, det, &usage)
 	if req != "" || loopErr != nil || modelErr != "" || !ok || milestone != "[T1] -> read: internal/auth.go" {
 		t.Fatalf("unexpected startLine result: req=%q loopErr=%v milestone=%q modelErr=%q ok=%v", req, loopErr, milestone, modelErr, ok)
 	}
 
-	usageLine := []byte(`{"type":"message_end","message":{"role":"assistant","usage":{"input":120,"output":30,"cacheRead":50,"cacheWrite":10}}}`)
-	req, loopErr, milestone, modelErr, ok = processPiLine("T1", usageLine, det, &usage)
-	if req != "" || loopErr != nil || modelErr != "" || ok || usage.Input != 120 || usage.Output != 30 {
-		t.Fatalf("unexpected usageLine result: usage=%+v req=%q loopErr=%v ok=%v", usage, req, loopErr, ok)
+	usageLine := []byte(`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"done!"}],"usage":{"input":120,"output":30,"cacheRead":50,"cacheWrite":10}}}`)
+	req, loopErr, milestone, modelErr, assistantText, ok := processPiLine("T1", usageLine, det, &usage)
+	if req != "" || loopErr != nil || modelErr != "" || ok || usage.Input != 120 || usage.Output != 30 || assistantText != "done!" {
+		t.Fatalf("unexpected usageLine result: usage=%+v req=%q loopErr=%v text=%q ok=%v", usage, req, loopErr, assistantText, ok)
 	}
 
 	needJSON := []byte(`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"NEED_FILE: internal/db.go — schema"}]}}`)
-	req, _, _, _, _ = processPiLine("T1", needJSON, det, &usage)
+	req, _, _, _, _, _ = processPiLine("T1", needJSON, det, &usage)
 	if !strings.HasPrefix(req, "NEED_FILE: internal/db.go") {
 		t.Fatalf("expected JSON NEED_FILE extraction, got %q", req)
 	}
 
 	needPlain := []byte(`NEED_FILE: internal/plain.go — plain text fallback`)
-	req, _, _, _, _ = processPiLine("T1", needPlain, det, &usage)
+	req, _, _, _, _, _ = processPiLine("T1", needPlain, det, &usage)
 	if !strings.HasPrefix(req, "NEED_FILE: internal/plain.go") {
 		t.Fatalf("expected plain NEED_FILE extraction, got %q", req)
 	}
 
 	errModel := []byte(`{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"rate limit exceeded"}}`)
-	_, _, milestone, modelErr, ok = processPiLine("T1", errModel, det, &usage)
+	_, _, milestone, modelErr, _, ok = processPiLine("T1", errModel, det, &usage)
 	if !ok || modelErr != "rate limit exceeded" || !strings.Contains(milestone, "model error") {
 		t.Fatalf("unexpected model error result: ok=%v modelErr=%q milestone=%q", ok, modelErr, milestone)
 	}
 
 	failLine := []byte(`{"type":"tool_execution_end","toolName":"read","isError":true,"durationMs":5}`)
 	for i := 0; i < 3; i++ {
-		_, _, _, _, _ = processPiLine("T1", startLine, det, &usage)
-		_, loopErr, _, _, _ = processPiLine("T1", failLine, det, &usage)
+		_, _, _, _, _, _ = processPiLine("T1", startLine, det, &usage)
+		_, loopErr, _, _, _, _ = processPiLine("T1", failLine, det, &usage)
 		if i < 2 && loopErr != nil {
 			t.Fatalf("unexpected early loop error at %d: %v", i, loopErr)
 		}

@@ -1,16 +1,12 @@
 package worker
 
 import (
-	"bufio"
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"syscall"
@@ -292,36 +288,57 @@ func formatPiJSONEventParsed(taskID string, ev *piJSONEvent, toolTarget string) 
 	}
 }
 
-func processPiLine(taskID string, line []byte, loopDet *ToolLoopDetector, totalUsage *UsageMetrics) (scopeReq string, loopErr error, milestone string, modelErr string, ok bool) {
+func extractPiAssistantTextFromParsed(ev *piJSONEvent) string {
+	if ev.Message.Role != "assistant" || len(ev.Message.Content) == 0 {
+		return ""
+	}
+	var parts []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(ev.Message.Content, &parts) != nil {
+		return ""
+	}
+	var sb strings.Builder
+	for _, part := range parts {
+		if part.Type == "text" && part.Text != "" {
+			sb.WriteString(part.Text)
+		}
+	}
+	return sb.String()
+}
+
+func processPiLine(taskID string, line []byte, loopDet *ToolLoopDetector, totalUsage *UsageMetrics) (scopeReq string, loopErr error, milestone string, modelErr string, assistantText string, ok bool) {
 	trimmed := bytes.TrimSpace(line)
 	if len(trimmed) == 0 {
-		return "", nil, "", "", false
+		return "", nil, "", "", "", false
 	}
 	if trimmed[0] != '{' {
 		if m := needFileRegex.FindStringSubmatch(string(trimmed)); len(m) > 1 {
-			return strings.TrimSpace(m[1]), nil, "", "", false
+			return strings.TrimSpace(m[1]), nil, "", "", "", false
 		}
-		return "", nil, "", "", false
+		return "", nil, "", "", "", false
 	}
 	ev, parsed := parsePiJSONEvent(trimmed)
 	if !parsed {
-		return "", nil, "", "", false
+		return "", nil, "", "", "", false
 	}
 	if u, hasUsage := extractPiUsageFromEvent(&ev); hasUsage {
 		totalUsage.Add(u)
 	}
 	if req := extractNeedFileFromEvent(&ev); req != "" {
-		return req, nil, "", "", false
+		return req, nil, "", "", "", false
 	}
+	assistantText = extractPiAssistantTextFromParsed(&ev)
 	var toolTarget string
 	if ev.Type == "tool_execution_start" {
 		toolTarget = SummarizeToolArgs(ev.Args)
 	}
 	if err := loopDet.observeEvent(&ev, toolTarget); err != nil {
-		return "", err, "", "", false
+		return "", err, "", "", assistantText, false
 	}
 	milestone, modelErr, ok = formatPiJSONEventParsed(taskID, &ev, toolTarget)
-	return "", nil, milestone, modelErr, ok
+	return "", nil, milestone, modelErr, assistantText, ok
 }
 
 // SummarizeToolArgs extracts a short target summary from JSON tool arguments.
@@ -397,157 +414,4 @@ func configureProcessGroupWithGrace(cmd *exec.Cmd, grace time.Duration) {
 		return nil
 	}
 	cmd.WaitDelay = grace + time.Second
-}
-
-// RunPiWorkerWithProgressSandbox executes a headless `pi` worker with idle timeout,
-// loop detection, NEED_FILE detection, log rotation, and optional OS sandboxing.
-func RunPiWorkerWithProgressSandbox(
-	ctx context.Context,
-	wtDir string,
-	repoRoot string,
-	model string,
-	thinking string,
-	prompt string,
-	env []string,
-	taskID string,
-	attempt int,
-	maxAttempts int,
-	idleTimeout time.Duration,
-	sandbox bool,
-	onMilestone func(string),
-) (string, UsageMetrics, error) {
-	var totalUsage UsageMetrics
-	workerCtx, workerCancel := context.WithCancelCause(ctx)
-	defer workerCancel(nil)
-
-	cmd, sbErr := WrapSandboxCmd(workerCtx, wtDir, sandbox, "pi", "-p", "--no-session", "--mode", "json", "--model", model, "--thinking", thinking, prompt)
-	if sbErr != nil {
-		return "", totalUsage, sbErr
-	}
-	cmd.Dir = wtDir
-	cmd.Env = env
-	configureProcessGroup(cmd)
-
-	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		return "", totalUsage, fmt.Errorf("stdout pipe: %w", err)
-	}
-	var stderrBuf bytes.Buffer
-	cmd.Stderr = &stderrBuf
-
-	logDir := filepath.Join(repoRoot, ".agents", "logs")
-	var logFile *os.File
-	if mkErr := os.MkdirAll(logDir, 0o755); mkErr == nil {
-		logPath := filepath.Join(logDir, taskID+".log")
-		_ = RotateLogIfNeeded(logPath, MaxTaskLogBytes)
-		if f, fErr := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); fErr == nil {
-			logFile = f
-			_, _ = fmt.Fprintf(logFile, "=== Attempt %d/%d (model=%s, thinking=%s) ===\n", attempt, maxAttempts, model, thinking)
-			defer logFile.Close()
-		}
-	}
-
-	if err := cmd.Start(); err != nil {
-		return "", totalUsage, fmt.Errorf("start pi: %w", err)
-	}
-
-	activityCh := make(chan struct{}, 1)
-	doneCh := make(chan struct{})
-	if idleTimeout > 0 {
-		go func() {
-			timer := time.NewTimer(idleTimeout)
-			defer timer.Stop()
-			for {
-				select {
-				case <-doneCh:
-					return
-				case <-ctx.Done():
-					return
-				case <-activityCh:
-					if !timer.Stop() {
-						select {
-						case <-timer.C:
-						default:
-						}
-					}
-					timer.Reset(idleTimeout)
-				case <-timer.C:
-					workerCancel(fmt.Errorf("worker idle timeout after %s with no output", idleTimeout))
-					return
-				}
-			}
-		}()
-	}
-
-	var lastModelErr string
-	var scopeReq string
-	var loopDet ToolLoopDetector
-	scanner := bufio.NewScanner(stdoutPipe)
-	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
-	for scanner.Scan() {
-		select {
-		case activityCh <- struct{}{}:
-		default:
-		}
-		line := scanner.Bytes()
-		if logFile != nil {
-			_, _ = logFile.Write(line)
-			_, _ = logFile.WriteString("\n")
-		}
-		req, loopErr, milestone, modelErr, ok := processPiLine(taskID, line, &loopDet, &totalUsage)
-		if req != "" {
-			scopeReq = req
-			workerCancel(fmt.Errorf("%w: %s", ErrScopeExpansion, req))
-			break
-		}
-		if loopErr != nil {
-			workerCancel(loopErr)
-			break
-		}
-		if modelErr != "" {
-			lastModelErr = modelErr
-		}
-		if ok {
-			fmt.Println(milestone)
-			if onMilestone != nil {
-				onMilestone(milestone)
-			}
-		}
-	}
-	close(doneCh)
-	scanErr := scanner.Err()
-	waitErr := cmd.Wait()
-
-	if stderrBuf.Len() > 0 && logFile != nil {
-		_, _ = fmt.Fprintf(logFile, "--- stderr ---\n%s\n", stderrBuf.String())
-	}
-
-	if scopeReq != "" {
-		return scopeReq, totalUsage, ErrScopeExpansion
-	}
-
-	if waitErr != nil {
-		detail := strings.TrimSpace(stderrBuf.String())
-		if cause := context.Cause(workerCtx); cause != nil && ctx.Err() == nil {
-			if detail != "" {
-				detail += "\n"
-			}
-			detail += cause.Error()
-			return detail, totalUsage, cause
-		}
-		if lastModelErr != "" {
-			if detail != "" {
-				detail += "\n"
-			}
-			detail += lastModelErr
-		}
-		if detail == "" && logFile != nil {
-			detail = "see .agents/logs/" + taskID + ".log"
-		}
-		return detail, totalUsage, waitErr
-	}
-	if scanErr != nil && !errors.Is(scanErr, io.EOF) {
-		return stderrBuf.String(), totalUsage, fmt.Errorf("read pi json stream: %w", scanErr)
-	}
-	return "", totalUsage, nil
 }

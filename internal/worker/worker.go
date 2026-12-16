@@ -400,18 +400,13 @@ func (c *CommandAdapter) Run(ctx context.Context, req RunRequest) (RunResult, er
 		rawBuf.WriteString(sl.text)
 
 		if outFormat == OutputFormatPiJSONL && !sl.isStderr {
-			if trimmed := strings.TrimSpace(sl.text); strings.HasPrefix(trimmed, "{") {
-				var ev map[string]any
-				if json.Unmarshal([]byte(trimmed), &ev) == nil {
-					if txt := ExtractAssistantTextFromEvent(ev); txt != "" {
-						if assistantBuf.Len() > 0 {
-							assistantBuf.WriteByte('\n')
-						}
-						assistantBuf.WriteString(txt)
-					}
+			reqFile, loopErr, milestone, modelErr, txt, ok := processPiLine(req.TaskID, []byte(sl.text), &loopDet, &totalUsage)
+			if txt != "" {
+				if assistantBuf.Len() > 0 {
+					assistantBuf.WriteByte('\n')
 				}
+				assistantBuf.WriteString(txt)
 			}
-			reqFile, loopErr, milestone, modelErr, ok := processPiLine(req.TaskID, []byte(sl.text), &loopDet, &totalUsage)
 			if reqFile != "" {
 				scopeReq = reqFile
 				workerCancel(fmt.Errorf("%w: %s", ErrScopeExpansion, reqFile))
@@ -522,6 +517,9 @@ func (c *CommandAdapter) Run(ctx context.Context, req RunRequest) (RunResult, er
 		}
 		if lastModelErr != "" {
 			return res, fmt.Errorf("%s failed: %s", c.AdapterName, lastModelErr)
+		}
+		if req.LogPath != "" {
+			return res, fmt.Errorf("%s exited with error: %w (see %s)", c.AdapterName, waitErr, req.LogPath)
 		}
 		return res, fmt.Errorf("%s exited with error: %w", c.AdapterName, waitErr)
 	}
