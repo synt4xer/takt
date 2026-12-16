@@ -1,0 +1,233 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/synt4xer/takt/internal/gate"
+	"github.com/synt4xer/takt/internal/plan"
+	"github.com/synt4xer/takt/internal/scheduler"
+	"github.com/synt4xer/takt/internal/telemetry"
+	"github.com/synt4xer/takt/internal/ui"
+	"github.com/synt4xer/takt/internal/vcs"
+	"github.com/synt4xer/takt/internal/worker"
+)
+
+type runDeps struct {
+	getwd           func() (string, error)
+	cleanWorktree   func(repoRoot, taskID string, onClean func(string)) error
+	pruneStale      func(repoRoot, planPath string) error
+	watchStatus     func(ctx context.Context, statusPath string, interval time.Duration) error
+	readFile        func(path string) ([]byte, error)
+	loadPlan        func(repoRoot, planPath string) (*plan.Plan, error)
+	savePlan        func(planPath string, p *plan.Plan) error
+	buildRegistry   func(repoRoot string) (*worker.Registry, error)
+	runDryRun       func(repoRoot string, cfg Config, p *plan.Plan) error
+	acquireLock     func(repoRoot string) (func(), error)
+	preflight       func(repoRoot string, cfg Config, p *plan.Plan, registry *worker.Registry) error
+	runDAG          func(ctx context.Context, repoRoot string, cfg scheduler.RunConfig, p *plan.Plan, feedback string, stats map[string]telemetry.TaskExecStats, tracker *ui.StatusTracker, runID string, registry *worker.Registry) error
+	runSingleTask   func(ctx context.Context, repoRoot string, cfg scheduler.RunConfig, p *plan.Plan, feedback string, stats map[string]telemetry.TaskExecStats, tracker *ui.StatusTracker, runID string, registry *worker.Registry) error
+	runShellCommand func(ctx context.Context, dir, cmd string, env []string) (string, error)
+}
+
+func defaultRunDeps() runDeps {
+	return runDeps{
+		getwd:         os.Getwd,
+		cleanWorktree: vcs.CleanWorktree,
+		pruneStale:    pruneStale,
+		watchStatus:   ui.WatchStatus,
+		readFile:      os.ReadFile,
+		loadPlan:      plan.LoadPlanForRepo,
+		savePlan:      plan.SavePlan,
+		buildRegistry: buildWorkerRegistry,
+		runDryRun:     runDryRun,
+		acquireLock:   vcs.AcquireOrchestratorLock,
+		preflight:     preflightWithRegistry,
+		runDAG:        scheduler.RunDAG,
+		runSingleTask: scheduler.RunSingleTask,
+		runShellCommand: gate.RunShellCommand,
+	}
+}
+
+func runWithDeps(ctx context.Context, cfg Config, deps runDeps) (retErr error) {
+	repoRoot, err := deps.getwd()
+	if err != nil {
+		return fmt.Errorf("getwd: %w", err)
+	}
+
+	if cfg.CleanID != "" {
+		return deps.cleanWorktree(repoRoot, cfg.CleanID, func(id string) {
+			telemetry.CleanTaskLogs(repoRoot, id)
+		})
+	}
+	if cfg.PruneStale {
+		return deps.pruneStale(repoRoot, cfg.PlanPath)
+	}
+	if cfg.Watch {
+		return deps.watchStatus(ctx, cfg.StatusPath, 1*time.Second)
+	}
+
+	if cfg.Concurrency < 1 {
+		cfg.Concurrency = 1
+	}
+	if err := ui.ValidateEventFormat(cfg.Events); err != nil {
+		return err
+	}
+
+	var feedbackText string
+	if cfg.Feedback != "" {
+		data, err := deps.readFile(cfg.Feedback)
+		if err != nil {
+			return fmt.Errorf("read feedback %q: %w", cfg.Feedback, err)
+		}
+		feedbackText = strings.TrimSpace(string(data))
+	}
+
+	p, err := deps.loadPlan(repoRoot, cfg.PlanPath)
+	if err != nil {
+		return err
+	}
+	plan.PromoteSharedContext(p)
+
+	registry, err := deps.buildRegistry(repoRoot)
+	if err != nil {
+		return err
+	}
+
+	if cfg.DryRun {
+		return deps.runDryRun(repoRoot, cfg, p)
+	}
+
+	unlock, lockErr := deps.acquireLock(repoRoot)
+	if lockErr != nil {
+		return lockErr
+	}
+	defer unlock()
+
+	if err := deps.preflight(repoRoot, cfg, p, registry); err != nil {
+		return err
+	}
+	if err := deps.savePlan(cfg.PlanPath, p); err != nil {
+		return err
+	}
+
+	startedAt := time.Now().UTC()
+	runID := startedAt.Format("20060102T150405Z")
+	statsByID := make(map[string]telemetry.TaskExecStats, len(p.Tasks))
+	taskInits := make([]ui.TaskInit, len(p.Tasks))
+	for i, t := range p.Tasks {
+		taskInits[i] = ui.TaskInit{
+			ID:       t.ID,
+			Wave:     t.Wave,
+			Status:   t.Status,
+			Attempts: t.Attempts,
+			Thinking: t.Thinking,
+		}
+	}
+	emitter := ui.NewEventEmitter(os.Stdout, cfg.Events)
+	tracker := ui.NewStatusTrackerWithEvents(cfg.StatusPath, p.FeatureBranch, taskInits, plan.MaxAttempts, emitter)
+	defer func() {
+		if len(p.Tasks) > 0 {
+			fmt.Print(telemetry.FormatExecutionSummary(p.Tasks, statsByID))
+		}
+		if cfg.ReportPath != "" {
+			if repErr := telemetry.WriteRunReport(cfg.ReportPath, p, statsByID, startedAt, retErr); repErr != nil {
+				fmt.Fprintf(os.Stderr, "[WARN] write run report %q: %v\n", cfg.ReportPath, repErr)
+			}
+		}
+		telemetry.PruneOldRuns(repoRoot, telemetry.MaxArchivedRuns)
+	}()
+
+	runCfg := scheduler.RunConfig{
+		PlanPath:      cfg.PlanPath,
+		ReviewPath:    cfg.ReviewPath,
+		Concurrency:   cfg.Concurrency,
+		Timeout:       cfg.Timeout,
+		IdleTimeout:   cfg.IdleTimeout,
+		TaskID:        cfg.TaskID,
+		SkipWorker:    cfg.SkipWorker,
+		SkipFinal:     cfg.SkipFinal,
+		NoFinalChecks: cfg.NoFinalChecks,
+		Feedback:      cfg.Feedback,
+		CommitMsg:     cfg.CommitMsg,
+		Sandbox:       cfg.Sandbox,
+		Runner:        cfg.Runner,
+		Events:        cfg.Events,
+	}
+
+	if cfg.TaskID == "" {
+		if err := deps.runDAG(ctx, repoRoot, runCfg, p, feedbackText, statsByID, tracker, runID, registry); err != nil {
+			return err
+		}
+	} else {
+		if err := deps.runSingleTask(ctx, repoRoot, runCfg, p, feedbackText, statsByID, tracker, runID, registry); err != nil {
+			return err
+		}
+	}
+
+	if shouldRunFinalChecks(cfg, p) {
+		fmt.Println("==> Running final_checks")
+		for _, cmdStr := range p.FinalChecks {
+			fmt.Printf("  $ %s\n", cmdStr)
+			if out, err := deps.runShellCommand(ctx, repoRoot, cmdStr, nil); err != nil {
+				return fmt.Errorf("final_check %q failed: %w\n%s", cmdStr, err, gate.TrimTailLines(out, 45))
+			}
+		}
+	} else if !cfg.SkipFinal && !cfg.NoFinalChecks && len(p.FinalChecks) > 0 && !plan.AllTasksDone(p.Tasks) {
+		fmt.Println("==> Skipping final_checks (not all tasks are DONE)")
+	}
+
+	if cfg.AutoClean && plan.AllTasksDone(p.Tasks) {
+		fmt.Println("==> Auto-cleaning DONE task worktrees")
+		for _, t := range p.Tasks {
+			if t.Status != plan.StatusDone {
+				continue
+			}
+			if err := deps.cleanWorktree(repoRoot, t.ID, func(id string) {
+				telemetry.CleanTaskLogs(repoRoot, id)
+			}); err != nil {
+				return fmt.Errorf("auto-clean %s: %w", t.ID, err)
+			}
+		}
+	}
+
+	return nil
+}
+
+func pruneStale(repoRoot, planPath string) error {
+	activeTasks := make(map[string]bool)
+	var doneTasks []string
+	planLoaded := false
+
+	if p, err := plan.LoadPlan(planPath); err == nil {
+		planLoaded = true
+		for _, t := range p.Tasks {
+			if t.ID == "" {
+				continue
+			}
+			if t.Status == plan.StatusDone {
+				doneTasks = append(doneTasks, t.ID)
+			} else {
+				activeTasks[t.ID] = true
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	} else {
+		fmt.Fprintf(os.Stderr, "[WARN] plan %q not found; running git worktree prune only\n", planPath)
+	}
+
+	onClean := func(id string) { telemetry.CleanTaskLogs(repoRoot, id) }
+	return vcs.PruneStaleWorktrees(repoRoot, planLoaded, activeTasks, doneTasks, onClean, onClean)
+}
+
+func shouldRunFinalChecks(cfg Config, p *plan.Plan) bool {
+	if cfg.SkipFinal || cfg.NoFinalChecks || len(p.FinalChecks) == 0 {
+		return false
+	}
+	return plan.AllTasksDone(p.Tasks)
+}
