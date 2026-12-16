@@ -3,10 +3,10 @@ package verifier
 import (
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 
-	"github.com/synt4xer/takt/internal/vcs"
 	"github.com/synt4xer/takt/internal/worker"
 )
 
@@ -17,6 +17,8 @@ var RunAuditCommand = DefaultRunAuditCommand
 func DefaultRunAuditCommand(ctx context.Context, wtDir, model, prompt string) (string, error) {
 	cmd := exec.CommandContext(ctx, "pi", "-p", "--no-session", "--no-tools", "--model", model, prompt)
 	cmd.Dir = wtDir
+	cmd.Env = worker.SanitizeWorkerEnv(os.Environ(), nil, nil)
+	worker.ConfigureProcessGroup(cmd)
 	out, err := cmd.CombinedOutput()
 	return string(out), err
 }
@@ -38,12 +40,20 @@ func RunCrossModelAudit(ctx context.Context, wtDir, auditorModel string, require
 
 const maxAuditDiffBytes = 24 * 1024
 
+func gitOutputCtx(ctx context.Context, dir string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	worker.ConfigureProcessGroup(cmd)
+	out, err := cmd.Output()
+	return string(out), err
+}
+
 func buildAuditDiff(ctx context.Context, wtDir string) string {
 	if ctx.Err() != nil {
 		return ""
 	}
-	diffOut, _ := vcs.GitOutput(wtDir, "diff", "HEAD")
-	untracked, err := vcs.GitOutput(wtDir, "ls-files", "--others", "--exclude-standard")
+	diffOut, _ := gitOutputCtx(ctx, wtDir, "diff", "HEAD")
+	untracked, err := gitOutputCtx(ctx, wtDir, "ls-files", "--others", "--exclude-standard")
 	if err != nil || strings.TrimSpace(untracked) == "" {
 		return diffOut
 	}

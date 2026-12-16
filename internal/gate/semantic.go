@@ -11,8 +11,6 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-	"syscall"
-	"time"
 
 	"github.com/synt4xer/takt/internal/plan"
 	"github.com/synt4xer/takt/internal/vcs"
@@ -29,14 +27,7 @@ var (
 
 // ConfigureProcessGroup places cmd in its own process group so timeouts kill child trees cleanly.
 func ConfigureProcessGroup(cmd *exec.Cmd) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process != nil {
-			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		}
-		return nil
-	}
-	cmd.WaitDelay = 2 * time.Second
+	worker.ConfigureProcessGroup(cmd)
 }
 
 // RunShellCommand executes command via `sh -c` in dir with optional env.

@@ -398,8 +398,17 @@ func RotateLogIfNeeded(logPath string, maxBytes int64) error {
 
 const defaultWorkerKillGrace = 5 * time.Second
 
-func configureProcessGroup(cmd *exec.Cmd) {
-	configureProcessGroupWithGrace(cmd, defaultWorkerKillGrace)
+// ConfigureProcessGroup places cmd in its own process group so context cancellation
+// kills the entire child process tree promptly.
+func ConfigureProcessGroup(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
+	cmd.WaitDelay = 2 * time.Second
 }
 
 func configureProcessGroupWithGrace(cmd *exec.Cmd, grace time.Duration) {

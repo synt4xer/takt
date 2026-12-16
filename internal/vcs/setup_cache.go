@@ -131,6 +131,7 @@ func execSetupCmd(ctx context.Context, wtDir string, opts WorktreeOptions) error
 	}
 	cmd.Dir = wtDir
 	cmd.Env = worker.SanitizeWorkerEnv(os.Environ(), opts.ExcludeRules, opts.ForceInlineRules)
+	worker.ConfigureProcessGroup(cmd)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("worktree_setup_cmd %q failed: %w\n%s", opts.SetupCmd, err, strings.TrimSpace(string(out)))
 	}
