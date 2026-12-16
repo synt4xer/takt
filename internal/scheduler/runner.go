@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -20,22 +21,40 @@ import (
 
 const maxErrorTailLines = 45
 
+func resolveRateLimitThreshold(cfg RunConfig) int {
+	if cfg.RateLimitThreshold > 0 {
+		return cfg.RateLimitThreshold
+	}
+	if raw := strings.TrimSpace(os.Getenv("TAKT_RATE_LIMIT_THRESHOLD")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			return n
+		}
+	}
+	return worker.DefaultRateLimitEscalationThreshold
+}
+
+// resolveRateLimitEscalationTarget maps 1-based escalation step N to chain target N-1.
+func resolveRateLimitEscalationTarget(p *plan.Plan, t plan.Task, cfg RunConfig, step int) (string, string) {
+	return plan.ResolveRunnerAndModelForAttempt(p, t, cfg.Runner, step+1, true)
+}
+
 // RunConfig holds execution options for the scheduler.
 type RunConfig struct {
-	PlanPath      string
-	ReviewPath    string
-	Concurrency   int
-	Timeout       time.Duration
-	IdleTimeout   time.Duration
-	TaskID        string
-	SkipWorker    bool
-	SkipFinal     bool
-	NoFinalChecks bool
-	Feedback      string
-	CommitMsg     string
-	Sandbox       bool
-	Runner        string
-	Events        string
+	PlanPath           string
+	ReviewPath         string
+	Concurrency        int
+	Timeout            time.Duration
+	IdleTimeout        time.Duration
+	TaskID             string
+	SkipWorker         bool
+	SkipFinal          bool
+	NoFinalChecks      bool
+	Feedback           string
+	CommitMsg          string
+	Sandbox            bool
+	Runner             string
+	Events             string
+	RateLimitThreshold int
 }
 
 // BuildRetryHandoffContext formats diff stat and patch tail for retry attempt >= 2.
@@ -125,6 +144,13 @@ func executeTaskWithRetriesPhases(
 	var lastErr error
 	var prevErrCategory string
 	rateLimitRetries := 0
+	rateLimitThreshold := resolveRateLimitThreshold(cfg)
+	rateLimitRunner := ""
+	rateLimitStreak := 0
+	rateLimitEscalationStep := 0
+	if rateLimitThreshold < 1 {
+		rateLimitThreshold = worker.DefaultRateLimitEscalationThreshold
+	}
 	for attempt := 1; attempt <= plan.MaxAttempts; attempt++ {
 		if err := parentCtx.Err(); err != nil {
 			return nil, t, totalUsage, phases, err
@@ -137,6 +163,9 @@ func executeTaskWithRetriesPhases(
 			prevErrCategory = curErrCategory
 		}
 		runnerName, model := plan.ResolveRunnerAndModelForAttempt(p, t, cfg.Runner, attempt, repeatedErr)
+		if rateLimitEscalationStep > 0 {
+			runnerName, model = resolveRateLimitEscalationTarget(p, t, cfg, rateLimitEscalationStep)
+		}
 
 		planMu.Lock()
 		p.Tasks[taskIdx].Attempts = t.Attempts
@@ -162,8 +191,8 @@ func executeTaskWithRetriesPhases(
 		if limiter != nil {
 			tracker.UpdatePhase(t.ID, "queue_wait")
 			waitStart := time.Now()
-			limiter.WaitIfCoolingDown()
-			limiter.AcquireSlot()
+			limiter.WaitIfRunnerCoolingDown(runnerName)
+			limiter.AcquireSlotForRunner(runnerName)
 			waitSec := time.Since(waitStart).Seconds()
 			phases.QueueWait += waitSec
 			tracker.RecordPhaseDuration(t.ID, "queue_wait", waitSec)
@@ -172,7 +201,7 @@ func executeTaskWithRetriesPhases(
 		taskTimeout, timeoutErr := plan.ResolveTaskTimeout(t.Timeout, cfg.Timeout)
 		if timeoutErr != nil {
 			if limiter != nil {
-				limiter.ReleaseSlot()
+				limiter.ReleaseSlotForRunner(runnerName)
 			}
 			lastErr = timeoutErr
 			t.LastError = gate.TrimTailLines(lastErr.Error(), maxErrorTailLines)
@@ -216,7 +245,7 @@ func executeTaskWithRetriesPhases(
 		tracker.RecordPhaseDuration(t.ID, "worker", workerSec)
 		cancel()
 		if limiter != nil {
-			limiter.ReleaseSlot()
+			limiter.ReleaseSlotForRunner(runnerName)
 		}
 		totalUsage.Add(attemptUsage)
 
@@ -225,21 +254,39 @@ func executeTaskWithRetriesPhases(
 				t.Attempts--
 				return nil, t, totalUsage, phases, parentCtx.Err()
 			}
-			if worker.IsRateLimitError(workerOut, runErr) && rateLimitRetries < worker.MaxRateLimitRetries {
-				rateLimitRetries++
-				attempt--
-				t.Attempts--
+			if worker.IsRateLimitError(workerOut, runErr) {
+				if rateLimitRunner != runnerName {
+					rateLimitRunner = runnerName
+					rateLimitStreak = 0
+				}
+				rateLimitStreak++
 				backoff := worker.RateLimitBaseBackoff
 				if limiter != nil {
-					backoff = limiter.RecordRateLimit()
+					backoff, _ = limiter.RecordRunnerRateLimit(runnerName)
 				}
-				fmt.Printf("[%s] rate limit (429) detected; backing off %s before retry (%d/%d)\n", t.ID, backoff.Round(time.Millisecond), rateLimitRetries, worker.MaxRateLimitRetries)
-				select {
-				case <-parentCtx.Done():
-					return nil, t, totalUsage, phases, parentCtx.Err()
-				case <-time.After(backoff):
+				nextStep := rateLimitEscalationStep + 1
+				nextRunner, _ := resolveRateLimitEscalationTarget(p, t, cfg, nextStep)
+				if rateLimitStreak >= rateLimitThreshold && !strings.EqualFold(nextRunner, runnerName) && attempt < plan.MaxAttempts {
+					rateLimitEscalationStep = nextStep
+					fmt.Printf("[%s] %s hit %d consecutive 429s (threshold %d); escalating to fallback runner %s\n", t.ID, runnerName, rateLimitStreak, rateLimitThreshold, nextRunner)
+					lastErr = fmt.Errorf("%s rate limit (429): %w\n%s", runnerName, runErr, gate.TrimTailLines(workerOut, maxErrorTailLines))
+					t.LastError = gate.TrimTailLines(lastErr.Error(), maxErrorTailLines)
+					continue
 				}
-				continue
+				if rateLimitRetries < worker.MaxRateLimitRetries {
+					rateLimitRetries++
+					attempt--
+					t.Attempts--
+					fmt.Printf("[%s] rate limit (429) detected; backing off %s before retry (%d/%d)\n", t.ID, backoff.Round(time.Millisecond), rateLimitRetries, worker.MaxRateLimitRetries)
+					select {
+					case <-parentCtx.Done():
+						return nil, t, totalUsage, phases, parentCtx.Err()
+					case <-time.After(backoff):
+					}
+					continue
+				}
+			} else {
+				rateLimitStreak = 0
 			}
 			if errors.Is(runErr, worker.ErrScopeExpansion) {
 				lastErr = fmt.Errorf("%w: %s", worker.ErrScopeExpansion, gate.TrimTailLines(workerOut, maxErrorTailLines))
@@ -260,8 +307,9 @@ func executeTaskWithRetriesPhases(
 			continue
 		}
 		if limiter != nil {
-			limiter.RecordSuccess()
+			limiter.RecordRunnerSuccess(runnerName)
 		}
+		rateLimitStreak = 0
 
 		auditorRunner := plan.ResolveAuditorRunner(p, cfg.Runner)
 		tracker.UpdatePhase(t.ID, "gate")
@@ -426,7 +474,7 @@ func RunDAG(
 					if limiter != nil {
 						tracker.UpdatePhase(snap.ID, "queue_wait")
 						waitStart := time.Now()
-						limiter.WaitIfCoolingDown()
+						limiter.WaitIfRunnerCoolingDown(plan.ResolveTaskRunner(snap, p, cfg.Runner))
 						waitSec := time.Since(waitStart).Seconds()
 						phases.QueueWait += waitSec
 						tracker.RecordPhaseDuration(snap.ID, "queue_wait", waitSec)

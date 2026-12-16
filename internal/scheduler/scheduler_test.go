@@ -204,3 +204,141 @@ func TestExecuteTaskWithRetriesEscalationAndFailFast(t *testing.T) {
 		t.Fatalf("expected retry handoff prompt to include previous error summary")
 	}
 }
+
+func TestResolveRateLimitThreshold(t *testing.T) {
+	t.Setenv("TAKT_RATE_LIMIT_THRESHOLD", "")
+	if got := resolveRateLimitThreshold(RunConfig{}); got != worker.DefaultRateLimitEscalationThreshold {
+		t.Fatalf("expected default threshold %d, got %d", worker.DefaultRateLimitEscalationThreshold, got)
+	}
+	t.Setenv("TAKT_RATE_LIMIT_THRESHOLD", "5")
+	if got := resolveRateLimitThreshold(RunConfig{}); got != 5 {
+		t.Fatalf("expected env threshold 5, got %d", got)
+	}
+	if got := resolveRateLimitThreshold(RunConfig{RateLimitThreshold: 3}); got != 3 {
+		t.Fatalf("expected config threshold 3, got %d", got)
+	}
+}
+
+func TestExecuteTaskWithRetries429EscalatesToFallbackRunner(t *testing.T) {
+	repo := t.TempDir()
+	wt := t.TempDir()
+	planPath := filepath.Join(repo, "PLAN.json")
+	if err := exec.Command("git", "-C", wt, "init").Run(); err != nil {
+		t.Fatalf("git init: %v", err)
+	}
+	var mu sync.Mutex
+	var runners []string
+	reg := worker.NewRegistry()
+	reg.Register(&stubWorkerAdapter{
+		name: "primary",
+		fn: func(ctx context.Context, req worker.RunRequest) (worker.RunResult, error) {
+			runners = append(runners, "primary")
+			return worker.RunResult{RawOutput: "HTTP 429 Too Many Requests"}, errors.New("exit status 1")
+		},
+	})
+	reg.Register(&stubWorkerAdapter{
+		name: "fallback",
+		fn: func(ctx context.Context, req worker.RunRequest) (worker.RunResult, error) {
+			runners = append(runners, "fallback")
+			if err := os.WriteFile(filepath.Join(req.WorkDir, "a.txt"), []byte("ok\n"), 0o644); err != nil {
+				return worker.RunResult{}, err
+			}
+			return worker.RunResult{RawOutput: "done"}, nil
+		},
+	})
+	p := &plan.Plan{
+		Model:          "m1",
+		Runner:         "primary",
+		FallbackRunner: "fallback",
+		Tasks: []plan.Task{
+			{ID: "T429", Title: "Escalate on 429", WritableFiles: []string{"a.txt"}, Requirements: []string{"r"}, AcceptanceCriteria: []string{"a"}, TargetedChecks: []string{"test -f a.txt"}},
+		},
+	}
+	tracker := ui.NewStatusTracker(filepath.Join(repo, "status.json"), "feat/test", []ui.TaskInit{{ID: "T429"}}, plan.MaxAttempts)
+	limiter := worker.NewRateLimiter(2)
+	changed, updated, _, err := ExecuteTaskWithRetries(
+		context.Background(), repo, wt, p, p.Tasks[0],
+		RunConfig{Runner: "primary", RateLimitThreshold: 1},
+		"", &mu, planPath, 0, limiter, tracker, reg,
+	)
+	if err != nil {
+		t.Fatalf("expected fallback runner to succeed, got %v", err)
+	}
+	if updated.Attempts != 2 || len(changed) != 1 {
+		t.Fatalf("expected 2 attempts and 1 changed file, got attempts=%d changed=%v", updated.Attempts, changed)
+	}
+	if strings.Join(runners, ",") != "primary,fallback" {
+		t.Fatalf("expected primary then fallback runner, got %v", runners)
+	}
+	if limiter.CooldownUntilForRunner("primary").IsZero() {
+		t.Fatal("expected primary runner to retain its 429 cooldown")
+	}
+	if got := limiter.ActiveLimitForRunner("fallback"); got != 2 {
+		t.Fatalf("expected fallback runner active limit untouched at 2, got %d", got)
+	}
+	if got := limiter.ConsecutiveRateLimits("fallback"); got != 0 {
+		t.Fatalf("expected fallback runner consecutive 429 count 0, got %d", got)
+	}
+}
+
+func TestExecuteTaskWithRetries429EscalatesEscalationChain(t *testing.T) {
+	repo := t.TempDir()
+	wt := t.TempDir()
+	planPath := filepath.Join(repo, "PLAN.json")
+	if err := exec.Command("git", "-C", wt, "init").Run(); err != nil {
+		t.Fatalf("git init: %v", err)
+	}
+	var mu sync.Mutex
+	var runners []string
+	reg := worker.NewRegistry()
+	reg.Register(&stubWorkerAdapter{
+		name: "primary",
+		fn: func(ctx context.Context, req worker.RunRequest) (worker.RunResult, error) {
+			runners = append(runners, "primary")
+			return worker.RunResult{RawOutput: "429 rate limit exceeded"}, errors.New("exit status 1")
+		},
+	})
+	reg.Register(&stubWorkerAdapter{
+		name: "chain-a",
+		fn: func(ctx context.Context, req worker.RunRequest) (worker.RunResult, error) {
+			runners = append(runners, "chain-a")
+			return worker.RunResult{RawOutput: "429 rate limit exceeded"}, errors.New("exit status 1")
+		},
+	})
+	reg.Register(&stubWorkerAdapter{
+		name: "chain-b",
+		fn: func(ctx context.Context, req worker.RunRequest) (worker.RunResult, error) {
+			runners = append(runners, "chain-b")
+			if err := os.WriteFile(filepath.Join(req.WorkDir, "a.txt"), []byte("ok\n"), 0o644); err != nil {
+				return worker.RunResult{}, err
+			}
+			return worker.RunResult{RawOutput: "done"}, nil
+		},
+	})
+	p := &plan.Plan{
+		Model:  "m1",
+		Runner: "primary",
+		EscalationChain: []plan.EscalationTarget{
+			{Runner: "chain-a"},
+			{Runner: "chain-b"},
+		},
+		Tasks: []plan.Task{
+			{ID: "T429C", Title: "Escalate chain on 429", WritableFiles: []string{"a.txt"}, Requirements: []string{"r"}, AcceptanceCriteria: []string{"a"}, TargetedChecks: []string{"test -f a.txt"}},
+		},
+	}
+	tracker := ui.NewStatusTracker(filepath.Join(repo, "status.json"), "feat/test", []ui.TaskInit{{ID: "T429C"}}, plan.MaxAttempts)
+	changed, updated, _, err := ExecuteTaskWithRetries(
+		context.Background(), repo, wt, p, p.Tasks[0],
+		RunConfig{Runner: "primary", RateLimitThreshold: 1},
+		"", &mu, planPath, 0, worker.NewRateLimiter(1), tracker, reg,
+	)
+	if err != nil {
+		t.Fatalf("expected escalation chain to succeed, got %v", err)
+	}
+	if updated.Attempts != 3 || len(changed) != 1 {
+		t.Fatalf("expected 3 attempts and 1 changed file, got attempts=%d changed=%v", updated.Attempts, changed)
+	}
+	if strings.Join(runners, ",") != "primary,chain-a,chain-b" {
+		t.Fatalf("unexpected escalation sequence: %v", runners)
+	}
+}
