@@ -878,3 +878,23 @@ func TestMergeWorkerEnvDeduplication(t *testing.T) {
 		t.Fatalf("unexpected merged env: %v", merged)
 	}
 }
+
+func TestBuildBwrapArgsPrecreatesMissingRunnerDirs(t *testing.T) {
+	home := t.TempDir()
+	wtDir := t.TempDir()
+	missingDir := filepath.Join(home, ".config", "opencode")
+	missingJSON := filepath.Join(home, ".claude.json")
+
+	args := buildBwrapArgs(wtDir, home, []string{missingDir, missingJSON}, "opencode", []string{"run"})
+	joined := strings.Join(args, " ")
+
+	if _, err := os.Stat(missingDir); err != nil {
+		t.Fatalf("expected missing runner dir %q to be pre-created, got err=%v", missingDir, err)
+	}
+	if !strings.Contains(joined, "--bind "+missingDir+" "+missingDir) {
+		t.Fatalf("expected bwrap args to bind pre-created dir %q, got: %s", missingDir, joined)
+	}
+	if _, err := os.Stat(missingJSON); !os.IsNotExist(err) {
+		t.Fatalf("expected .json file path %q not to be created as a directory, got err=%v", missingJSON, err)
+	}
+}

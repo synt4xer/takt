@@ -1,0 +1,308 @@
+package worker
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"strings"
+)
+
+// ParsedOutputEvent is the normalized representation of one JSONL line from any CLI runner.
+type ParsedOutputEvent struct {
+	Text      string
+	ToolName  string
+	FilePath  string
+	Milestone string
+	ModelErr  string
+}
+
+var (
+	defaultTextPaths  = []string{"text", "content", "result", "delta", "message.content", "part.text", "data.text", "delta.text"}
+	defaultToolPaths  = []string{"tool", "toolName", "tool_name", "name", "part.tool", "tool_use.name", "call.tool", "item.name"}
+	defaultFilePaths  = []string{"file", "path", "file_path", "target_file", "input.file_path", "input.path", "args.path", "arguments.path"}
+	defaultErrorPaths = []string{"error.message", "error", "err", "message.error"}
+)
+
+// ParseStructuredJSONLine parses a JSONL line using an optional OutputParserSpec (or built-in fallback paths)
+// and normalizes assistant text, tool calls, touched file paths, errors, and token usage.
+func ParseStructuredJSONLine(line []byte, spec *OutputParserSpec, usage *UsageMetrics) ParsedOutputEvent {
+	var ev ParsedOutputEvent
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return ev
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		return ev
+	}
+
+	textPaths, toolPaths, filePaths, errorPaths := defaultTextPaths, defaultToolPaths, defaultFilePaths, defaultErrorPaths
+	usagePath := "usage"
+	if spec != nil {
+		if len(spec.TextPaths) > 0 {
+			textPaths = spec.TextPaths
+		}
+		if len(spec.ToolPaths) > 0 {
+			toolPaths = spec.ToolPaths
+		}
+		if len(spec.FilePaths) > 0 {
+			filePaths = spec.FilePaths
+		}
+		if len(spec.ErrorPaths) > 0 {
+			errorPaths = spec.ErrorPaths
+		}
+		if strings.TrimSpace(spec.UsagePath) != "" {
+			usagePath = strings.TrimSpace(spec.UsagePath)
+		}
+	}
+
+	for _, p := range errorPaths {
+		if val, ok := lookupJSONPath(obj, p); ok {
+			if msg := extractStringFromAny(val); msg != "" {
+				ev.ModelErr = msg
+				break
+			}
+		}
+	}
+
+	if usage != nil {
+		var usageObj map[string]any
+		for _, up := range []string{usagePath, "message.usage", "stats.usage"} {
+			if v, ok := lookupJSONPath(obj, up); ok {
+				if m, ok := v.(map[string]any); ok {
+					usageObj = m
+					break
+				}
+			}
+		}
+		if usageObj != nil {
+			usage.Input += int64FromAny(usageObj["input_tokens"]) + int64FromAny(usageObj["input"])
+			usage.Output += int64FromAny(usageObj["output_tokens"]) + int64FromAny(usageObj["output"])
+			usage.CacheRead += int64FromAny(usageObj["cache_read_input_tokens"]) + int64FromAny(usageObj["cacheRead"]) + int64FromAny(usageObj["cache_read"])
+			usage.CacheWrite += int64FromAny(usageObj["cache_creation_input_tokens"]) + int64FromAny(usageObj["cacheWrite"]) + int64FromAny(usageObj["cache_write"])
+			if cache, ok := usageObj["cache"].(map[string]any); ok {
+				usage.CacheRead += int64FromAny(cache["read"])
+				usage.CacheWrite += int64FromAny(cache["write"])
+			}
+		}
+	}
+
+	for _, p := range textPaths {
+		if val, ok := lookupJSONPath(obj, p); ok {
+			if txt := extractTextFromAny(val); txt != "" {
+				ev.Text = txt
+				break
+			}
+		}
+	}
+
+	for _, p := range toolPaths {
+		if val, ok := lookupJSONPath(obj, p); ok {
+			if tool := extractStringFromAny(val); tool != "" {
+				ev.ToolName = tool
+				break
+			}
+		}
+	}
+	for _, p := range filePaths {
+		if val, ok := lookupJSONPath(obj, p); ok {
+			if fp := extractStringFromAny(val); fp != "" {
+				ev.FilePath = fp
+				break
+			}
+		}
+	}
+
+	if ev.ToolName == "" {
+		if msg, ok := obj["message"].(map[string]any); ok {
+			if arr, ok := msg["content"].([]any); ok {
+				for _, item := range arr {
+					part, ok := item.(map[string]any)
+					if !ok {
+						continue
+					}
+					if pt, _ := part["type"].(string); pt == "tool_use" {
+						if name, _ := part["name"].(string); name != "" {
+							ev.ToolName = name
+							if inp, ok := part["input"].(map[string]any); ok && ev.FilePath == "" {
+								for _, fk := range []string{"file_path", "path", "target_file"} {
+									if fp, _ := inp[fk].(string); fp != "" {
+										ev.FilePath = fp
+										break
+									}
+								}
+							}
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if ev.ToolName != "" {
+		if ev.FilePath != "" {
+			ev.Milestone = fmt.Sprintf("tool:%s %s", ev.ToolName, filepath.Base(ev.FilePath))
+		} else {
+			ev.Milestone = "tool:" + ev.ToolName
+		}
+	} else if typ, ok := obj["type"].(string); ok && typ != "" {
+		if name, ok := obj["name"].(string); ok && name != "" {
+			ev.Milestone = typ + " " + name
+		}
+	}
+	return ev
+}
+
+func parseGenericJSONLine(line []byte, usage *UsageMetrics) (text, milestone, modelErr string) {
+	ev := ParseStructuredJSONLine(line, nil, usage)
+	return ev.Text, ev.Milestone, ev.ModelErr
+}
+
+func lookupJSONPath(obj map[string]any, path string) (any, bool) {
+	parts := strings.Split(path, ".")
+	var cur any = obj
+	for _, part := range parts {
+		m, ok := cur.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		val, exists := m[part]
+		if !exists || val == nil {
+			return nil, false
+		}
+		cur = val
+	}
+	return cur, true
+}
+
+func extractStringFromAny(v any) string {
+	switch x := v.(type) {
+	case string:
+		return strings.TrimSpace(x)
+	case map[string]any:
+		if msg, ok := x["message"].(string); ok {
+			return strings.TrimSpace(msg)
+		}
+	}
+	return ""
+}
+
+func extractTextFromAny(v any) string {
+	switch x := v.(type) {
+	case string:
+		if strings.TrimSpace(x) != "" {
+			return x
+		}
+	case []any:
+		var sb strings.Builder
+		for _, item := range x {
+			part, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if t, _ := part["type"].(string); t == "" || t == "text" {
+				if txt, _ := part["text"].(string); txt != "" {
+					sb.WriteString(txt)
+				}
+			}
+		}
+		return sb.String()
+	}
+	return ""
+}
+
+func int64FromAny(v any) int64 {
+	if f, ok := v.(float64); ok {
+		return int64(f)
+	}
+	return 0
+}
+
+// ExtractMilestoneFromEvent extracts a compact milestone string from a pi JSONL event.
+func ExtractMilestoneFromEvent(ev map[string]any) string {
+	typ, _ := ev["type"].(string)
+	switch typ {
+	case "tool_execution_start":
+		toolName, _ := ev["toolName"].(string)
+		if toolName == "" {
+			toolName, _ = ev["tool"].(string)
+		}
+		if toolName != "" {
+			return fmt.Sprintf("tool:%s", toolName)
+		}
+	case "tool_call":
+		if name, _ := ev["name"].(string); name != "" {
+			return fmt.Sprintf("tool:%s", name)
+		}
+	case "turn_start":
+		return "thinking"
+	case "message_start":
+		return "responding"
+	}
+	return ""
+}
+
+// ExtractUsageFromEvent extracts token metrics from a pi JSONL event.
+func ExtractUsageFromEvent(ev map[string]any) (UsageMetrics, bool) {
+	var u UsageMetrics
+	var raw map[string]any
+	if m, ok := ev["usage"].(map[string]any); ok {
+		raw = m
+	} else if msg, ok := ev["message"].(map[string]any); ok {
+		if m, ok := msg["usage"].(map[string]any); ok {
+			raw = m
+		}
+	}
+	if raw == nil {
+		return u, false
+	}
+	u.Input = anyToInt64(raw["input"]) + anyToInt64(raw["input_tokens"])
+	u.Output = anyToInt64(raw["output"]) + anyToInt64(raw["output_tokens"])
+	u.CacheRead = anyToInt64(raw["cacheRead"]) + anyToInt64(raw["cache_read"])
+	u.CacheWrite = anyToInt64(raw["cacheWrite"]) + anyToInt64(raw["cache_write"])
+	return u, true
+}
+
+// ExtractAssistantTextFromEvent extracts assistant text from a pi JSONL event.
+func ExtractAssistantTextFromEvent(ev map[string]any) string {
+	msg, ok := ev["message"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	role, _ := msg["role"].(string)
+	if role != "assistant" {
+		return ""
+	}
+	content, ok := msg["content"].([]any)
+	if !ok {
+		return ""
+	}
+	var sb strings.Builder
+	for _, item := range content {
+		part, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if t, _ := part["type"].(string); t == "text" {
+			if txt, _ := part["text"].(string); txt != "" {
+				sb.WriteString(txt)
+			}
+		}
+	}
+	return sb.String()
+}
+
+func anyToInt64(v any) int64 {
+	switch n := v.(type) {
+	case float64:
+		return int64(n)
+	case int64:
+		return n
+	case int:
+		return int64(n)
+	default:
+		return 0
+	}
+}
