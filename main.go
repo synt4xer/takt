@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -684,15 +685,21 @@ func runSubcommand(ctx context.Context, subcmd string, args []string) error {
 		return runInspectSubcommand(args)
 	case "resume":
 		return runResumeSubcommand(ctx, args)
+	case "lint":
+		return runLintSubcommand(args)
+	case "plan-optimize":
+		return runPlanOptimizeSubcommand(args)
 	case "help":
 		fmt.Println("Subcommands:")
 		fmt.Println("  retry <id> [--reset] [-plan path]      Reset failed/blocked task to TODO")
 		fmt.Println("  approve-scope <id> <file> [-plan path] Add file to writable_files and unblock task")
 		fmt.Println("  inspect <id> [-plan path]              Print task status, errors, telemetry, and log tail")
 		fmt.Println("  resume [flags...]                      Reset IN_PROGRESS tasks to TODO and resume run")
+		fmt.Println("  lint [-plan path] [-json]              Lint plan for overlaps, weak checks, and critical path")
+		fmt.Println("  plan-optimize [-plan path] [-write] [-json]  Compact waves and serialize writable_files overlaps")
 		return nil
 	default:
-		return fmt.Errorf("unknown subcommand %q (expected retry, approve-scope, inspect, resume, or help)", subcmd)
+		return fmt.Errorf("unknown subcommand %q (expected retry, approve-scope, inspect, resume, lint, plan-optimize, or help)", subcmd)
 	}
 }
 
@@ -854,4 +861,101 @@ func runResumeSubcommand(ctx context.Context, args []string) error {
 		fmt.Printf("[RESUME] reset %d IN_PROGRESS task(s) to TODO in %s\n", resetCount, cfg.PlanPath)
 	}
 	return runCtx(ctx, cfg)
+}
+
+func runLintSubcommand(args []string) error {
+	fs := flag.NewFlagSet("lint", flag.ContinueOnError)
+	var planPath string
+	var asJSON bool
+	fs.StringVar(&planPath, "plan", ".agents/PLAN.json", "Path to plan JSON file")
+	fs.BoolVar(&asJSON, "json", false, "Emit lint report as JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	repoRoot, _ := os.Getwd()
+	p, err := plan.LoadPlanForRepo(repoRoot, planPath)
+	if err != nil {
+		return err
+	}
+	report := plan.LintPlan(p)
+	if asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(report); err != nil {
+			return err
+		}
+	} else {
+		m := report.Metrics
+		fmt.Printf("Plan Lint (%s): mode=%s tasks=%d pending=%d waves=%d max_parallel=%d critical_path=%d (%s)\n",
+			planPath, m.SchedulingMode, m.TotalTasks, m.PendingTasks, m.WaveCount, m.MaxWaveParallelism, m.CriticalPathDepth, strings.Join(m.CriticalPath, " -> "))
+		if len(m.BottleneckTasks) > 0 {
+			fmt.Printf("Bottlenecks: %s\n", strings.Join(m.BottleneckTasks, ", "))
+		}
+		for _, iss := range report.Issues {
+			tag := strings.ToUpper(iss.Severity)
+			if iss.TaskID != "" {
+				fmt.Printf("  [%s] (%s) %s: %s\n", tag, iss.Code, iss.TaskID, iss.Message)
+			} else {
+				fmt.Printf("  [%s] (%s) %s\n", tag, iss.Code, iss.Message)
+			}
+			if iss.Suggestion != "" {
+				fmt.Printf("         suggestion: %s\n", iss.Suggestion)
+			}
+		}
+		if len(report.Issues) == 0 {
+			fmt.Println("  [OK] no issues found")
+		}
+	}
+	if !report.Valid {
+		return fmt.Errorf("plan lint failed with errors")
+	}
+	return nil
+}
+
+func runPlanOptimizeSubcommand(args []string) error {
+	fs := flag.NewFlagSet("plan-optimize", flag.ContinueOnError)
+	var planPath string
+	var writeOut bool
+	var asJSON bool
+	fs.StringVar(&planPath, "plan", ".agents/PLAN.json", "Path to plan JSON file")
+	fs.BoolVar(&writeOut, "write", false, "Write optimized plan back to -plan path")
+	fs.BoolVar(&asJSON, "json", false, "Emit optimization summary as JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	repoRoot, _ := os.Getwd()
+	p, err := plan.LoadPlanForRepo(repoRoot, planPath)
+	if err != nil {
+		return err
+	}
+	res, optPlan, err := plan.OptimizePlan(p)
+	if err != nil {
+		return err
+	}
+	if writeOut && res.Modified {
+		if err := plan.SavePlan(planPath, optPlan); err != nil {
+			return err
+		}
+	}
+	if asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(res)
+	}
+	fmt.Printf("Plan Optimize (%s): modified=%t waves=%d->%d max_parallel=%d->%d critical_path=%d\n",
+		planPath, res.Modified, res.BeforeMetrics.WaveCount, res.AfterMetrics.WaveCount,
+		res.BeforeMetrics.MaxWaveParallelism, res.AfterMetrics.MaxWaveParallelism, res.AfterMetrics.CriticalPathDepth)
+	for _, ch := range res.Changes {
+		fmt.Printf("  - %s\n", ch)
+	}
+	if res.Modified {
+		if writeOut {
+			fmt.Printf("Wrote optimized plan to %s\n", planPath)
+		} else {
+			fmt.Println("Dry-run only; re-run with -write to persist changes.")
+		}
+	} else {
+		fmt.Println("  [OK] plan is already optimal")
+	}
+	return nil
 }

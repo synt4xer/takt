@@ -99,6 +99,14 @@ func ValidatePlanSchema(planPath string) error {
 	if err := dec.Decode(&strict); err != nil {
 		return fmt.Errorf("json schema mismatch: %w", err)
 	}
+	return ValidatePlan(&strict)
+}
+
+// ValidatePlan validates an in-memory Plan against required fields and value ranges.
+func ValidatePlan(strict *Plan) error {
+	if strict == nil {
+		return errors.New("plan is nil")
+	}
 	if strings.TrimSpace(strict.FeatureBranch) == "" {
 		return errors.New("missing required field: feature_branch")
 	}
