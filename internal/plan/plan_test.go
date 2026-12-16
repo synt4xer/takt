@@ -746,3 +746,57 @@ func TestCheckRequirementsReferencesIgnoresDirectories(t *testing.T) {
 		t.Fatalf("expected 1 warning for uncovered file, got %v", warnings)
 	}
 }
+
+func TestPlanSaverCoalescesAndFlushesTerminalState(t *testing.T) {
+	dir := t.TempDir()
+	planPath := filepath.Join(dir, "PLAN.json")
+	p := &Plan{
+		FeatureBranch: "feat/coalesce-save",
+		Tasks: []Task{
+			{ID: "T1", Title: "Task 1", Wave: 1, Status: StatusTodo},
+		},
+	}
+
+	saver := NewPlanSaver(planPath, 200*time.Millisecond)
+	defer func() { _ = saver.Close(nil) }()
+
+	for i := 1; i <= 10; i++ {
+		p.Tasks[0].Attempts = i
+		p.Tasks[0].Status = StatusInProgress
+		if err := saver.MarkDirty(p); err != nil {
+			t.Fatalf("MarkDirty(%d): %v", i, err)
+		}
+	}
+
+	p.Tasks[0].Status = StatusDone
+	p.Tasks[0].CommitHash = "abc1234"
+	if err := saver.Flush(p); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	saver.mu.Lock()
+	writes := saver.writes
+	saver.mu.Unlock()
+	if writes == 0 || writes > 2 {
+		t.Fatalf("expected coalesced writes between 1 and 2, got %d", writes)
+	}
+
+	raw, err := os.ReadFile(planPath)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	var loaded Plan
+	if err := json.Unmarshal(raw, &loaded); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	if loaded.Tasks[0].Status != StatusDone || loaded.Tasks[0].Attempts != 10 || loaded.Tasks[0].CommitHash != "abc1234" {
+		t.Fatalf("unexpected persisted task: %+v", loaded.Tasks[0])
+	}
+
+	if err := saver.Close(nil); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := saver.Close(nil); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+}

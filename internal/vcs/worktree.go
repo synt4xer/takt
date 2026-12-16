@@ -472,7 +472,14 @@ func IntegrateWorktree(repoRoot, wtDir, taskID, commitMsg string, changedFiles [
 }
 
 // CleanWorktree removes .worktrees/<taskID>, deletes wt/<taskID>, and invokes onClean if non-nil.
+// CleanWorktree removes a task's worktree directory, deletes its wt/<taskID> branch, and runs onClean.
 func CleanWorktree(repoRoot, taskID string, onClean func(string)) error {
+	return CleanWorktreeWithLock(repoRoot, taskID, nil, onClean)
+}
+
+// CleanWorktreeWithLock removes a task's worktree directory outside gitLock and serializes
+// only git worktree metadata pruning and branch deletion under gitLock.
+func CleanWorktreeWithLock(repoRoot, taskID string, gitLock *sync.Mutex, onClean func(string)) error {
 	wtDir := filepath.Join(repoRoot, ".worktrees", taskID)
 	wtNM := filepath.Join(wtDir, "node_modules")
 	if info, err := os.Lstat(wtNM); err == nil && info.Mode()&os.ModeSymlink != 0 {
@@ -481,18 +488,39 @@ func CleanWorktree(repoRoot, taskID string, onClean func(string)) error {
 		}
 	}
 
+	removedDir := false
 	if _, err := os.Stat(wtDir); err == nil {
-		if err := GitRun(repoRoot, "worktree", "remove", "--force", wtDir); err != nil {
-			return fmt.Errorf("git worktree remove: %w", err)
+		if rmErr := os.RemoveAll(wtDir); rmErr == nil {
+			removedDir = true
 		}
 	}
 
-	branch := "wt/" + taskID
-	if err := GitRun(repoRoot, "show-ref", "--verify", "--quiet", "refs/heads/"+branch); err == nil {
-		if err := GitRun(repoRoot, "branch", "-D", branch); err != nil {
-			return fmt.Errorf("git branch -D %s: %w", branch, err)
+	if err := func() error {
+		if gitLock != nil {
+			gitLock.Lock()
+			defer gitLock.Unlock()
 		}
+		if _, err := os.Stat(wtDir); err == nil {
+			if err := GitRun(repoRoot, "worktree", "remove", "--force", wtDir); err != nil {
+				return fmt.Errorf("git worktree remove: %w", err)
+			}
+		} else if removedDir {
+			if err := GitRun(repoRoot, "worktree", "prune"); err != nil {
+				return fmt.Errorf("git worktree prune: %w", err)
+			}
+		}
+
+		branch := "wt/" + taskID
+		if err := GitRun(repoRoot, "show-ref", "--verify", "--quiet", "refs/heads/"+branch); err == nil {
+			if err := GitRun(repoRoot, "branch", "-D", branch); err != nil {
+				return fmt.Errorf("git branch -D %s: %w", branch, err)
+			}
+		}
+		return nil
+	}(); err != nil {
+		return err
 	}
+
 	if onClean != nil {
 		onClean(taskID)
 	}

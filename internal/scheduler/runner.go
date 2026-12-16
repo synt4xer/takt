@@ -100,7 +100,7 @@ func ExecuteTaskWithRetries(
 	registry *worker.Registry,
 ) ([]string, plan.Task, worker.UsageMetrics, error) {
 	changed, updated, usage, _, err := executeTaskWithRetriesPhases(
-		parentCtx, repoRoot, wtDir, p, t, cfg, feedback, planMu, planPath, taskIdx, limiter, tracker, registry,
+		parentCtx, repoRoot, wtDir, p, t, cfg, feedback, planMu, planPath, taskIdx, limiter, tracker, registry, nil,
 	)
 	return changed, updated, usage, err
 }
@@ -119,6 +119,7 @@ func executeTaskWithRetriesPhases(
 	limiter *worker.RateLimiter,
 	tracker *ui.StatusTracker,
 	registry *worker.Registry,
+	saver *plan.PlanSaver,
 ) ([]string, plan.Task, worker.UsageMetrics, telemetry.PhaseDurations, error) {
 	var totalUsage worker.UsageMetrics
 	var phases telemetry.PhaseDurations
@@ -170,7 +171,7 @@ func executeTaskWithRetriesPhases(
 		planMu.Lock()
 		p.Tasks[taskIdx].Attempts = t.Attempts
 		p.Tasks[taskIdx].LastError = t.LastError
-		_ = plan.SavePlan(planPath, p)
+		_ = markPlanDirty(saver, planPath, p)
 		planMu.Unlock()
 
 		var retryCtx string
@@ -360,7 +361,25 @@ func runTaskWithAdapter(ctx context.Context, registry *worker.Registry, runnerNa
 	return out, res.Usage, runErr
 }
 
+func markPlanDirty(saver *plan.PlanSaver, planPath string, p *plan.Plan) error {
+	if saver != nil {
+		return saver.MarkDirty(p)
+	}
+	return plan.SavePlan(planPath, p)
+}
+
+func flushPlanSave(saver *plan.PlanSaver, planPath string, p *plan.Plan) error {
+	if saver != nil {
+		return saver.Flush(p)
+	}
+	return plan.SavePlan(planPath, p)
+}
+
 func markTasksInProgress(planPath string, p *plan.Plan, mu *sync.Mutex, indices []int) []plan.Task {
+	return markTasksInProgressWithSaver(planPath, p, mu, indices, nil)
+}
+
+func markTasksInProgressWithSaver(planPath string, p *plan.Plan, mu *sync.Mutex, indices []int, saver *plan.PlanSaver) []plan.Task {
 	if len(indices) == 0 {
 		return nil
 	}
@@ -372,7 +391,7 @@ func markTasksInProgress(planPath string, p *plan.Plan, mu *sync.Mutex, indices 
 		p.Tasks[idx] = snap
 		snapshots[i] = snap
 	}
-	_ = plan.SavePlan(planPath, p)
+	_ = markPlanDirty(saver, planPath, p)
 	mu.Unlock()
 	return snapshots
 }
@@ -411,6 +430,8 @@ func RunDAG(
 	var wtMu sync.Mutex
 	var cleanWg sync.WaitGroup
 	defer cleanWg.Wait()
+	saver := plan.NewPlanSaver(cfg.PlanPath, 150*time.Millisecond)
+	defer func() { _ = saver.Close(nil) }()
 	prewarmer := newWorktreePrewarmer(repoRoot, p, cfg, &wtMu)
 	prewarmer.ctx = dagCtx
 	defer prewarmer.CleanupUnused(&cleanWg)
@@ -511,7 +532,7 @@ func RunDAG(
 				startIndices = append(startIndices, idx)
 			}
 			if !waveCheckFailed && len(startIndices) > 0 {
-				snapshots := markTasksInProgress(cfg.PlanPath, p, &planMu, startIndices)
+				snapshots := markTasksInProgressWithSaver(cfg.PlanPath, p, &planMu, startIndices, saver)
 				for i, idx := range startIndices {
 					taskSnapshot := snapshots[i]
 					running[idx] = true
@@ -546,6 +567,7 @@ func RunDAG(
 							limiter,
 							tracker,
 							registry,
+							saver,
 						)
 						phases.Add(execPhases)
 						var wtHead string
@@ -600,7 +622,7 @@ func RunDAG(
 			p.Tasks[res.idx].Status = plan.StatusBlocked
 			p.Tasks[res.idx].LastError = gate.TrimTailLines(res.err.Error(), maxErrorTailLines)
 			telemetry.RecordTaskTelemetry(p, res.idx, res.duration, res.usage)
-			_ = plan.SavePlan(cfg.PlanPath, p)
+			_ = flushPlanSave(saver, cfg.PlanPath, p)
 			updatedBlocked := p.Tasks[res.idx]
 			planMu.Unlock()
 			_ = telemetry.AppendRunLedgerWithPhases(repoRoot, runID, updatedBlocked, res.duration, res.phases, res.usage)
@@ -632,7 +654,7 @@ func RunDAG(
 			p.Tasks[res.idx].LastError = gate.TrimTailLines(intErr.Error(), maxErrorTailLines)
 			telemetry.RecordTaskTelemetry(p, res.idx, res.duration, res.usage)
 			statsByID[t.ID] = telemetry.TaskExecStats{Duration: res.duration, Usage: res.usage, Phases: res.phases}
-			_ = plan.SavePlan(cfg.PlanPath, p)
+			_ = flushPlanSave(saver, cfg.PlanPath, p)
 			updatedIntFailed := p.Tasks[res.idx]
 			planMu.Unlock()
 			_ = telemetry.AppendRunLedgerWithPhases(repoRoot, runID, updatedIntFailed, res.duration, res.phases, res.usage)
@@ -648,7 +670,7 @@ func RunDAG(
 		p.Tasks[res.idx].LastError = ""
 		telemetry.RecordTaskTelemetry(p, res.idx, res.duration, res.usage)
 		statsByID[t.ID] = telemetry.TaskExecStats{Duration: res.duration, Usage: res.usage, CommitHash: hash, Phases: res.phases}
-		if err := plan.SavePlan(cfg.PlanPath, p); err != nil {
+		if err := flushPlanSave(saver, cfg.PlanPath, p); err != nil {
 			planMu.Unlock()
 			return err
 		}
@@ -658,9 +680,7 @@ func RunDAG(
 		cleanWg.Add(1)
 		go func(taskID string) {
 			defer cleanWg.Done()
-			wtMu.Lock()
-			cleanErr := vcs.CleanWorktree(repoRoot, taskID, nil)
-			wtMu.Unlock()
+			cleanErr := vcs.CleanWorktreeWithLock(repoRoot, taskID, &wtMu, nil)
 			if cleanErr != nil {
 				fmt.Fprintf(os.Stderr, "[%s] warning: async worktree cleanup: %v\n", taskID, cleanErr)
 			}
@@ -759,6 +779,8 @@ func RunSingleTask(
 	}
 
 	var planMu sync.Mutex
+	saver := plan.NewPlanSaver(cfg.PlanPath, 150*time.Millisecond)
+	defer func() { _ = saver.Close(nil) }()
 	limiter := worker.NewRateLimiter(cfg.Concurrency)
 	onClean := func(id string) {
 		if runID != "" {
@@ -839,7 +861,7 @@ func RunSingleTask(
 				taskSnapshot := p.Tasks[taskIdx]
 				taskSnapshot.Status = plan.StatusInProgress
 				p.Tasks[taskIdx] = taskSnapshot
-				_ = plan.SavePlan(cfg.PlanPath, p)
+				_ = markPlanDirty(saver, cfg.PlanPath, p)
 				planMu.Unlock()
 
 				tracker.MarkStarted(taskSnapshot.ID, taskSnapshot.Wave)
@@ -859,6 +881,7 @@ func RunSingleTask(
 					limiter,
 					tracker,
 					registry,
+					saver,
 				)
 				phases.WorktreeSetup += setupDurByID[taskSnapshot.ID]
 				results[pos] = workerResult{
@@ -871,7 +894,7 @@ func RunSingleTask(
 				}
 				planMu.Lock()
 				p.Tasks[taskIdx] = updatedTask
-				_ = plan.SavePlan(cfg.PlanPath, p)
+				_ = markPlanDirty(saver, cfg.PlanPath, p)
 				planMu.Unlock()
 			}(i, idx)
 		}
@@ -901,7 +924,7 @@ func RunSingleTask(
 				p.Tasks[res.idx].Status = plan.StatusBlocked
 				p.Tasks[res.idx].LastError = gate.TrimTailLines(res.err.Error(), maxErrorTailLines)
 				telemetry.RecordTaskTelemetry(p, res.idx, res.duration, res.usage)
-				if err := plan.SavePlan(cfg.PlanPath, p); err != nil {
+				if err := flushPlanSave(saver, cfg.PlanPath, p); err != nil {
 					return err
 				}
 				_ = telemetry.AppendRunLedgerWithPhases(repoRoot, runID, p.Tasks[res.idx], res.duration, res.phases, res.usage)
@@ -914,7 +937,7 @@ func RunSingleTask(
 			planMu.Lock()
 			p.Tasks[res.idx].Status = plan.StatusGatePassed
 			p.Tasks[res.idx].LastError = ""
-			if err := plan.SavePlan(cfg.PlanPath, p); err != nil {
+			if err := markPlanDirty(saver, cfg.PlanPath, p); err != nil {
 				planMu.Unlock()
 				return err
 			}
@@ -938,7 +961,7 @@ func RunSingleTask(
 				p.Tasks[res.idx].LastError = gate.TrimTailLines(intErr.Error(), maxErrorTailLines)
 				telemetry.RecordTaskTelemetry(p, res.idx, res.duration, res.usage)
 				statsByID[t.ID] = telemetry.TaskExecStats{Duration: res.duration, Usage: res.usage, Phases: res.phases}
-				if err := plan.SavePlan(cfg.PlanPath, p); err != nil {
+				if err := flushPlanSave(saver, cfg.PlanPath, p); err != nil {
 					return err
 				}
 				_ = telemetry.AppendRunLedgerWithPhases(repoRoot, runID, p.Tasks[res.idx], res.duration, res.phases, res.usage)
@@ -952,7 +975,7 @@ func RunSingleTask(
 			p.Tasks[res.idx].LastError = ""
 			telemetry.RecordTaskTelemetry(p, res.idx, res.duration, res.usage)
 			statsByID[t.ID] = telemetry.TaskExecStats{Duration: res.duration, Usage: res.usage, CommitHash: hash, Phases: res.phases}
-			if err := plan.SavePlan(cfg.PlanPath, p); err != nil {
+			if err := flushPlanSave(saver, cfg.PlanPath, p); err != nil {
 				return err
 			}
 			_ = telemetry.AppendRunLedgerWithPhases(repoRoot, runID, p.Tasks[res.idx], res.duration, res.phases, res.usage)

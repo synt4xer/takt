@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -261,5 +262,53 @@ func TestProbeGoEmbedWarnings(t *testing.T) {
 	}
 	if covered := ProbeGoEmbedWarnings(repo, []string{"dist"}); len(covered) != 0 {
 		t.Fatalf("expected 0 warnings when dist is in worktree_copies, got %v", covered)
+	}
+}
+
+func TestCleanWorktreeWithLockConcurrent(t *testing.T) {
+	repo := initVCSTestRepo(t)
+	var gitLock sync.Mutex
+	ids := []string{"C1", "C2", "C3"}
+	for _, id := range ids {
+		if _, err := PrepareWorktree(repo, WorktreeOptions{TaskID: id, GitLock: &gitLock}); err != nil {
+			t.Fatalf("PrepareWorktree %s: %v", id, err)
+		}
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, len(ids))
+	cleaned := make(chan string, len(ids))
+	for _, id := range ids {
+		wg.Add(1)
+		go func(taskID string) {
+			defer wg.Done()
+			if err := CleanWorktreeWithLock(repo, taskID, &gitLock, func(s string) {
+				cleaned <- s
+			}); err != nil {
+				errs <- err
+			}
+		}(id)
+	}
+	wg.Wait()
+	close(errs)
+	close(cleaned)
+
+	for err := range errs {
+		t.Fatalf("CleanWorktreeWithLock failed: %v", err)
+	}
+	var count int
+	for range cleaned {
+		count++
+	}
+	if count != len(ids) {
+		t.Fatalf("expected %d onClean callbacks, got %d", len(ids), count)
+	}
+	for _, id := range ids {
+		if _, err := os.Stat(filepath.Join(repo, ".worktrees", id)); !os.IsNotExist(err) {
+			t.Fatalf("expected .worktrees/%s removed, stat err=%v", id, err)
+		}
+		if err := GitRun(repo, "show-ref", "--verify", "--quiet", "refs/heads/wt/"+id); err == nil {
+			t.Fatalf("expected branch wt/%s deleted", id)
+		}
 	}
 }

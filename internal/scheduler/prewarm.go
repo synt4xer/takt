@@ -129,9 +129,7 @@ func (w *worktreePrewarmer) CleanupUnused(cleanWg *sync.WaitGroup) {
 			defer cleanWg.Done()
 			res := <-e.ch
 			if res.err == nil && res.dir != "" {
-				w.wtMu.Lock()
-				err := vcs.CleanWorktree(w.repoRoot, taskID, nil)
-				w.wtMu.Unlock()
+				err := vcs.CleanWorktreeWithLock(w.repoRoot, taskID, w.wtMu, nil)
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "[%s] warning: prewarmed worktree cleanup: %v\n", taskID, err)
 				}
