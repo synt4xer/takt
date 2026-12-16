@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	DefaultModel = "9router/cmc/deepseek/deepseek-v4.1-flash"
+	DefaultModel = "deepseek/deepseek-v4.1-flash"
 	MaxAttempts  = 3
 )
 
@@ -66,7 +66,7 @@ func ValidatePlan(strict *Plan) error {
 			return fmt.Errorf("%s: attempts %d out of range [0,%d]", label, t.Attempts, MaxAttempts)
 		}
 		switch t.Status {
-		case StatusTodo, StatusInProgress, StatusDone, StatusBlocked:
+		case StatusTodo, StatusInProgress, StatusGatePassed, StatusIntegrateFailed, StatusDone, StatusBlocked:
 		default:
 			return fmt.Errorf("%s: invalid status %q", label, t.Status)
 		}

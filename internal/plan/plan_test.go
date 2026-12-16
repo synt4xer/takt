@@ -967,3 +967,110 @@ func TestResolveAuditorRunner(t *testing.T) {
 		})
 	}
 }
+
+func TestPlanSchemaAndValidationAlignment(t *testing.T) {
+	if DefaultModel != "deepseek/deepseek-v4.1-flash" {
+		t.Fatalf("DefaultModel = %q, want deepseek/deepseek-v4.1-flash", DefaultModel)
+	}
+
+	tmp := t.TempDir()
+	validBody := `{
+  "feature_branch": "feat/schema-sync",
+  "tasks": [
+    {
+      "id": "T1",
+      "wave": 1,
+      "title": "Validate snake_case usage and omitted attempts",
+      "status": "GATE_PASSED",
+      "commit_message": "feat: support gate passed status",
+      "writable_files": ["internal/plan/validation.go"],
+      "requirements": ["req"],
+      "acceptance_criteria": ["ac"],
+      "targeted_checks": ["go test ./internal/plan/..."],
+      "usage": {"input": 100, "output": 50, "cache_read": 25, "cache_write": 10}
+    },
+    {
+      "id": "T2",
+      "wave": 2,
+      "title": "Validate integrate failed status",
+      "status": "INTEGRATE_FAILED",
+      "commit_message": "fix: handle integrate failed status",
+      "writable_files": ["plan.schema.json"],
+      "requirements": ["req"],
+      "acceptance_criteria": ["ac"],
+      "targeted_checks": ["go test ./internal/plan/..."]
+    }
+  ]
+}`
+	validPath := filepath.Join(tmp, "valid-aligned.json")
+	if err := os.WriteFile(validPath, []byte(validBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidatePlanSchema(validPath); err != nil {
+		t.Fatalf("ValidatePlanSchema(valid) unexpected error: %v", err)
+	}
+	p, err := LoadPlan(validPath)
+	if err != nil {
+		t.Fatalf("LoadPlan(valid) unexpected error: %v", err)
+	}
+	if err := ValidatePlan(p); err != nil {
+		t.Fatalf("ValidatePlan(valid) unexpected error: %v", err)
+	}
+	if p.Tasks[0].Usage == nil || p.Tasks[0].Usage.Input != 100 || p.Tasks[0].Usage.Output != 50 || p.Tasks[0].Usage.CacheRead != 25 || p.Tasks[0].Usage.CacheWrite != 10 {
+		t.Fatalf("unexpected parsed usage: %+v", p.Tasks[0].Usage)
+	}
+
+	if err := ValidateCommitMessage("feat: add phase one"); err == nil {
+		t.Fatal("expected ValidateCommitMessage to reject forbidden term 'phase'")
+	}
+
+	schemaData, err := os.ReadFile(filepath.Join("..", "..", "plan.schema.json"))
+	if err != nil {
+		t.Fatalf("read plan.schema.json: %v", err)
+	}
+	var schema struct {
+		Title      string `json:"title"`
+		Properties struct {
+			Model struct {
+				Default string `json:"default"`
+			} `json:"model"`
+		} `json:"properties"`
+		Defs struct {
+			Task struct {
+				Required   []string `json:"required"`
+				Properties struct {
+					CommitMessage struct {
+						Not struct {
+							Pattern string `json:"pattern"`
+						} `json:"not"`
+					} `json:"commit_message"`
+					Usage struct {
+						Properties map[string]any `json:"properties"`
+					} `json:"usage"`
+				} `json:"properties"`
+			} `json:"task"`
+		} `json:"$defs"`
+	}
+	if err := json.Unmarshal(schemaData, &schema); err != nil {
+		t.Fatalf("unmarshal plan.schema.json: %v", err)
+	}
+	if schema.Title != "Takt Execution Plan" {
+		t.Fatalf("schema.Title = %q, want Takt Execution Plan", schema.Title)
+	}
+	if schema.Properties.Model.Default != DefaultModel {
+		t.Fatalf("schema model.default = %q, want %q", schema.Properties.Model.Default, DefaultModel)
+	}
+	for _, req := range schema.Defs.Task.Required {
+		if req == "attempts" {
+			t.Fatal("schema task.required should not include 'attempts'")
+		}
+	}
+	if schema.Defs.Task.Properties.CommitMessage.Not.Pattern == "" {
+		t.Fatal("schema task.commit_message.not.pattern should be set")
+	}
+	for _, key := range []string{"input", "output", "cache_read", "cache_write"} {
+		if _, ok := schema.Defs.Task.Properties.Usage.Properties[key]; !ok {
+			t.Fatalf("schema task.usage.properties missing %q", key)
+		}
+	}
+}

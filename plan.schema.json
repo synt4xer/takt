@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://local.agents/schemas/takt-plan.schema.json",
-  "title": "Pi Orchestrator Execution Plan",
+  "title": "Takt Execution Plan",
   "type": "object",
   "additionalProperties": false,
   "required": ["feature_branch", "tasks"],
@@ -26,7 +26,7 @@
     "model": {
       "type": "string",
       "minLength": 1,
-      "default": "9router/cmc/deepseek/deepseek-v4.1-flash",
+      "default": "deepseek/deepseek-v4.1-flash",
       "description": "Default model identifier passed to the active runner."
     },
     "runner": {
@@ -131,7 +131,6 @@
         "wave",
         "title",
         "status",
-        "attempts",
         "commit_message",
         "writable_files",
         "requirements",
@@ -176,7 +175,7 @@
           "type": "string",
           "enum": ["low", "medium", "high"],
           "default": "low",
-          "description": "Initial pi --thinking budget; runner auto-escalates low to medium on attempt >= 2 and any level to high on attempt >= 3."
+          "description": "Initial thinking budget passed to the active runner; auto-escalates low to medium on attempt >= 2 and any level to high on attempt >= 3."
         },
         "model": {
           "type": "string",
@@ -211,6 +210,9 @@
         "commit_message": {
           "type": "string",
           "pattern": "^(feat|fix|refactor|perf|test|docs|style|build|ci|chore|revert|ref)(\\([a-z0-9._/-]+\\))?!?: [A-Za-z0-9].*[^.]$",
+          "not": {
+            "pattern": "(^|[^A-Za-z0-9_])([Pp][Ll][Aa][Nn]|[Pp][Hh][Aa][Ss][Ee]|[Pp][0-2]|[Bb][Aa][Tt][Cc][Hh]|[Ss][Pp][Rr][Ii][Nn][Tt]|[Ww][Aa][Vv][Ee]|[Ss][Tt][Ee][Pp])([^A-Za-z0-9_]|$)"
+          },
           "description": "Conventional Commit subject in English without trailing period or forbidden work-order terms (plan, phase, p0-p2, batch, sprint, wave, step)."
         },
         "writable_files": {
@@ -276,10 +278,10 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "Input": { "type": "integer", "minimum": 0 },
-            "Output": { "type": "integer", "minimum": 0 },
-            "CacheRead": { "type": "integer", "minimum": 0 },
-            "CacheWrite": { "type": "integer", "minimum": 0 }
+            "input": { "type": "integer", "minimum": 0 },
+            "output": { "type": "integer", "minimum": 0 },
+            "cache_read": { "type": "integer", "minimum": 0 },
+            "cache_write": { "type": "integer", "minimum": 0 }
           }
         }
       }
