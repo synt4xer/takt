@@ -15,7 +15,7 @@ const staticPromptPrefix = `You are an isolated implementation worker executing 
 ## Mandatory Execution Rules
 1. Follow tool-routing directives: use MCP tools (batch_search, quick_outline, read_slices, apply_edits, run_checks) whenever available instead of redundant full-file reads.
 2. Do NOT re-read AGENTS.md, shared rule files, or any file already provided in the Preloaded Context Files section below.
-3. Strictly modify ONLY files matching the Writable Files allowlist. Never create, edit, or delete files outside that allowlist, and never touch anything under .agents/. If a required file is missing from Writable Files, stop immediately and output NEED_FILE: <path> — <reason>.
+3. Strictly modify ONLY files matching the Writable Files allowlist. Never create, edit, or delete files outside that allowlist, and never touch anything under .agents/. If a required file is missing from Writable Files, stop immediately and output one exact line: NEED_FILE: <relative/path> — <concise reason> (recognized in plain text or JSON output).
 4. Do NOT run git state-changing commands (git add, git commit, git checkout, git merge, git push, git reset, git worktree).
 5. Do NOT run full test suites; the orchestrator runs TargetedChecks deterministically after you finish. You may run a quick syntax/compile check if helpful.
 6. End your response with this exact compact structure:
@@ -90,6 +90,12 @@ func BuildWorkerPrompt(t Task, sharedContext []string, worktreeDir, feedback str
 
 // BuildWorkerPromptWithBaseline builds a KV-cache-stable worker prompt separating baselineDir context from retryContext.
 func BuildWorkerPromptWithBaseline(t Task, sharedContext []string, baselineDir, worktreeDir, feedback, retryContext string) (string, error) {
+	return BuildWorkerPromptPacked(t, sharedContext, baselineDir, worktreeDir, "", "", feedback, retryContext)
+}
+
+// BuildWorkerPromptPacked builds a KV-cache-stable worker prompt and appends bounded
+// neighborhood context prefetched from cacheRoot/baselineDir for commitSHA.
+func BuildWorkerPromptPacked(t Task, sharedContext []string, baselineDir, worktreeDir, cacheRoot, commitSHA, feedback, retryContext string) (string, error) {
 	if strings.TrimSpace(baselineDir) == "" {
 		baselineDir = worktreeDir
 	}
@@ -109,6 +115,9 @@ func BuildWorkerPromptWithBaseline(t Task, sharedContext []string, baselineDir, 
 	}
 
 	AppendContextFiles(&b, baselineDir, "Preloaded Context Files", t.ContextFiles)
+	if packed := PackTaskContext(cacheRoot, baselineDir, commitSHA, t, sharedContext, DefaultNeighborhoodBudgetBytes); len(packed) > 0 {
+		AppendContextFiles(&b, baselineDir, "Prefetched Neighborhood Context", packed)
+	}
 
 	if len(t.Requirements) > 0 {
 		b.WriteString("\n## Requirements\n")

@@ -125,7 +125,7 @@ func ExecuteTaskWithRetries(
 				baselineDir = repoRoot
 			}
 		}
-		prompt, err := plan.BuildWorkerPromptWithBaseline(t, p.SharedContext, baselineDir, wtDir, feedback, retryCtx)
+		prompt, err := plan.BuildWorkerPromptPacked(t, p.SharedContext, baselineDir, wtDir, repoRoot, p.BaseCommit, feedback, retryCtx)
 		if err != nil {
 			lastErr = fmt.Errorf("build prompt: %w", err)
 			t.LastError = gate.TrimTailLines(lastErr.Error(), maxErrorTailLines)
