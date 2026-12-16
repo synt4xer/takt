@@ -306,6 +306,8 @@ func RunDAG(
 	var wtMu sync.Mutex
 	var cleanWg sync.WaitGroup
 	defer cleanWg.Wait()
+	prewarmer := newWorktreePrewarmer(repoRoot, p, cfg, &wtMu)
+	defer prewarmer.CleanupUnused(&cleanWg)
 	limiter := worker.NewRateLimiter(cfg.Concurrency)
 
 	type dagResult struct {
@@ -386,19 +388,7 @@ func RunDAG(
 					if limiter != nil {
 						limiter.WaitIfCoolingDown()
 					}
-					copies := make([]string, 0, len(p.WorktreeCopies)+len(snap.WorktreeCopies))
-					copies = append(copies, p.WorktreeCopies...)
-					copies = append(copies, snap.WorktreeCopies...)
-
-					dir, prepErr := vcs.PrepareWorktree(repoRoot, vcs.WorktreeOptions{
-						TaskID:           snap.ID,
-						TaskStatus:       snap.Status,
-						NeedsNodeModules: plan.NeedsNodeModules(snap),
-						WorktreeCopies:   copies,
-						SetupCmd:         p.WorktreeSetupCmd,
-						SkipWorker:       cfg.SkipWorker,
-						GitLock:          &wtMu,
-					})
+					dir, prepErr := prewarmer.TakeOrPrepare(snap)
 					if prepErr != nil {
 						doneCh <- dagResult{
 							idx:         taskIdx,
@@ -445,6 +435,7 @@ func RunDAG(
 					}
 				}(idx, taskSnapshot)
 			}
+			prewarmer.PrewarmCandidates(schedTasks, running, cfg.Concurrency)
 		}
 
 		if len(running) == 0 {
