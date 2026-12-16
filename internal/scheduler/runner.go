@@ -302,8 +302,14 @@ func executeTaskWithRetriesPhases(
 				}
 				fmt.Printf("[%s] %s hit non-retryable error (%s); escalating to fallback runner %s\n", t.ID, runnerName, reason, nextRunner)
 			}
-			lastErr = fmt.Errorf("%s invocation failed: %w\n%s", runnerName, runErr, gate.TrimTailLines(workerOut, maxErrorTailLines))
-			t.LastError = gate.TrimTailLines(lastErr.Error(), maxErrorTailLines)
+			tailOut := gate.TrimTailLines(workerOut, maxErrorTailLines)
+			if errors.Is(runErr, context.DeadlineExceeded) || worker.ClassifyFailureReason(runErr.Error()) == "timeout" {
+				lastErr = fmt.Errorf("%s timeout (%s): %w\n%s", runnerName, taskTimeout, runErr, tailOut)
+				t.LastError = fmt.Sprintf("%s timeout (%s): %v\n%s", runnerName, taskTimeout, runErr, tailOut)
+			} else {
+				lastErr = fmt.Errorf("%s invocation failed: %w\n%s", runnerName, runErr, tailOut)
+				t.LastError = fmt.Sprintf("%s invocation failed: %v\n%s", runnerName, runErr, tailOut)
+			}
 			continue
 		}
 		if limiter != nil {

@@ -714,4 +714,52 @@ func TestPiAdapterUnifiedPathParity(t *testing.T) {
 			t.Fatalf("expected idle watchdog to terminate quickly, took %s", elapsed)
 		}
 	})
+
+	t.Run("sends SIGTERM before SIGKILL on timeout so worker can flush output", func(t *testing.T) {
+		writeFakePiScript(t, "#!/bin/sh\n"+
+			"trap 'echo \"{\\\"type\\\":\\\"message_update\\\",\\\"assistantMessageEvent\\\":{\\\"type\\\":\\\"text_delta\\\",\\\"delta\\\":\\\"flushed-on-sigterm\\\"}}\"; exit 0' TERM\n"+
+			"echo '{\"type\":\"agent_start\"}'\n"+
+			"sleep 10 &\n"+
+			"wait\n")
+
+		res, err := (&PiAdapter{}).Run(context.Background(), RunRequest{
+			TaskID:    "T12-term",
+			WorkDir:   t.TempDir(),
+			Prompt:    "go",
+			Timeout:   400 * time.Millisecond,
+			KillGrace: 2 * time.Second,
+		})
+		if err == nil || !strings.Contains(err.Error(), "timeout") {
+			t.Fatalf("expected timeout error, got err=%v", err)
+		}
+		if !strings.Contains(res.RawOutput, "flushed-on-sigterm") {
+			t.Fatalf("expected worker to flush output on SIGTERM before SIGKILL, got %q", res.RawOutput)
+		}
+		if got := ClassifyFailureReason(err.Error()); got != "timeout" {
+			t.Fatalf("ClassifyFailureReason(%q) = %q, want timeout", err.Error(), got)
+		}
+	})
+
+	t.Run("escalates to SIGKILL when worker ignores SIGTERM", func(t *testing.T) {
+		writeFakePiScript(t, "#!/bin/sh\n"+
+			"trap '' TERM\n"+
+			"echo '{\"type\":\"agent_start\"}'\n"+
+			"sleep 10\n")
+
+		start := time.Now()
+		_, err := (&PiAdapter{}).Run(context.Background(), RunRequest{
+			TaskID:    "T12-kill",
+			WorkDir:   t.TempDir(),
+			Prompt:    "go",
+			Timeout:   100 * time.Millisecond,
+			KillGrace: 150 * time.Millisecond,
+		})
+		elapsed := time.Since(start)
+		if err == nil || !strings.Contains(err.Error(), "timeout") {
+			t.Fatalf("expected timeout error, got %v", err)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("expected SIGKILL escalation after KillGrace, took %s", elapsed)
+		}
+	})
 }

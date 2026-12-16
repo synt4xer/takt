@@ -182,7 +182,7 @@ func ClassifyFailureReason(lastErr string) string {
 	switch {
 	case strings.TrimSpace(lower) == "":
 		return ""
-	case strings.Contains(lower, "timeout") || strings.Contains(lower, "deadline exceeded"):
+	case strings.Contains(lower, "timeout") || strings.Contains(lower, "timed out") || strings.Contains(lower, "deadline exceeded"):
 		return "timeout"
 	case strings.Contains(lower, "out-of-scope") || strings.Contains(lower, "need_file"):
 		return "out-of-scope"
@@ -379,15 +379,24 @@ func RotateLogIfNeeded(logPath string, maxBytes int64) error {
 	return os.Rename(logPath, logPath+".1")
 }
 
+const defaultWorkerKillGrace = 5 * time.Second
+
 func configureProcessGroup(cmd *exec.Cmd) {
+	configureProcessGroupWithGrace(cmd, defaultWorkerKillGrace)
+}
+
+func configureProcessGroupWithGrace(cmd *exec.Cmd, grace time.Duration) {
+	if grace <= 0 {
+		grace = defaultWorkerKillGrace
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		if cmd.Process != nil {
-			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
 		}
 		return nil
 	}
-	cmd.WaitDelay = 2 * time.Second
+	cmd.WaitDelay = grace + time.Second
 }
 
 // RunPiWorkerWithProgressSandbox executes a headless `pi` worker with idle timeout,

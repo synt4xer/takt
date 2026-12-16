@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -66,6 +67,7 @@ type RunRequest struct {
 	LogPath     string
 	Timeout     time.Duration
 	IdleTimeout time.Duration
+	KillGrace   time.Duration
 	Sandbox     bool
 	Env         []string
 	AuditMode   bool
@@ -230,7 +232,11 @@ func (c *CommandAdapter) Run(ctx context.Context, req RunRequest) (RunResult, er
 		return RunResult{Duration: time.Since(start)}, sbErr
 	}
 	cmd.Dir = req.WorkDir
-	configureProcessGroup(cmd)
+	killGrace := req.KillGrace
+	if killGrace <= 0 {
+		killGrace = defaultWorkerKillGrace
+	}
+	configureProcessGroupWithGrace(cmd, killGrace)
 
 	baseEnv := req.Env
 	if len(baseEnv) == 0 {
@@ -305,6 +311,20 @@ func (c *CommandAdapter) Run(ctx context.Context, req RunRequest) (RunResult, er
 	if err := cmd.Start(); err != nil {
 		return RunResult{Duration: time.Since(start)}, fmt.Errorf("start %s (%s): %w", c.AdapterName, binary, err)
 	}
+
+	waitDone := make(chan struct{})
+	stopEscalation := context.AfterFunc(workerCtx, func() {
+		timer := time.NewTimer(killGrace)
+		defer timer.Stop()
+		select {
+		case <-waitDone:
+			return
+		case <-timer.C:
+			if cmd.Process != nil {
+				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			}
+		}
+	})
 
 	activityCh := make(chan struct{}, 1)
 	doneCh := make(chan struct{})
@@ -480,6 +500,8 @@ func (c *CommandAdapter) Run(ctx context.Context, req RunRequest) (RunResult, er
 
 	close(doneCh)
 	waitErr := cmd.Wait()
+	close(waitDone)
+	stopEscalation()
 
 	res := RunResult{
 		RawOutput:     rawBuf.String(),
@@ -501,7 +523,10 @@ func (c *CommandAdapter) Run(ctx context.Context, req RunRequest) (RunResult, er
 	}
 	if waitErr != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return res, fmt.Errorf("%s timed out after %s: %w", c.AdapterName, req.Timeout, ctx.Err())
+			if req.Timeout > 0 {
+				return res, fmt.Errorf("%s timeout after %s: %w", c.AdapterName, req.Timeout, ctx.Err())
+			}
+			return res, fmt.Errorf("%s timeout: %w", c.AdapterName, ctx.Err())
 		}
 		if lastModelErr != "" {
 			return res, fmt.Errorf("%s failed: %s", c.AdapterName, lastModelErr)
