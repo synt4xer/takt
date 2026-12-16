@@ -301,3 +301,48 @@ func TestRunWaveChecksContextCancellation(t *testing.T) {
 		t.Fatalf("expected RunWaveChecks to cancel promptly, took %s", elapsed)
 	}
 }
+
+func TestValidateGoTestTargetedCheck(t *testing.T) {
+	tests := []struct {
+		name    string
+		cmd     string
+		wantErr bool
+	}{
+		{name: "non go test command", cmd: "npm test", wantErr: false},
+		{name: "valid go test", cmd: "go test -race ./internal/gate", wantErr: false},
+		{name: "valid go test with run", cmd: "go test -run TestFoo ./...", wantErr: false},
+		{name: "dummy empty caret dollar", cmd: "go test -run ^$ ./...", wantErr: true},
+		{name: "dummy quoted caret dollar", cmd: "go test -run '^$' ./...", wantErr: true},
+		{name: "dummy TestNothing", cmd: "go test -run TestNothing ./...", wantErr: true},
+		{name: "dummy NONE", cmd: "go test -run NONE ./...", wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateGoTestTargetedCheck(tc.cmd)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("ValidateGoTestTargetedCheck(%q) err=%v, wantErr=%v", tc.cmd, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateShellSyntax(t *testing.T) {
+	tests := []struct {
+		name    string
+		cmd     string
+		wantErr bool
+	}{
+		{name: "empty command", cmd: "   ", wantErr: true},
+		{name: "valid pipeline", cmd: "go vet ./... && go test ./...", wantErr: false},
+		{name: "unclosed quote", cmd: "echo 'unclosed", wantErr: true},
+		{name: "unclosed subshell", cmd: "if true; then echo hi", wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateShellSyntax(tc.cmd)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("ValidateShellSyntax(%q) err=%v, wantErr=%v", tc.cmd, err, tc.wantErr)
+			}
+		})
+	}
+}

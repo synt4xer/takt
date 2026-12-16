@@ -830,3 +830,140 @@ func TestPlanSaverCoalescesAndFlushesTerminalState(t *testing.T) {
 		t.Fatalf("second Close: %v", err)
 	}
 }
+
+func TestOverlapsAnyTask(t *testing.T) {
+	others := []Task{
+		{ID: "T-1", WritableFiles: []string{"internal/gate/"}},
+		{ID: "T-2", WritableFiles: []string{"cmd/main.go"}},
+	}
+	tests := []struct {
+		name      string
+		candidate Task
+		want      bool
+	}{
+		{name: "disjoint file", candidate: Task{ID: "T-3", WritableFiles: []string{"README.md"}}, want: false},
+		{name: "overlaps directory", candidate: Task{ID: "T-3", WritableFiles: []string{"internal/gate/gate.go"}}, want: true},
+		{name: "overlaps exact file", candidate: Task{ID: "T-3", WritableFiles: []string{"cmd/main.go"}}, want: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := OverlapsAnyTask(tc.candidate, others); got != tc.want {
+				t.Fatalf("OverlapsAnyTask() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAssertDAGSiblingDisjointWritableFiles(t *testing.T) {
+	tests := []struct {
+		name    string
+		tasks   []Task
+		wantErr bool
+	}{
+		{
+			name: "disjoint siblings",
+			tasks: []Task{
+				{ID: "T-1", Status: StatusTodo, WritableFiles: []string{"a.go"}},
+				{ID: "T-2", Status: StatusTodo, WritableFiles: []string{"b.go"}},
+			},
+			wantErr: false,
+		},
+		{
+			name: "ancestor descendant allowed to overlap",
+			tasks: []Task{
+				{ID: "T-1", Status: StatusTodo, WritableFiles: []string{"a.go"}},
+				{ID: "T-2", Status: StatusTodo, DependsOn: []string{"T-1"}, WritableFiles: []string{"a.go"}},
+			},
+			wantErr: false,
+		},
+		{
+			name: "done task ignored for overlap",
+			tasks: []Task{
+				{ID: "T-1", Status: StatusDone, WritableFiles: []string{"a.go"}},
+				{ID: "T-2", Status: StatusTodo, WritableFiles: []string{"a.go"}},
+			},
+			wantErr: false,
+		},
+		{
+			name: "parallel siblings overlapping rejected",
+			tasks: []Task{
+				{ID: "T-1", Status: StatusTodo, WritableFiles: []string{"pkg/"}},
+				{ID: "T-2", Status: StatusTodo, WritableFiles: []string{"pkg/file.go"}},
+			},
+			wantErr: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := AssertDAGSiblingDisjointWritableFiles(tc.tasks)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("AssertDAGSiblingDisjointWritableFiles() err=%v, wantErr=%v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestSelectWavesAndCompletionHelpers(t *testing.T) {
+	tasks := []Task{
+		{ID: "T-1", Wave: 2, Status: StatusTodo},
+		{ID: "T-2", Wave: 1, Status: StatusDone},
+		{ID: "T-3", Wave: 1, Status: StatusTodo},
+	}
+
+	wp, err := SelectWaves(tasks, "")
+	if err != nil {
+		t.Fatalf("SelectWaves all: %v", err)
+	}
+	if len(wp.Order) != 2 || wp.Order[0] != 1 || wp.Order[1] != 2 {
+		t.Fatalf("unexpected wave order: %v", wp.Order)
+	}
+	if len(wp.ByWave[1]) != 1 || wp.ByWave[1][0] != 2 {
+		t.Fatalf("expected only pending task index 2 in wave 1, got %v", wp.ByWave[1])
+	}
+
+	single, err := SelectWaves(tasks, "T-2")
+	if err != nil || len(single.Order) != 1 || single.Order[0] != 1 {
+		t.Fatalf("SelectWaves target T-2: wp=%+v err=%v", single, err)
+	}
+
+	if _, err := SelectWaves(tasks, "MISSING"); err == nil {
+		t.Fatal("expected error for missing targetID")
+	}
+
+	if AllTasksDone(nil) {
+		t.Fatal("AllTasksDone(nil) should be false")
+	}
+	if AllTasksDone(tasks) {
+		t.Fatal("AllTasksDone(pending) should be false")
+	}
+	if !AllTasksDone([]Task{{ID: "T-1", Status: StatusDone}}) {
+		t.Fatal("AllTasksDone(all done) should be true")
+	}
+	if IsWaveComplete(tasks, 1) {
+		t.Fatal("IsWaveComplete(wave 1) should be false")
+	}
+	if !IsWaveComplete([]Task{{ID: "T-1", Wave: 1, Status: StatusDone}}, 1) {
+		t.Fatal("IsWaveComplete(wave 1 all done) should be true")
+	}
+}
+
+func TestResolveAuditorRunner(t *testing.T) {
+	tests := []struct {
+		name          string
+		plan          *Plan
+		defaultRunner string
+		want          string
+	}{
+		{name: "nil plan uses defaultRunner", plan: nil, defaultRunner: "opencode", want: "opencode"},
+		{name: "nil plan empty default falls back to pi", plan: nil, defaultRunner: "", want: "pi"},
+		{name: "plan runner fallback", plan: &Plan{Runner: "codex"}, defaultRunner: "opencode", want: "codex"},
+		{name: "plan auditor_runner wins", plan: &Plan{Runner: "codex", AuditorRunner: "claude"}, defaultRunner: "opencode", want: "claude"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ResolveAuditorRunner(tc.plan, tc.defaultRunner); got != tc.want {
+				t.Fatalf("ResolveAuditorRunner() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

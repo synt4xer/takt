@@ -312,3 +312,32 @@ func TestPhaseDurationsReportLedgerAndHistoryBottleneck(t *testing.T) {
 		t.Fatalf("expected worktree_setup bottleneck recommendation, got: %+v", recs)
 	}
 }
+
+func TestAppendReviewEntryAndRecordTaskHistory(t *testing.T) {
+	dir := t.TempDir()
+	reviewPath := filepath.Join(dir, ".agents", "REVIEW.md")
+	task := plan.Task{ID: "T-1", Wave: 1, Attempts: 2, Model: "test-model", Thinking: "medium", Status: plan.StatusDone, WritableFiles: []string{"internal/gate/gate.go"}}
+	usage := worker.UsageMetrics{Input: 100, Output: 50}
+
+	if err := AppendReviewEntry(reviewPath, task, "feat: add gate", "deadbeef", []string{"internal/gate/gate.go"}, usage); err != nil {
+		t.Fatalf("AppendReviewEntry: %v", err)
+	}
+	raw, err := os.ReadFile(reviewPath)
+	if err != nil {
+		t.Fatalf("ReadFile REVIEW.md: %v", err)
+	}
+	body := string(raw)
+	if !strings.Contains(body, "**T-1**") || !strings.Contains(body, "`deadbeef`") || !strings.Contains(body, "internal/gate/gate.go") {
+		t.Fatalf("unexpected REVIEW.md content: %s", body)
+	}
+
+	RecordTaskHistory("", "run-1", task, time.Second, usage, "")
+	RecordTaskHistory(dir, "run-1", task, 2*time.Second, usage, "")
+	hist, err := LoadHistory(filepath.Join(dir, ".agents", "history.jsonl"))
+	if err != nil {
+		t.Fatalf("LoadHistory: %v", err)
+	}
+	if len(hist) != 1 || hist[0].TaskID != "T-1" || hist[0].RunID != "run-1" {
+		t.Fatalf("unexpected history records: %+v", hist)
+	}
+}
