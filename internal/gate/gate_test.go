@@ -250,3 +250,37 @@ func TestRunWaveChecksConcurrentFastCancel(t *testing.T) {
 		t.Fatalf("expected sibling wave check to be cancelled quickly, took %s", elapsed)
 	}
 }
+
+func TestVerifyGoDiffSemanticsTrackedAndUntrackedSymbols(t *testing.T) {
+	repo := initTestGitRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module example.com/test\n\ngo 1.21\n"), 0o644); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "main.go"), []byte("package main\n\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatalf("write main.go: %v", err)
+	}
+	runTestGit(t, repo, "add", "go.mod", "main.go")
+	runTestGit(t, repo, "commit", "-m", "chore: add go module")
+
+	// Add an untracked Go file with a referenced helper and a tracked modification calling it.
+	if err := os.WriteFile(filepath.Join(repo, "helper.go"), []byte("package main\n\nfunc usedHelper() int { return 42 }\n"), 0o644); err != nil {
+		t.Fatalf("write helper.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "main.go"), []byte("package main\n\nfunc main() { _ = usedHelper() }\n"), 0o644); err != nil {
+		t.Fatalf("write main.go: %v", err)
+	}
+
+	task := plan.Task{ID: "T-SEM", NonTestable: true}
+	if err := VerifyGoDiffSemantics(repo, task, []string{"main.go", "helper.go"}, nil); err != nil {
+		t.Fatalf("expected referenced helper across tracked+untracked files to pass, got %v", err)
+	}
+
+	// Add an unreferenced function in helper.go; VerifyGoDiffSemantics should reject it.
+	if err := os.WriteFile(filepath.Join(repo, "helper.go"), []byte("package main\n\nfunc usedHelper() int { return 42 }\nfunc orphanHelper() int { return 0 }\n"), 0o644); err != nil {
+		t.Fatalf("rewrite helper.go: %v", err)
+	}
+	err := VerifyGoDiffSemantics(repo, task, []string{"main.go", "helper.go"}, nil)
+	if err == nil || !strings.Contains(err.Error(), "orphanHelper") {
+		t.Fatalf("expected unreferenced orphanHelper error, got %v", err)
+	}
+}

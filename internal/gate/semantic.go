@@ -1,6 +1,7 @@
 package gate
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -269,18 +270,9 @@ func VerifyGoDiffSemantics(wtDir string, t plan.Task, changed []string, deleted 
 
 	addedFuncs := extractAddedGoFuncNames(diffLines)
 	if len(addedFuncs) > 0 {
-		allGoContent, err := readAllRepoGoFiles(wtDir)
-		if err == nil {
-			var unreferenced []string
-			for _, fn := range addedFuncs {
-				re := regexp.MustCompile(`\b` + regexp.QuoteMeta(fn) + `\b`)
-				if len(re.FindAllStringIndex(allGoContent, 2)) <= 1 {
-					unreferenced = append(unreferenced, fn)
-				}
-			}
-			if len(unreferenced) > 0 {
-				return fmt.Errorf("unreferenced newly added Go symbol(s) in diff: %s", strings.Join(unreferenced, ", "))
-			}
+		unreferenced, err := findUnreferencedGoSymbols(wtDir, addedFuncs)
+		if err == nil && len(unreferenced) > 0 {
+			return fmt.Errorf("unreferenced newly added Go symbol(s) in diff: %s", strings.Join(unreferenced, ", "))
 		}
 	}
 	return nil
@@ -300,10 +292,29 @@ func allowsTestFile(allowlist []string, suffix string) bool {
 }
 
 func collectGoAddedDiffLines(wtDir string, files []string) ([]string, int, error) {
+	trackedSet := make(map[string]bool, len(files))
+	if len(files) > 0 {
+		lsArgs := append([]string{"ls-files", "-z", "--"}, files...)
+		if out, err := vcs.GitOutput(wtDir, lsArgs...); err == nil {
+			for _, entry := range strings.Split(out, "\x00") {
+				entry = strings.TrimSpace(entry)
+				if entry != "" {
+					trackedSet[filepath.ToSlash(entry)] = true
+				}
+			}
+		} else {
+			for _, f := range files {
+				if err := vcs.GitRun(wtDir, "ls-files", "--error-unmatch", f); err == nil {
+					trackedSet[filepath.ToSlash(f)] = true
+				}
+			}
+		}
+	}
+
 	var tracked []string
 	var untracked []string
 	for _, f := range files {
-		if err := vcs.GitRun(wtDir, "ls-files", "--error-unmatch", f); err == nil {
+		if trackedSet[filepath.ToSlash(f)] {
 			tracked = append(tracked, f)
 		} else {
 			untracked = append(untracked, f)
@@ -376,8 +387,26 @@ func extractAddedGoFuncNames(diffLines []string) []string {
 	return out
 }
 
-func readAllRepoGoFiles(wtDir string) (string, error) {
-	var b strings.Builder
+func findUnreferencedGoSymbols(wtDir string, addedFuncs []string) ([]string, error) {
+	if len(addedFuncs) == 0 {
+		return nil, nil
+	}
+	type symbolMatcher struct {
+		name   string
+		needle []byte
+		re     *regexp.Regexp
+		count  int
+	}
+	matchers := make([]symbolMatcher, len(addedFuncs))
+	for i, fn := range addedFuncs {
+		matchers[i] = symbolMatcher{
+			name:   fn,
+			needle: []byte(fn),
+			re:     regexp.MustCompile(`\b` + regexp.QuoteMeta(fn) + `\b`),
+		}
+	}
+	remaining := len(matchers)
+
 	err := filepath.WalkDir(wtDir, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil
@@ -389,13 +418,39 @@ func readAllRepoGoFiles(wtDir string) (string, error) {
 			}
 			return nil
 		}
-		if strings.HasSuffix(d.Name(), ".go") {
-			if data, readErr := os.ReadFile(p); readErr == nil {
-				b.Write(data)
-				b.WriteByte('\n')
+		if !strings.HasSuffix(d.Name(), ".go") {
+			return nil
+		}
+		data, readErr := os.ReadFile(p)
+		if readErr != nil {
+			return nil
+		}
+		for i := range matchers {
+			if matchers[i].count >= 2 {
+				continue
+			}
+			if !bytes.Contains(data, matchers[i].needle) {
+				continue
+			}
+			matchers[i].count += len(matchers[i].re.FindAllIndex(data, 2-matchers[i].count))
+			if matchers[i].count >= 2 {
+				remaining--
+				if remaining == 0 {
+					return filepath.SkipAll
+				}
 			}
 		}
 		return nil
 	})
-	return b.String(), err
+	if err != nil {
+		return nil, err
+	}
+
+	var unreferenced []string
+	for _, m := range matchers {
+		if m.count <= 1 {
+			unreferenced = append(unreferenced, m.name)
+		}
+	}
+	return unreferenced, nil
 }
