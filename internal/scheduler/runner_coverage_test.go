@@ -306,3 +306,91 @@ func TestRunDAG_TableDriven(t *testing.T) {
 		}
 	})
 }
+
+func TestRunDAGPerTaskTimeoutOverride(t *testing.T) {
+	tests := []struct {
+		name        string
+		taskTimeout string
+		cfgTimeout  time.Duration
+		wantTimeout time.Duration
+		wantErr     bool
+	}{
+		{
+			name:        "per-task timeout overrides cfg timeout",
+			taskTimeout: "250ms",
+			cfgTimeout:  10 * time.Second,
+			wantTimeout: 250 * time.Millisecond,
+		},
+		{
+			name:        "empty task timeout falls back to cfg timeout",
+			taskTimeout: "",
+			cfgTimeout:  10 * time.Second,
+			wantTimeout: 10 * time.Second,
+		},
+		{
+			name:        "invalid task timeout fails",
+			taskTimeout: "not-a-duration",
+			cfgTimeout:  10 * time.Second,
+			wantErr:     true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := initSchedulerTestGitRepo(t)
+			planPath := filepath.Join(repo, "PLAN.json")
+			p := &plan.Plan{
+				Runner: "stub",
+				Tasks: []plan.Task{
+					{
+						ID:             "T1",
+						Title:          "Task 1",
+						Wave:           1,
+						Status:         plan.StatusTodo,
+						Timeout:        tc.taskTimeout,
+						CommitMessage:  "feat: task 1",
+						WritableFiles:  []string{"f1.go"},
+						TargetedChecks: []string{"test -f f1.go"},
+					},
+				},
+			}
+			if err := plan.SavePlan(planPath, p); err != nil {
+				t.Fatalf("SavePlan: %v", err)
+			}
+
+			var gotTimeout time.Duration
+			reg := worker.NewRegistry()
+			reg.Register(&stubWorkerAdapter{
+				name: "stub",
+				fn: func(ctx context.Context, req worker.RunRequest) (worker.RunResult, error) {
+					gotTimeout = req.Timeout
+					if err := os.WriteFile(filepath.Join(req.WorkDir, "f1.go"), []byte("package main\n"), 0o644); err != nil {
+						return worker.RunResult{}, err
+					}
+					return worker.RunResult{}, nil
+				},
+			})
+
+			cfg := RunConfig{
+				PlanPath:    planPath,
+				ReviewPath:  filepath.Join(repo, ".agents", "REVIEW.md"),
+				Concurrency: 1,
+				Runner:      "stub",
+				Timeout:     tc.cfgTimeout,
+			}
+			err := RunDAG(context.Background(), repo, cfg, p, "", map[string]telemetry.TaskExecStats{}, nil, "run-timeout", reg)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected RunDAG error for invalid task timeout, got nil")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("RunDAG unexpected error: %v", err)
+			}
+			if gotTimeout != tc.wantTimeout {
+				t.Fatalf("worker RunRequest.Timeout = %s, want %s", gotTimeout, tc.wantTimeout)
+			}
+		})
+	}
+}
