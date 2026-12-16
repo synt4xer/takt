@@ -674,6 +674,29 @@ func TestPreflightNonPiRunnerWithoutPiInPATH(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), `runner "opencode" binary "opencode" not found in PATH`) {
 		t.Fatalf("expected missing opencode binary error, got: %v", err)
 	}
+
+	// Missing binary for FallbackRunner or EscalationChain should also fail preflight.
+	p.Tasks[0].Runner = "myagent"
+	p.Tasks[0].FallbackRunner = "codex"
+	err = preflightWithRegistry(repo, Config{}, p, reg)
+	if err == nil || !strings.Contains(err.Error(), `runner "codex" binary "codex" not found in PATH`) {
+		t.Fatalf("expected missing fallback codex binary error, got: %v", err)
+	}
+
+	p.Tasks[0].FallbackRunner = ""
+	p.Tasks[0].EscalationChain = []plan.EscalationTarget{{Runner: "claude", Model: "sonnet"}}
+	err = preflightWithRegistry(repo, Config{}, p, reg)
+	if err == nil || !strings.Contains(err.Error(), `runner "claude" binary "claude" not found in PATH`) {
+		t.Fatalf("expected missing escalation claude binary error, got: %v", err)
+	}
+
+	// Plan-level FallbackRunner / EscalationChain should be checked when task has no override.
+	p.Tasks[0].EscalationChain = nil
+	p.FallbackRunner = "cursor"
+	err = preflightWithRegistry(repo, Config{}, p, reg)
+	if err == nil || !strings.Contains(err.Error(), `runner "cursor" binary "cursor-agent" not found in PATH`) {
+		t.Fatalf("expected missing plan fallback cursor binary error, got: %v", err)
+	}
 }
 
 func TestPreflightFailsWhenSandboxWrapperMissing(t *testing.T) {

@@ -367,6 +367,7 @@ func collectNeededRunners(cfg Config, p *plan.Plan) []string {
 		out = append(out, key)
 	}
 
+	usesPlanFallback := false
 	if p != nil {
 		for _, t := range p.Tasks {
 			if cfg.TaskID != "" && t.ID != cfg.TaskID {
@@ -376,6 +377,23 @@ func collectNeededRunners(cfg Config, p *plan.Plan) []string {
 				continue
 			}
 			add(plan.ResolveTaskRunner(t, p, cfg.Runner))
+			if strings.TrimSpace(t.FallbackRunner) != "" {
+				add(t.FallbackRunner)
+			}
+			for _, target := range t.EscalationChain {
+				add(target.Runner)
+			}
+			if len(t.EscalationChain) == 0 && strings.TrimSpace(t.FallbackRunner) == "" && strings.TrimSpace(t.FallbackModel) == "" {
+				usesPlanFallback = true
+			}
+		}
+		if usesPlanFallback {
+			if strings.TrimSpace(p.FallbackRunner) != "" {
+				add(p.FallbackRunner)
+			}
+			for _, target := range p.EscalationChain {
+				add(target.Runner)
+			}
 		}
 		if strings.TrimSpace(p.AuditorModel) != "" {
 			add(plan.ResolveAuditorRunner(p, cfg.Runner))
