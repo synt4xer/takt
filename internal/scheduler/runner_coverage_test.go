@@ -1,0 +1,308 @@
+package scheduler
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/synt4xer/takt/internal/plan"
+	"github.com/synt4xer/takt/internal/telemetry"
+	"github.com/synt4xer/takt/internal/ui"
+	"github.com/synt4xer/takt/internal/worker"
+)
+
+func initSchedulerTestGitRepo(t *testing.T) string {
+	t.Helper()
+	repo := t.TempDir()
+	cmds := [][]string{
+		{"git", "-C", repo, "init"},
+		{"git", "-C", repo, "config", "user.email", "test@example.com"},
+		{"git", "-C", repo, "config", "user.name", "Test User"},
+	}
+	for _, args := range cmds {
+		if out, err := exec.Command(args[0], args[1:]...).CombinedOutput(); err != nil {
+			t.Fatalf("%v failed: %v (%s)", args, err, string(out))
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("init\n"), 0o644); err != nil {
+		t.Fatalf("write README: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".gitignore"), []byte(".agents/\n.worktrees/\n"), 0o644); err != nil {
+		t.Fatalf("write .gitignore: %v", err)
+	}
+	for _, args := range [][]string{
+		{"git", "-C", repo, "add", "README.md", ".gitignore"},
+		{"git", "-C", repo, "commit", "-m", "init"},
+	} {
+		if out, err := exec.Command(args[0], args[1:]...).CombinedOutput(); err != nil {
+			t.Fatalf("%v failed: %v (%s)", args, err, string(out))
+		}
+	}
+	return repo
+}
+
+func TestBuildRetryHandoffContext_TableDriven(t *testing.T) {
+	wt := initSchedulerTestGitRepo(t)
+	if err := os.WriteFile(filepath.Join(wt, "README.md"), []byte("init\nmodified line\n"), 0o644); err != nil {
+		t.Fatalf("modify README: %v", err)
+	}
+
+	cases := []struct {
+		name        string
+		attempt     int
+		errCategory string
+		prevErr     string
+		wantSubstrs []string
+		omitSubstrs []string
+	}{
+		{
+			name:        "basic without error",
+			attempt:     2,
+			errCategory: "",
+			prevErr:     "",
+			wantSubstrs: []string{"## Retry Handoff (Attempt 2)", "Current Worktree Diff Stat:", "Current Worktree Patch Tail:", "README.md"},
+			omitSubstrs: []string{"Classified Failure Category:", "Previous Failure Summary:"},
+		},
+		{
+			name:        "with category and error",
+			attempt:     3,
+			errCategory: "compile_error",
+			prevErr:     "line1\nline2: undefined foo",
+			wantSubstrs: []string{"## Retry Handoff (Attempt 3)", "Classified Failure Category: `compile_error`", "Previous Failure Summary:", "undefined foo"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var got string
+			if tc.prevErr == "" {
+				got = BuildRetryHandoffContext(wt, tc.attempt, tc.errCategory)
+			} else {
+				got = BuildRetryHandoffContextWithError(wt, tc.attempt, tc.errCategory, tc.prevErr)
+			}
+			for _, sub := range tc.wantSubstrs {
+				if !strings.Contains(got, sub) {
+					t.Errorf("expected %q in handoff:\n%s", sub, got)
+				}
+			}
+			for _, sub := range tc.omitSubstrs {
+				if strings.Contains(got, sub) {
+					t.Errorf("did not expect %q in handoff:\n%s", sub, got)
+				}
+			}
+		})
+	}
+}
+
+func TestRunSingleTask_TableDriven(t *testing.T) {
+	t.Run("unknown task id returns error", func(t *testing.T) {
+		repo := initSchedulerTestGitRepo(t)
+		planPath := filepath.Join(repo, "PLAN.json")
+		p := &plan.Plan{
+			Tasks: []plan.Task{{ID: "T1", Status: plan.StatusTodo, WritableFiles: []string{"a.txt"}}},
+		}
+		err := RunSingleTask(context.Background(), repo, RunConfig{PlanPath: planPath, TaskID: "MISSING", Concurrency: 1}, p, "", nil, nil, "run-1", nil)
+		if err == nil {
+			t.Fatal("expected error for missing task ID")
+		}
+	})
+
+	t.Run("cancelled context resets in-progress and returns interrupted", func(t *testing.T) {
+		repo := initSchedulerTestGitRepo(t)
+		planPath := filepath.Join(repo, "PLAN.json")
+		p := &plan.Plan{
+			Tasks: []plan.Task{{ID: "T1", Status: plan.StatusInProgress, WritableFiles: []string{"a.txt"}}},
+		}
+		if err := plan.SavePlan(planPath, p); err != nil {
+			t.Fatalf("SavePlan: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		err := RunSingleTask(ctx, repo, RunConfig{PlanPath: planPath, TaskID: "T1", Concurrency: 1}, p, "", nil, nil, "run-1", nil)
+		if err == nil || !strings.Contains(err.Error(), "interrupted") {
+			t.Fatalf("expected interrupted error, got %v", err)
+		}
+	})
+
+	t.Run("executes single task with stub worker and integrates", func(t *testing.T) {
+		repo := initSchedulerTestGitRepo(t)
+		planPath := filepath.Join(repo, "PLAN.json")
+		p := &plan.Plan{
+			Runner:     "stub",
+			WaveChecks: []string{"test -f a.txt"},
+			Tasks: []plan.Task{
+				{
+					ID:                 "T1",
+					Title:              "Create a.txt",
+					Wave:               1,
+					Status:             plan.StatusTodo,
+					CommitMessage:      "feat: create a.txt",
+					WritableFiles:      []string{"a.txt"},
+					Requirements:       []string{"create a.txt"},
+					AcceptanceCriteria: []string{"a.txt exists"},
+					TargetedChecks:     []string{"test -f a.txt"},
+				},
+			},
+		}
+		if err := plan.SavePlan(planPath, p); err != nil {
+			t.Fatalf("SavePlan: %v", err)
+		}
+		reg := worker.NewRegistry()
+		reg.Register(&stubWorkerAdapter{
+			name: "stub",
+			fn: func(ctx context.Context, req worker.RunRequest) (worker.RunResult, error) {
+				if err := os.WriteFile(filepath.Join(req.WorkDir, "a.txt"), []byte("hello\n"), 0o644); err != nil {
+					return worker.RunResult{}, err
+				}
+				return worker.RunResult{Usage: worker.UsageMetrics{Input: 10, Output: 5}}, nil
+			},
+		})
+		tracker := ui.NewStatusTracker(filepath.Join(repo, ".agents", "status.json"), "main", []ui.TaskInit{{ID: "T1", Wave: 1}}, plan.MaxAttempts)
+		cfg := RunConfig{
+			PlanPath:    planPath,
+			ReviewPath:  filepath.Join(repo, ".agents", "REVIEW.md"),
+			TaskID:      "T1",
+			Concurrency: 1,
+			Runner:      "stub",
+			Timeout:     10 * time.Second,
+		}
+		if err := RunSingleTask(context.Background(), repo, cfg, p, "", map[string]telemetry.TaskExecStats{}, tracker, "run-single", reg); err != nil {
+			t.Fatalf("RunSingleTask failed: %v", err)
+		}
+		if p.Tasks[0].Status != plan.StatusDone {
+			t.Fatalf("expected T1 DONE, got %s", p.Tasks[0].Status)
+		}
+		if _, err := os.Stat(filepath.Join(repo, "a.txt")); err != nil {
+			t.Fatalf("expected a.txt integrated into repo: %v", err)
+		}
+	})
+}
+
+func TestRunDAG_TableDriven(t *testing.T) {
+	t.Run("multi-wave DAG succeeds and integrates all tasks", func(t *testing.T) {
+		repo := initSchedulerTestGitRepo(t)
+		planPath := filepath.Join(repo, "PLAN.json")
+		p := &plan.Plan{
+			Runner:     "stub",
+			WaveChecks: []string{"true"},
+			Tasks: []plan.Task{
+				{ID: "T0", Title: "Already done", Wave: 0, Status: plan.StatusDone, WritableFiles: []string{"done.txt"}},
+				{ID: "T1", Title: "Task 1", Wave: 1, Status: plan.StatusTodo, CommitMessage: "feat: task 1", WritableFiles: []string{"f1.txt"}, TargetedChecks: []string{"test -f f1.txt"}},
+				{ID: "T2", Title: "Task 2", Wave: 2, DependsOn: []string{"T1"}, Status: plan.StatusTodo, CommitMessage: "feat: task 2", WritableFiles: []string{"f2.txt"}, TargetedChecks: []string{"test -f f2.txt"}},
+			},
+		}
+		if err := plan.SavePlan(planPath, p); err != nil {
+			t.Fatalf("SavePlan: %v", err)
+		}
+		reg := worker.NewRegistry()
+		reg.Register(&stubWorkerAdapter{
+			name: "stub",
+			fn: func(ctx context.Context, req worker.RunRequest) (worker.RunResult, error) {
+				target := "f1.txt"
+				if req.TaskID == "T2" {
+					target = "f2.txt"
+				}
+				if err := os.WriteFile(filepath.Join(req.WorkDir, target), []byte(req.TaskID+"\n"), 0o644); err != nil {
+					return worker.RunResult{}, err
+				}
+				return worker.RunResult{Usage: worker.UsageMetrics{Input: 20, Output: 10}}, nil
+			},
+		})
+		tracker := ui.NewStatusTracker(filepath.Join(repo, ".agents", "status.json"), "main", []ui.TaskInit{
+			{ID: "T0", Wave: 0, Status: plan.StatusDone},
+			{ID: "T1", Wave: 1},
+			{ID: "T2", Wave: 2},
+		}, plan.MaxAttempts)
+		cfg := RunConfig{
+			PlanPath:    planPath,
+			ReviewPath:  filepath.Join(repo, ".agents", "REVIEW.md"),
+			Concurrency: 2,
+			Runner:      "stub",
+			Timeout:     10 * time.Second,
+		}
+		if err := RunDAG(context.Background(), repo, cfg, p, "", map[string]telemetry.TaskExecStats{}, tracker, "run-dag", reg); err != nil {
+			t.Fatalf("RunDAG failed: %v", err)
+		}
+		for _, f := range []string{"f1.txt", "f2.txt"} {
+			if _, err := os.Stat(filepath.Join(repo, f)); err != nil {
+				t.Fatalf("expected %s in repo: %v", f, err)
+			}
+		}
+		if p.Tasks[1].Status != plan.StatusDone || p.Tasks[2].Status != plan.StatusDone {
+			t.Fatalf("expected T1 and T2 DONE, got %s, %s", p.Tasks[1].Status, p.Tasks[2].Status)
+		}
+	})
+
+	t.Run("worker failure propagates error from RunDAG", func(t *testing.T) {
+		repo := initSchedulerTestGitRepo(t)
+		planPath := filepath.Join(repo, "PLAN.json")
+		p := &plan.Plan{
+			Runner: "stub",
+			Tasks: []plan.Task{
+				{ID: "T1", Title: "Fail", Wave: 1, Status: plan.StatusTodo, WritableFiles: []string{"f1.txt"}, TargetedChecks: []string{"true"}},
+			},
+		}
+		if err := plan.SavePlan(planPath, p); err != nil {
+			t.Fatalf("SavePlan: %v", err)
+		}
+		reg := worker.NewRegistry()
+		reg.Register(&stubWorkerAdapter{
+			name: "stub",
+			fn: func(ctx context.Context, req worker.RunRequest) (worker.RunResult, error) {
+				return worker.RunResult{RawOutput: "401 Unauthorized"}, errors.New("exit status 1")
+			},
+		})
+		cfg := RunConfig{
+			PlanPath:    planPath,
+			ReviewPath:  filepath.Join(repo, ".agents", "REVIEW.md"),
+			Concurrency: 1,
+			Runner:      "stub",
+			Timeout:     10 * time.Second,
+		}
+		err := RunDAG(context.Background(), repo, cfg, p, "", map[string]telemetry.TaskExecStats{}, nil, "run-fail", reg)
+		if err == nil {
+			t.Fatal("expected RunDAG to fail when worker fails")
+		}
+	})
+
+	t.Run("wave_checks failure propagates error from RunDAG", func(t *testing.T) {
+		repo := initSchedulerTestGitRepo(t)
+		planPath := filepath.Join(repo, "PLAN.json")
+		p := &plan.Plan{
+			Runner:     "stub",
+			WaveChecks: []string{"false"},
+			Tasks: []plan.Task{
+				{ID: "T1", Title: "Task 1", Wave: 1, Status: plan.StatusTodo, CommitMessage: "feat: task 1", WritableFiles: []string{"f1.go"}, TargetedChecks: []string{"test -f f1.go"}},
+			},
+		}
+		if err := plan.SavePlan(planPath, p); err != nil {
+			t.Fatalf("SavePlan: %v", err)
+		}
+		reg := worker.NewRegistry()
+		reg.Register(&stubWorkerAdapter{
+			name: "stub",
+			fn: func(ctx context.Context, req worker.RunRequest) (worker.RunResult, error) {
+				if err := os.WriteFile(filepath.Join(req.WorkDir, "f1.go"), []byte("package main\n"), 0o644); err != nil {
+					return worker.RunResult{}, err
+				}
+				return worker.RunResult{}, nil
+			},
+		})
+		cfg := RunConfig{
+			PlanPath:    planPath,
+			ReviewPath:  filepath.Join(repo, ".agents", "REVIEW.md"),
+			Concurrency: 1,
+			Runner:      "stub",
+			Timeout:     10 * time.Second,
+		}
+		err := RunDAG(context.Background(), repo, cfg, p, "", map[string]telemetry.TaskExecStats{}, nil, "run-wavefail", reg)
+		if err == nil {
+			t.Fatal("expected RunDAG to fail when wave_checks fail")
+		}
+	})
+}
