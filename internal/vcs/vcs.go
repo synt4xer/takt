@@ -2,15 +2,24 @@ package vcs
 
 import (
 	"bytes"
+	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
+	"time"
 )
 
-// GitOutput runs a git command in dir and returns stdout or a formatted error with stderr.
+const defaultGitTimeout = 30 * time.Second
+
+// GitOutput runs a git command in dir with a bounded timeout and returns stdout
+// or a formatted error with stderr.
 func GitOutput(dir string, args ...string) (string, error) {
-	cmd := exec.Command("git", args...)
+	ctx, cancel := context.WithTimeout(context.Background(), defaultGitTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

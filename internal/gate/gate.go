@@ -1,11 +1,15 @@
 package gate
 
 import (
+	"context"
 	"fmt"
 	"os/exec"
 	"regexp"
 	"strings"
+	"time"
 )
+
+const defaultHelperCmdTimeout = 15 * time.Second
 
 var (
 	goTestCmdRegex      = regexp.MustCompile(`(?:^|[;&|]\s*|\s)go\s+test(?:\s|$)`)
@@ -34,7 +38,9 @@ func ValidateShellSyntax(cmdStr string) error {
 	if trimmed == "" {
 		return fmt.Errorf("empty shell command")
 	}
-	cmd := exec.Command("sh", "-n", "-c", trimmed)
+	ctx, cancel := context.WithTimeout(context.Background(), defaultHelperCmdTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "sh", "-n", "-c", trimmed)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("invalid shell syntax in %q: %s (%w)", trimmed, strings.TrimSpace(string(out)), err)
 	}

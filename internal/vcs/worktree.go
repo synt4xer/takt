@@ -412,9 +412,12 @@ func MergeWorktreeWithResolver(repoRoot, taskID, wtHead string, resolver func(co
 				_ = GitRun(repoRoot, "cherry-pick", "--abort")
 				return "", fmt.Errorf("unresolved files remain: %s", strings.Join(rem, ", "))
 			}
-			contCmd := exec.Command("git", "-C", repoRoot, "cherry-pick", "--continue", "--no-edit")
-			contCmd.Env = append(os.Environ(), "GIT_EDITOR=true")
-			if contOut, contErr := contCmd.CombinedOutput(); contErr != nil {
+			contCtx, contCancel := context.WithTimeout(context.Background(), defaultGitTimeout)
+			contCmd := exec.CommandContext(contCtx, "git", "-C", repoRoot, "cherry-pick", "--continue", "--no-edit")
+			contCmd.Env = append(os.Environ(), "GIT_EDITOR=true", "GIT_TERMINAL_PROMPT=0")
+			contOut, contErr := contCmd.CombinedOutput()
+			contCancel()
+			if contErr != nil {
 				_ = GitRun(repoRoot, "cherry-pick", "--abort")
 				return "", fmt.Errorf("cherry-pick --continue failed: %w (%s)", contErr, strings.TrimSpace(string(contOut)))
 			}

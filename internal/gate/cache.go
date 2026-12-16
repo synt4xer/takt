@@ -2,6 +2,7 @@ package gate
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -31,6 +32,15 @@ func isCheckCacheDisabled() bool {
 	return v == "1" || v == "true" || v == "yes"
 }
 
+func runBoundedGit(dir string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultHelperCmdTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	return cmd.Output()
+}
+
 // ResolveCacheRoot returns the cache directory root for dir so check caches
 // live under <repoRoot>/.takt/cache when dir is a worktree or .takt is
 // gitignored, and fall back to os.TempDir()/takt-cache/<hash> otherwise so
@@ -40,8 +50,7 @@ func ResolveCacheRoot(dir string) string {
 	if err != nil {
 		absDir = dir
 	}
-	cmd := exec.Command("git", "-C", absDir, "rev-parse", "--git-common-dir")
-	out, err := cmd.Output()
+	out, err := runBoundedGit(absDir, "rev-parse", "--git-common-dir")
 	if err == nil {
 		commonDir := strings.TrimSpace(string(out))
 		if commonDir != "" {
@@ -56,8 +65,7 @@ func ResolveCacheRoot(dir string) string {
 					return mainRoot
 				}
 				// Main repo: only write .takt/cache inside repo if .takt/ is gitignored.
-				ignoreCmd := exec.Command("git", "-C", mainRoot, "check-ignore", "-q", ".takt/")
-				if ignoreCmd.Run() == nil {
+				if _, ignoreErr := runBoundedGit(mainRoot, "check-ignore", "-q", ".takt/"); ignoreErr == nil {
 					return mainRoot
 				}
 			}
@@ -71,8 +79,7 @@ func ResolveCacheRoot(dir string) string {
 // dir's git HEAD and all modified/staged/untracked file contents (excluding .takt/).
 // Returns "" if dir is not a git repository with a valid HEAD.
 func ComputeCheckFingerprint(dir string) string {
-	headCmd := exec.Command("git", "-C", dir, "rev-parse", "HEAD")
-	headOut, err := headCmd.Output()
+	headOut, err := runBoundedGit(dir, "rev-parse", "HEAD")
 	if err != nil {
 		return ""
 	}
@@ -81,8 +88,7 @@ func ComputeCheckFingerprint(dir string) string {
 		return ""
 	}
 
-	statusCmd := exec.Command("git", "-C", dir, "status", "--porcelain", "-z", "--untracked-files=all", "--", ".", ":!.takt")
-	statusOut, err := statusCmd.Output()
+	statusOut, err := runBoundedGit(dir, "status", "--porcelain", "-z", "--untracked-files=all", "--", ".", ":!.takt")
 	if err != nil {
 		return ""
 	}

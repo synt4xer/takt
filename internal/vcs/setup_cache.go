@@ -169,13 +169,15 @@ func restoreSetupCache(cacheDir, wtDir string) (bool, error) {
 }
 
 func cloneOrCopyPath(src, dst string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultGitTimeout)
+	defer cancel()
 	switch runtime.GOOS {
 	case "darwin":
-		if err := exec.Command("cp", "-cR", src, dst).Run(); err == nil {
+		if err := exec.CommandContext(ctx, "cp", "-cR", src, dst).Run(); err == nil {
 			return nil
 		}
 	case "linux":
-		if err := exec.Command("cp", "-a", "--reflink=auto", src, dst).Run(); err == nil {
+		if err := exec.CommandContext(ctx, "cp", "-a", "--reflink=auto", src, dst).Run(); err == nil {
 			return nil
 		}
 	}
