@@ -129,7 +129,6 @@ Schema definition: [`plan.schema.json`](../plan.schema.json).
 | `-concurrency` | `3` | Max parallel tasks |
 | `-timeout` | `6m` | Default per-task timeout |
 | `-idle-timeout` | `2m` | Kill worker if no stdout JSON events arrive (`0` disables) |
-| `-max-cost` | `0` | Cumulative USD cost guardrail across resumes (`0` disables) |
 | `-sandbox` | `false` | OS sandbox (`sandbox-exec` on macOS, `bwrap` on Linux) |
 | `-runner` | `pi` | Worker adapter (`pi`, `claude`, `codex`, or custom registered adapter) |
 | `-task` | `""` | Execute or recover a single task ID |

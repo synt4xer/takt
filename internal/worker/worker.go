@@ -18,13 +18,12 @@ import (
 	"time"
 )
 
-// UsageMetrics captures token and cost telemetry returned by a worker run.
+// UsageMetrics captures token telemetry returned by a worker run.
 type UsageMetrics struct {
-	Input      int64   `json:"input,omitempty"`
-	Output     int64   `json:"output,omitempty"`
-	CacheRead  int64   `json:"cache_read,omitempty"`
-	CacheWrite int64   `json:"cache_write,omitempty"`
-	Cost       float64 `json:"cost,omitempty"`
+	Input      int64 `json:"input,omitempty"`
+	Output     int64 `json:"output,omitempty"`
+	CacheRead  int64 `json:"cache_read,omitempty"`
+	CacheWrite int64 `json:"cache_write,omitempty"`
 }
 
 // Add accumulates other into m.
@@ -33,12 +32,11 @@ func (m *UsageMetrics) Add(other UsageMetrics) {
 	m.Output += other.Output
 	m.CacheRead += other.CacheRead
 	m.CacheWrite += other.CacheWrite
-	m.Cost += other.Cost
 }
 
 // HasData reports whether any usage metric is non-zero.
 func (m UsageMetrics) HasData() bool {
-	return m.Input > 0 || m.Output > 0 || m.CacheRead > 0 || m.CacheWrite > 0 || m.Cost > 0
+	return m.Input > 0 || m.Output > 0 || m.CacheRead > 0 || m.CacheWrite > 0
 }
 
 // CacheHitPct returns the prompt cache hit percentage across input + cache_read tokens.
@@ -50,12 +48,12 @@ func (m UsageMetrics) CacheHitPct() float64 {
 	return (float64(m.CacheRead) / float64(total)) * 100
 }
 
-// Summary formats a compact human-readable token & cost summary.
+// Summary formats a compact human-readable token summary.
 func (m UsageMetrics) Summary() string {
 	if !m.HasData() {
 		return ""
 	}
-	return fmt.Sprintf("in=%d out=%d cache=%.0f%% cost=$%.4f", m.Input, m.Output, m.CacheHitPct(), m.Cost)
+	return fmt.Sprintf("in=%d out=%d cache=%.0f%%", m.Input, m.Output, m.CacheHitPct())
 }
 
 // RunRequest describes a single worker or verifier invocation.
@@ -508,7 +506,7 @@ func ExtractMilestoneFromEvent(ev map[string]any) string {
 	return ""
 }
 
-// ExtractUsageFromEvent extracts token/cost metrics from a pi JSONL event.
+// ExtractUsageFromEvent extracts token metrics from a pi JSONL event.
 func ExtractUsageFromEvent(ev map[string]any) (UsageMetrics, bool) {
 	var u UsageMetrics
 	var raw map[string]any
@@ -526,13 +524,6 @@ func ExtractUsageFromEvent(ev map[string]any) (UsageMetrics, bool) {
 	u.Output = anyToInt64(raw["output"]) + anyToInt64(raw["output_tokens"])
 	u.CacheRead = anyToInt64(raw["cacheRead"]) + anyToInt64(raw["cache_read"])
 	u.CacheWrite = anyToInt64(raw["cacheWrite"]) + anyToInt64(raw["cache_write"])
-	if costMap, ok := raw["cost"].(map[string]any); ok {
-		u.Cost = anyToFloat64(costMap["total"])
-	} else if c := anyToFloat64(raw["totalCost"]); c > 0 {
-		u.Cost = c
-	} else if c := anyToFloat64(raw["cost"]); c > 0 {
-		u.Cost = c
-	}
 	return u, true
 }
 
@@ -573,19 +564,6 @@ func anyToInt64(v any) int64 {
 		return n
 	case int:
 		return int64(n)
-	default:
-		return 0
-	}
-}
-
-func anyToFloat64(v any) float64 {
-	switch n := v.(type) {
-	case float64:
-		return n
-	case int64:
-		return float64(n)
-	case int:
-		return float64(n)
 	default:
 		return 0
 	}

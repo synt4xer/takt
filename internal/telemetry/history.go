@@ -25,7 +25,6 @@ type HistoryRecord struct {
 	FailureCategory string   `json:"failure_category"` // none, hook, compile, test, timeout, scope, verifier, other
 	Model           string   `json:"model,omitempty"`
 	Thinking        string   `json:"thinking,omitempty"`
-	Cost            float64  `json:"cost,omitempty"`
 	CacheHitRate    float64  `json:"cache_hit_rate,omitempty"`
 }
 

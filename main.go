@@ -44,7 +44,6 @@ type Config struct {
 	ReportPath    string
 	StatusPath    string
 	Watch         bool
-	MaxCost       float64
 	Sandbox       bool
 	Runner        string
 }
@@ -92,7 +91,6 @@ func parseFlagsFromArgs(fs *flag.FlagSet, args []string) Config {
 	fs.StringVar(&cfg.ReportPath, "report", ".agents/last-run.json", "Path to write structured JSON run report (empty disables)")
 	fs.StringVar(&cfg.StatusPath, "status", ".agents/status.json", "Path to write live atomic JSON progress status (empty disables)")
 	fs.BoolVar(&cfg.Watch, "watch", false, "Watch live progress from status JSON file and exit when all tasks finish")
-	fs.Float64Var(&cfg.MaxCost, "max-cost", 0, "Maximum cumulative USD cost across tasks before halting new scheduling (0 disables)")
 	fs.BoolVar(&cfg.Sandbox, "sandbox", false, "Run workers inside OS sandbox (sandbox-exec on macOS, bwrap on Linux)")
 	fs.StringVar(&cfg.Runner, "runner", "pi", "Worker adapter name (pi, claude, codex, or registered custom adapter)")
 	_ = fs.Parse(args)
@@ -194,7 +192,6 @@ func runCtx(ctx context.Context, cfg Config) (retErr error) {
 		NoFinalChecks: cfg.NoFinalChecks,
 		Feedback:      cfg.Feedback,
 		CommitMsg:     cfg.CommitMsg,
-		MaxCost:       cfg.MaxCost,
 		Sandbox:       cfg.Sandbox,
 		Runner:        cfg.Runner,
 	}

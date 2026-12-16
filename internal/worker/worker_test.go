@@ -82,7 +82,7 @@ func TestExtractPiUsage(t *testing.T) {
 	if got := u.CacheHitPct(); got != 75 {
 		t.Fatalf("CacheHitPct = %.2f, want 75", got)
 	}
-	if s := u.Summary(); !strings.Contains(s, "cache=75%") || !strings.Contains(s, "$0.0125") {
+	if s := u.Summary(); !strings.Contains(s, "cache=75%") || !strings.Contains(s, "in=1200") {
 		t.Fatalf("unexpected summary: %q", s)
 	}
 }
@@ -242,7 +242,6 @@ func (a *testMockWorkerAdapter) Run(ctx context.Context, req RunRequest) (RunRes
 			Input:     100,
 			Output:    50,
 			CacheRead: 80,
-			Cost:      0.0125,
 		},
 		Duration: 10 * time.Millisecond,
 	}, nil
@@ -266,7 +265,7 @@ func TestWorkerAdapterRegistry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("adapter.Run failed: %v", err)
 	}
-	if !strings.Contains(res.AssistantText, "STATUS: PASS") || res.Usage.Cost != 0.0125 || len(milestones) != 1 {
+	if !strings.Contains(res.AssistantText, "STATUS: PASS") || res.Usage.Input != 100 || len(milestones) != 1 {
 		t.Fatalf("unexpected adapter result: %+v milestones=%v", res, milestones)
 	}
 	if _, err := reg.Get("nonexistent-adapter"); err == nil {

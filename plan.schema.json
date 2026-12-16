@@ -226,8 +226,7 @@
             "Input": { "type": "integer", "minimum": 0 },
             "Output": { "type": "integer", "minimum": 0 },
             "CacheRead": { "type": "integer", "minimum": 0 },
-            "CacheWrite": { "type": "integer", "minimum": 0 },
-            "Cost": { "type": "number", "minimum": 0 }
+            "CacheWrite": { "type": "integer", "minimum": 0 }
           }
         }
       }

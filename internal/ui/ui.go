@@ -40,7 +40,7 @@ type LiveStatus struct {
 }
 
 // FormatLiveStatusTable renders the lightweight live TUI table with per-worker
-// milestones/log tails, cumulative cost & cache hit metrics, and control hints.
+// milestones/log tails, cache hit metrics, and control hints.
 func FormatLiveStatusTable(live LiveStatus) string {
 	var buf strings.Builder
 	doneCount := 0
@@ -67,8 +67,8 @@ func FormatLiveStatusTable(live LiveStatus) string {
 	} else if AllStatusTasksTerminal(live.Tasks) {
 		stateLabel = "COMPLETE"
 	}
-	fmt.Fprintf(&buf, "Branch: %s [%s] | Progress: %d/%d done (%d blocked) | Cost: $%.4f | CacheHit: %.1f%% | Updated: %s\n",
-		live.FeatureBranch, stateLabel, doneCount, len(live.Tasks), blockedCount, totalUsage.Cost, cacheHitRate, live.UpdatedAt)
+	fmt.Fprintf(&buf, "Branch: %s [%s] | Progress: %d/%d done (%d blocked) | CacheHit: %.1f%% | Updated: %s\n",
+		live.FeatureBranch, stateLabel, doneCount, len(live.Tasks), blockedCount, cacheHitRate, live.UpdatedAt)
 	tw := tabwriter.NewWriter(&buf, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(tw, "ID\tWAVE\tSTATUS\tATTEMPT\tTHINKING\tMILESTONE / LOG TAIL")
 	for _, t := range live.Tasks {

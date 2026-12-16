@@ -33,7 +33,6 @@ type RunConfig struct {
 	NoFinalChecks bool
 	Feedback      string
 	CommitMsg     string
-	MaxCost       float64
 	Sandbox       bool
 	Runner        string
 }
@@ -251,7 +250,7 @@ func runTaskWithAdapter(ctx context.Context, registry *worker.Registry, runnerNa
 }
 
 // RunDAG executes all pending tasks in p using critical-path DAG scheduling, late worktree
-// materialization, asynchronous wave_checks, and cumulative cost guardrails.
+// materialization, and asynchronous wave_checks.
 func RunDAG(
 	ctx context.Context,
 	repoRoot string,
@@ -286,8 +285,6 @@ func RunDAG(
 	waveErrCh := make(chan string, len(p.Tasks)+1)
 	var dagErrors []string
 	var totalUsage worker.UsageMetrics
-	priorCost := telemetry.PlanPriorCost(p.Tasks)
-	var costErr error
 
 	waveDoneCount := make(map[int]int)
 	waveTotalCount := make(map[int]int)
@@ -311,10 +308,7 @@ func RunDAG(
 	}
 
 	for {
-		if costErr == nil {
-			costErr = telemetry.CheckCostGuardrail(priorCost+totalUsage.Cost, cfg.MaxCost)
-		}
-		if ctx.Err() == nil && costErr == nil {
+		if ctx.Err() == nil {
 			schedTasks := plan.SynthesizeWaveDependencies(p.Tasks)
 			for i := range schedTasks {
 				schedTasks[i].Status = p.Tasks[i].Status
@@ -521,9 +515,6 @@ func RunDAG(
 	if len(dagErrors) > 0 {
 		return fmt.Errorf("DAG execution failed:\n%s", strings.Join(dagErrors, "\n"))
 	}
-	if costErr != nil {
-		return costErr
-	}
 	for _, t := range p.Tasks {
 		if t.Status != plan.StatusDone {
 			return fmt.Errorf("DAG execution incomplete: task %s has status %s (check upstream dependencies)", t.ID, t.Status)
@@ -551,7 +542,6 @@ func RunSingleTask(
 
 	var planMu sync.Mutex
 	limiter := worker.NewRateLimiter(cfg.Concurrency)
-	cumulativeCost := telemetry.PlanPriorCost(p.Tasks)
 	onClean := func(id string) {
 		if runID != "" {
 			telemetry.ArchiveTaskLogs(repoRoot, runID, id)
@@ -564,9 +554,6 @@ func RunSingleTask(
 			plan.ResetInProgressTasks(cfg.PlanPath, p, &planMu)
 			fmt.Fprintf(os.Stderr, "\n[SHUTDOWN] Interrupted; reset IN_PROGRESS tasks to TODO in %s\n", cfg.PlanPath)
 			return fmt.Errorf("interrupted: %w", err)
-		}
-		if err := telemetry.CheckCostGuardrail(cumulativeCost, cfg.MaxCost); err != nil {
-			return err
 		}
 
 		indices := waves.ByWave[waveNum]
@@ -747,16 +734,12 @@ func RunSingleTask(
 			}
 		}
 
-		cumulativeCost += waveUsage.Cost
 		if s := waveUsage.Summary(); s != "" {
 			fmt.Printf("==> Wave %d telemetry: %s\n", waveNum, s)
 		}
 
 		if len(waveErrors) > 0 {
 			return fmt.Errorf("wave %d failed:\n%s", waveNum, strings.Join(waveErrors, "\n"))
-		}
-		if err := telemetry.CheckCostGuardrail(cumulativeCost, cfg.MaxCost); err != nil {
-			return err
 		}
 
 		if err := gate.RunWaveChecks(ctx, repoRoot, waveNum, p.WaveChecks, waveTasks, waveChanged); err != nil {

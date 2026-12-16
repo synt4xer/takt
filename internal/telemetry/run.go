@@ -67,7 +67,7 @@ func FormatExecutionSummary(tasks []plan.Task, stats map[string]TaskExecStats) s
 	var buf strings.Builder
 	buf.WriteString("\n==> Execution Summary\n")
 	tw := tabwriter.NewWriter(&buf, 0, 2, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "ID\tSTATUS\tATTEMPTS\tDURATION\tCACHE%\tCOST")
+	_, _ = fmt.Fprintln(tw, "ID\tSTATUS\tATTEMPTS\tDURATION\tCACHE%")
 
 	var totalAttempts int
 	var totalDuration time.Duration
@@ -89,14 +89,12 @@ func FormatExecutionSummary(tasks []plan.Task, stats map[string]TaskExecStats) s
 			durStr = st.Duration.Round(100 * time.Millisecond).String()
 		}
 		cacheStr := "-"
-		costStr := "-"
 		if st.Usage.HasData() {
 			cacheStr = fmt.Sprintf("%.0f%%", st.Usage.CacheHitPct())
-			costStr = fmt.Sprintf("$%.4f", st.Usage.Cost)
 		}
 
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%d\t%s\t%s\t%s\n",
-			t.ID, t.Status, t.Attempts, durStr, cacheStr, costStr)
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%d\t%s\t%s\n",
+			t.ID, t.Status, t.Attempts, durStr, cacheStr)
 	}
 
 	totalDurStr := "-"
@@ -104,13 +102,11 @@ func FormatExecutionSummary(tasks []plan.Task, stats map[string]TaskExecStats) s
 		totalDurStr = totalDuration.Round(100 * time.Millisecond).String()
 	}
 	totalCacheStr := "-"
-	totalCostStr := "-"
 	if totalUsage.HasData() {
 		totalCacheStr = fmt.Sprintf("%.0f%%", totalUsage.CacheHitPct())
-		totalCostStr = fmt.Sprintf("$%.4f", totalUsage.Cost)
 	}
-	_, _ = fmt.Fprintf(tw, "TOTAL\t%d/%d DONE\t%d\t%s\t%s\t%s\n",
-		doneCount, len(tasks), totalAttempts, totalDurStr, totalCacheStr, totalCostStr)
+	_, _ = fmt.Fprintf(tw, "TOTAL\t%d/%d DONE\t%d\t%s\t%s\n",
+		doneCount, len(tasks), totalAttempts, totalDurStr, totalCacheStr)
 
 	_ = tw.Flush()
 	return buf.String()
@@ -177,25 +173,6 @@ func WriteRunReport(reportPath string, p *plan.Plan, stats map[string]TaskExecSt
 		return fmt.Errorf("rename report tmp: %w", err)
 	}
 	return nil
-}
-
-// CheckCostGuardrail returns an error when maxCost > 0 and totalCost exceeds maxCost.
-func CheckCostGuardrail(totalCost, maxCost float64) error {
-	if maxCost > 0 && totalCost > maxCost {
-		return fmt.Errorf("cost guardrail exceeded: cumulative cost $%.4f > max-cost $%.4f", totalCost, maxCost)
-	}
-	return nil
-}
-
-// PlanPriorCost sums persisted per-task costs across tasks.
-func PlanPriorCost(tasks []plan.Task) float64 {
-	var total float64
-	for _, t := range tasks {
-		if t.Usage != nil {
-			total += t.Usage.Cost
-		}
-	}
-	return total
 }
 
 // RecordTaskTelemetry accumulates duration and usage onto p.Tasks[idx].
@@ -366,7 +343,6 @@ func RecordTaskHistory(repoRoot, runID string, t plan.Task, dur time.Duration, u
 		FailureCategory: ClassifyFailure(errMsg),
 		Model:           t.Model,
 		Thinking:        t.Thinking,
-		Cost:            usage.Cost,
 		CacheHitRate:    usage.CacheHitPct(),
 	}
 	_ = AppendHistory(filepath.Join(repoRoot, ".agents", "history.jsonl"), rec)

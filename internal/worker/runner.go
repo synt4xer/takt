@@ -24,16 +24,11 @@ var ErrScopeExpansion = errors.New("scope expansion requested")
 
 var needFileRegex = regexp.MustCompile(`(?m)^.*?\b(NEED_FILE:\s*[^\r\n]+)$`)
 
-type piUsageCostJSON struct {
-	Total float64 `json:"total"`
-}
-
 type piUsageJSON struct {
-	Input      int64           `json:"input"`
-	Output     int64           `json:"output"`
-	CacheRead  int64           `json:"cacheRead"`
-	CacheWrite int64           `json:"cacheWrite"`
-	Cost       piUsageCostJSON `json:"cost"`
+	Input      int64 `json:"input"`
+	Output     int64 `json:"output"`
+	CacheRead  int64 `json:"cacheRead"`
+	CacheWrite int64 `json:"cacheWrite"`
 }
 
 type piJSONEvent struct {
@@ -173,7 +168,6 @@ func ExtractPiUsage(line []byte) (UsageMetrics, bool) {
 		Output:     u.Output,
 		CacheRead:  u.CacheRead,
 		CacheWrite: u.CacheWrite,
-		Cost:       u.Cost.Total,
 	}, true
 }
 

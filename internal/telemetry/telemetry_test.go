@@ -21,20 +21,20 @@ func TestFormatExecutionSummary(t *testing.T) {
 	stats := map[string]TaskExecStats{
 		"T1": {
 			Duration: 12400 * time.Millisecond,
-			Usage:    worker.UsageMetrics{Input: 22, CacheRead: 78, Cost: 0.0123},
+			Usage:    worker.UsageMetrics{Input: 22, CacheRead: 78},
 		},
 		"T2": {
 			Duration: 45100 * time.Millisecond,
-			Usage:    worker.UsageMetrics{Input: 58, CacheRead: 42, Cost: 0.0456},
+			Usage:    worker.UsageMetrics{Input: 58, CacheRead: 42},
 		},
 	}
 	out := FormatExecutionSummary(tasks, stats)
 	for _, want := range []string{
 		"==> Execution Summary",
-		"ID", "STATUS", "ATTEMPTS", "DURATION", "CACHE%", "COST",
-		"T1", "DONE", "12.4s", "78%", "$0.0123",
-		"T2", "BLOCKED", "45.1s", "42%", "$0.0456",
-		"TOTAL", "1/2 DONE", "57.5s", "60%", "$0.0579",
+		"ID", "STATUS", "ATTEMPTS", "DURATION", "CACHE%",
+		"T1", "DONE", "12.4s", "78%",
+		"T2", "BLOCKED", "45.1s", "42%",
+		"TOTAL", "1/2 DONE", "57.5s", "60%",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("expected summary to contain %q, got:\n%s", want, out)
@@ -55,8 +55,8 @@ func TestWriteRunReport(t *testing.T) {
 		},
 	}
 	stats := map[string]TaskExecStats{
-		"T1": {Duration: 1200 * time.Millisecond, Usage: worker.UsageMetrics{Input: 100, CacheRead: 50, Output: 20, Cost: 0.01}, CommitHash: "deadbeef"},
-		"T2": {Duration: 800 * time.Millisecond, Usage: worker.UsageMetrics{Input: 200, CacheRead: 0, Output: 10, Cost: 0.02}},
+		"T1": {Duration: 1200 * time.Millisecond, Usage: worker.UsageMetrics{Input: 100, CacheRead: 50, Output: 20}, CommitHash: "deadbeef"},
+		"T2": {Duration: 800 * time.Millisecond, Usage: worker.UsageMetrics{Input: 200, CacheRead: 0, Output: 10}},
 	}
 	if err := WriteRunReport(reportPath, p, stats, started, errors.New("wave 2 failed")); err != nil {
 		t.Fatalf("WriteRunReport failed: %v", err)
@@ -81,19 +81,6 @@ func TestWriteRunReport(t *testing.T) {
 	}
 	if rep.TotalUsage.Input != 300 || rep.TotalUsage.Output != 30 {
 		t.Fatalf("unexpected total usage: %+v", rep.TotalUsage)
-	}
-}
-
-func TestMaxCostGuardrail(t *testing.T) {
-	if err := CheckCostGuardrail(10.0, 0); err != nil {
-		t.Fatalf("expected nil error when maxCost is 0, got %v", err)
-	}
-	if err := CheckCostGuardrail(1.25, 2.00); err != nil {
-		t.Fatalf("expected nil error under budget, got %v", err)
-	}
-	err := CheckCostGuardrail(2.05, 2.00)
-	if err == nil || !strings.Contains(err.Error(), "cost guardrail exceeded") {
-		t.Fatalf("expected cost guardrail error, got %v", err)
 	}
 }
 
@@ -135,7 +122,7 @@ func TestLogRotationAndCleanup(t *testing.T) {
 	}
 }
 
-func TestPersistentTelemetryLedgerArchiveAndCumulativeCost(t *testing.T) {
+func TestPersistentTelemetryLedgerAndArchive(t *testing.T) {
 	repo := t.TempDir()
 	runID := "20261216T010203Z"
 
@@ -165,7 +152,7 @@ func TestPersistentTelemetryLedgerArchiveAndCumulativeCost(t *testing.T) {
 			{ID: "T2", Wave: 2, Status: plan.StatusTodo, Attempts: 0},
 		},
 	}
-	u1 := worker.UsageMetrics{Input: 100, Output: 25, CacheRead: 50, Cost: 0.40}
+	u1 := worker.UsageMetrics{Input: 100, Output: 25, CacheRead: 50}
 	RecordTaskTelemetry(p, 0, 2*time.Second, u1)
 	if err := AppendRunLedger(repo, runID, p.Tasks[0], 2*time.Second, u1); err != nil {
 		t.Fatalf("AppendRunLedger failed: %v", err)
@@ -176,17 +163,9 @@ func TestPersistentTelemetryLedgerArchiveAndCumulativeCost(t *testing.T) {
 		t.Fatalf("unexpected ledger.jsonl: %q, err=%v", string(ledgerRaw), err)
 	}
 
-	prior := PlanPriorCost(p.Tasks)
-	if prior < 0.399 || prior > 0.401 {
-		t.Fatalf("priorCost = %f, want 0.40", prior)
-	}
-	if err := CheckCostGuardrail(prior+0.15, 0.50); err == nil {
-		t.Fatalf("expected cumulative cost guardrail error across resume")
-	}
-
 	reportPath := filepath.Join(repo, ".agents", "last-run.json")
 	stats := map[string]TaskExecStats{
-		"T2": {Duration: 1 * time.Second, Usage: worker.UsageMetrics{Input: 10, Cost: 0.05}},
+		"T2": {Duration: 1 * time.Second, Usage: worker.UsageMetrics{Input: 10}},
 	}
 	if err := WriteRunReport(reportPath, p, stats, time.Now().UTC(), nil); err != nil {
 		t.Fatalf("WriteRunReport failed: %v", err)
@@ -199,7 +178,7 @@ func TestPersistentTelemetryLedgerArchiveAndCumulativeCost(t *testing.T) {
 	if err := json.Unmarshal(repBytes, &rep); err != nil {
 		t.Fatal(err)
 	}
-	if rep.Tasks[0].Usage.Cost != 0.40 || rep.Tasks[0].DurationSec < 1.9 {
+	if rep.Tasks[0].Usage.Input != 100 || rep.Tasks[0].DurationSec < 1.9 {
 		t.Fatalf("expected T1 persisted telemetry preserved in last-run.json, got %+v", rep.Tasks[0])
 	}
 }
