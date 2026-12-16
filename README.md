@@ -53,16 +53,19 @@ You can also define custom runners with `output_parser` dot-path extraction for 
 
 ## Quick start
 
-Build and install from source:
+Download a prebuilt static binary from [GitHub Releases](https://github.com/synt4xer/takt/releases/latest):
 
 ```bash
-make build
+mkdir -p ~/.local/bin
+curl -fL "https://github.com/synt4xer/takt/releases/latest/download/takt-$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')" -o ~/.local/bin/takt
+chmod +x ~/.local/bin/takt
 ```
 
-Or install directly into `~/.local/bin`:
+Or build from source:
 
 ```bash
-CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ~/.local/bin/takt ./cmd
+make build    # builds ./takt
+make install  # installs into $(go env GOPATH)/bin
 ```
 
 Check available runners and run a plan:
@@ -75,14 +78,12 @@ takt --runner opencode --concurrency 3
 takt --watch
 ```
 
-Run tests before making changes:
-
-```bash
-make check
-```
-
 ## Documentation
 
 - Architecture, config schema, flags, subcommands, and guardrails: [`docs/REFERENCE.md`](./docs/REFERENCE.md)
 - Plan JSON Schema: [`plan.schema.json`](./plan.schema.json)
 - Agent skill for authoring and running plans: [`skills/takt/SKILL.md`](./skills/takt/SKILL.md)
+
+## License
+
+MIT License — see [`LICENSE`](./LICENSE) for details.
