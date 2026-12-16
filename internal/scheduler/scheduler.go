@@ -61,6 +61,20 @@ func SelectReadyDAGTasks(
 	maxSlots int,
 	canRunTogether func(selected []plan.Task, candidate plan.Task) bool,
 ) []int {
+	critDepth, fanOut := ComputeDAGPriorityScores(tasks)
+	return SelectReadyDAGTasksWithScores(tasks, running, maxSlots, critDepth, fanOut, canRunTogether)
+}
+
+// SelectReadyDAGTasksWithScores is like SelectReadyDAGTasks using precomputed
+// critical-path depth and fan-out maps to avoid recomputing DAG scores each tick.
+func SelectReadyDAGTasksWithScores(
+	tasks []plan.Task,
+	running map[string]bool,
+	maxSlots int,
+	critDepth map[string]int,
+	fanOut map[string]int,
+	canRunTogether func(selected []plan.Task, candidate plan.Task) bool,
+) []int {
 	if maxSlots <= 0 {
 		return nil
 	}
@@ -68,7 +82,6 @@ func SelectReadyDAGTasks(
 	for _, t := range tasks {
 		statusByID[t.ID] = t.Status
 	}
-	critDepth, fanOut := ComputeDAGPriorityScores(tasks)
 
 	var candidates []int
 	for i, t := range tasks {

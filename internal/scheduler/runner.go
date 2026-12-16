@@ -249,6 +249,23 @@ func runTaskWithAdapter(ctx context.Context, registry *worker.Registry, runnerNa
 	return out, res.Usage, runErr
 }
 
+func markTasksInProgress(planPath string, p *plan.Plan, mu *sync.Mutex, indices []int) []plan.Task {
+	if len(indices) == 0 {
+		return nil
+	}
+	snapshots := make([]plan.Task, len(indices))
+	mu.Lock()
+	for i, idx := range indices {
+		snap := p.Tasks[idx]
+		snap.Status = plan.StatusInProgress
+		p.Tasks[idx] = snap
+		snapshots[i] = snap
+	}
+	_ = plan.SavePlan(planPath, p)
+	mu.Unlock()
+	return snapshots
+}
+
 // RunDAG executes all pending tasks in p using critical-path DAG scheduling, late worktree
 // materialization, and asynchronous wave_checks.
 func RunDAG(
@@ -307,30 +324,34 @@ func RunDAG(
 		telemetry.CleanTaskLogs(repoRoot, id)
 	}
 
+	schedTasks := plan.SynthesizeWaveDependencies(p.Tasks)
+	critDepth, fanOut := ComputeDAGPriorityScores(schedTasks)
+
 	for {
 		if ctx.Err() == nil {
-			schedTasks := plan.SynthesizeWaveDependencies(p.Tasks)
+			planMu.Lock()
 			for i := range schedTasks {
 				schedTasks[i].Status = p.Tasks[i].Status
+				schedTasks[i].WritableFiles = p.Tasks[i].WritableFiles
 			}
+			planMu.Unlock()
 			runningByID := make(map[string]bool, len(running))
 			for idx := range running {
 				runningByID[schedTasks[idx].ID] = true
 			}
-			ready := SelectReadyDAGTasks(schedTasks, runningByID, cfg.Concurrency, func(selected []plan.Task, cand plan.Task) bool {
+			ready := SelectReadyDAGTasksWithScores(schedTasks, runningByID, cfg.Concurrency, critDepth, fanOut, func(selected []plan.Task, cand plan.Task) bool {
 				return !plan.OverlapsAnyTask(cand, selected)
 			})
+			var startIndices []int
 			for _, idx := range ready {
-				if ctx.Err() != nil || len(running) >= cfg.Concurrency {
+				if ctx.Err() != nil || len(running)+len(startIndices) >= cfg.Concurrency {
 					break
 				}
-				planMu.Lock()
-				taskSnapshot := p.Tasks[idx]
-				taskSnapshot.Status = plan.StatusInProgress
-				p.Tasks[idx] = taskSnapshot
-				_ = plan.SavePlan(cfg.PlanPath, p)
-				planMu.Unlock()
-
+				startIndices = append(startIndices, idx)
+			}
+			snapshots := markTasksInProgress(cfg.PlanPath, p, &planMu, startIndices)
+			for i, idx := range startIndices {
+				taskSnapshot := snapshots[i]
 				running[idx] = true
 				fmt.Printf("[START] %s (wave %d)\n", taskSnapshot.ID, taskSnapshot.Wave)
 				go func(taskIdx int, snap plan.Task) {
