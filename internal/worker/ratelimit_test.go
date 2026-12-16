@@ -1,6 +1,8 @@
 package worker
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
 )
@@ -94,4 +96,50 @@ func TestRateLimiterGlobalConcurrencyBound(t *testing.T) {
 	case <-time.After(200 * time.Millisecond):
 		t.Fatal("runner-b failed to acquire released slot")
 	}
+}
+
+func TestRateLimiterContextCancellation(t *testing.T) {
+	t.Run("cooldown wait aborts on cancel", func(t *testing.T) {
+		rl := NewRateLimiter(1)
+		rl.mu.Lock()
+		rl.runnerStateLocked("runner-a").cooldownUntil = time.Now().Add(5 * time.Second)
+		rl.mu.Unlock()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+
+		start := time.Now()
+		err := rl.WaitIfRunnerCoolingDownContext(ctx, "runner-a")
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected DeadlineExceeded, got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("cooldown wait took too long to abort: %v", elapsed)
+		}
+	})
+
+	t.Run("slot wait aborts on cancel without leaking slot", func(t *testing.T) {
+		rl := NewRateLimiter(1)
+		rl.AcquireSlotForRunner("runner-a")
+		defer rl.ReleaseSlotForRunner("runner-a")
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+
+		start := time.Now()
+		err := rl.AcquireSlotForRunnerContext(ctx, "runner-b")
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected DeadlineExceeded, got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("slot wait took too long to abort: %v", elapsed)
+		}
+		rl.mu.Lock()
+		inFlight := rl.inFlight
+		bInFlight := rl.runnerInFlight["runner-b"]
+		rl.mu.Unlock()
+		if inFlight != 1 || bInFlight != 0 {
+			t.Fatalf("expected inFlight=1 and runner-b=0, got %d and %d", inFlight, bInFlight)
+		}
+	})
 }

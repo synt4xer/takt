@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"context"
 	"math/rand"
 	"strings"
 	"sync"
@@ -74,34 +75,57 @@ func (rl *RateLimiter) ActiveLimitForRunner(runner string) int {
 	return rl.runnerStateLocked(runner).activeLimit
 }
 
+func waitCooldownContext(ctx context.Context, untilFn func() time.Time) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		wait := time.Until(untilFn())
+		if wait <= 0 {
+			return nil
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
 // WaitIfCoolingDown blocks until any active rate-limit cooldown expires.
 func (rl *RateLimiter) WaitIfCoolingDown() {
-	for {
+	_ = rl.WaitIfCoolingDownContext(context.Background())
+}
+
+// WaitIfCoolingDownContext blocks until any active rate-limit cooldown expires or ctx is canceled.
+func (rl *RateLimiter) WaitIfCoolingDownContext(ctx context.Context) error {
+	return waitCooldownContext(ctx, func() time.Time {
 		rl.mu.Lock()
-		wait := time.Until(rl.cooldownUntil)
-		rl.mu.Unlock()
-		if wait <= 0 {
-			return
-		}
-		time.Sleep(wait)
-	}
+		defer rl.mu.Unlock()
+		return rl.cooldownUntil
+	})
 }
 
 // WaitIfRunnerCoolingDown blocks until runner's cooldown expires without blocking other runners.
 func (rl *RateLimiter) WaitIfRunnerCoolingDown(runner string) {
+	_ = rl.WaitIfRunnerCoolingDownContext(context.Background(), runner)
+}
+
+// WaitIfRunnerCoolingDownContext blocks until runner's cooldown expires or ctx is canceled.
+func (rl *RateLimiter) WaitIfRunnerCoolingDownContext(ctx context.Context, runner string) error {
 	if runner == "" {
-		rl.WaitIfCoolingDown()
-		return
+		return rl.WaitIfCoolingDownContext(ctx)
 	}
-	for {
+	return waitCooldownContext(ctx, func() time.Time {
 		rl.mu.Lock()
-		wait := time.Until(rl.runnerStateLocked(runner).cooldownUntil)
-		rl.mu.Unlock()
-		if wait <= 0 {
-			return
-		}
-		time.Sleep(wait)
-	}
+		defer rl.mu.Unlock()
+		return rl.runnerStateLocked(runner).cooldownUntil
+	})
 }
 
 // AcquireSlot blocks until an execution slot is available under ActiveLimit.
@@ -116,9 +140,30 @@ func (rl *RateLimiter) AcquireSlot() {
 
 // AcquireSlotForRunner blocks until global and per-runner capacity is available.
 func (rl *RateLimiter) AcquireSlotForRunner(runner string) {
+	_ = rl.AcquireSlotForRunnerContext(context.Background(), runner)
+}
+
+// AcquireSlotForRunnerContext blocks until global and per-runner capacity is available or ctx is canceled.
+func (rl *RateLimiter) AcquireSlotForRunnerContext(ctx context.Context, runner string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	stop := context.AfterFunc(ctx, func() {
+		rl.mu.Lock()
+		rl.cond.Broadcast()
+		rl.mu.Unlock()
+	})
+	defer stop()
+
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		state := rl.runnerStateLocked(runner)
 		if rl.inFlight < rl.maxConcurrency && rl.runnerInFlight[runner] < state.activeLimit {
 			break
@@ -127,6 +172,7 @@ func (rl *RateLimiter) AcquireSlotForRunner(runner string) {
 	}
 	rl.inFlight++
 	rl.runnerInFlight[runner]++
+	return nil
 }
 
 // ReleaseSlot releases an acquired execution slot.

@@ -192,8 +192,22 @@ func executeTaskWithRetriesPhases(
 		if limiter != nil {
 			tracker.UpdatePhase(t.ID, "queue_wait")
 			waitStart := time.Now()
-			limiter.WaitIfRunnerCoolingDown(runnerName)
-			limiter.AcquireSlotForRunner(runnerName)
+			if err := limiter.WaitIfRunnerCoolingDownContext(parentCtx, runnerName); err != nil {
+				waitSec := time.Since(waitStart).Seconds()
+				phases.QueueWait += waitSec
+				tracker.RecordPhaseDuration(t.ID, "queue_wait", waitSec)
+				lastErr = err
+				t.LastError = gate.TrimTailLines(lastErr.Error(), maxErrorTailLines)
+				break
+			}
+			if err := limiter.AcquireSlotForRunnerContext(parentCtx, runnerName); err != nil {
+				waitSec := time.Since(waitStart).Seconds()
+				phases.QueueWait += waitSec
+				tracker.RecordPhaseDuration(t.ID, "queue_wait", waitSec)
+				lastErr = err
+				t.LastError = gate.TrimTailLines(lastErr.Error(), maxErrorTailLines)
+				break
+			}
 			waitSec := time.Since(waitStart).Seconds()
 			phases.QueueWait += waitSec
 			tracker.RecordPhaseDuration(t.ID, "queue_wait", waitSec)
