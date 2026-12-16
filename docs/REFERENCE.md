@@ -90,9 +90,20 @@ Merged into `PLAN.json` whenever top-level fields in `PLAN.json` are empty:
 ```json
 {
   "default_model": "9router/cmc/deepseek/deepseek-v4.1-flash",
-  "runner": "pi",
+  "runner": "opencode",
+  "runners": {
+    "my-agent": {
+      "binary": "my-agent-cli",
+      "args": ["run", "--non-interactive", "{{prompt}}"],
+      "model_args": ["--model", "{{model}}"],
+      "prompt_mode": "arg",
+      "output_format": "text",
+      "env_allow": ["MY_AGENT_API_KEY"]
+    }
+  },
   "escalation_model": "anthropic/claude-sonnet-4-5",
   "auditor_model": "openai/gpt-5-mini",
+  "auditor_runner": "opencode",
   "shared_context": ["go.mod", "internal/api/types.go#Handler"],
   "exclude_rules": ["communication-protocol.md", "git-workflow.md"],
   "force_inline_rules": ["debugging-protocol.md", "engineering-preferences.md", "security-hygiene.md"],
@@ -103,11 +114,15 @@ Merged into `PLAN.json` whenever top-level fields in `PLAN.json` are empty:
 }
 ```
 
+User-level custom runners can also be defined globally in `~/.config/takt/runners.json` (or `$TAKT_RUNNERS_CONFIG`), and per-repo `runners` in `.agents/orchestrator.json` override them.
+
+Built-in runners: `pi`, `opencode`, `commandcode` (`cmd`), `kiro` (`kiro-cli`), `kilo` / `kilocode` (`kilo`), `cursor` (`cursor-agent`), `claude`, `codex`.
+
 ### `.agents/PLAN.json` Key Fields
 
 Schema definition: [`plan.schema.json`](../plan.schema.json).
 
-- **Top-level**: `feature_branch` (required, `^(feat|fix|refactor|docs|test|chore)/[a-z0-9-]+$`), `base_commit`, `model`, `runner`, `escalation_model`, `auditor_model`, `shared_context`, `exclude_rules`, `force_inline_rules`, `wave_checks`, `final_checks`, `worktree_copies`, `worktree_setup_cmd`, `tasks`.
+- **Top-level**: `feature_branch` (required, `^(feat|fix|refactor|docs|test|chore)/[a-z0-9-]+$`), `base_commit`, `model`, `runner`, `escalation_model`, `auditor_model`, `auditor_runner`, `shared_context`, `exclude_rules`, `force_inline_rules`, `wave_checks`, `final_checks`, `worktree_copies`, `worktree_setup_cmd`, `tasks`.
 - **Per-task**: `id`, `wave`, `depends_on`, `title`, `status`, `attempts`, `thinking` (`low`/`medium`/`high`), `model`, `runner`, `timeout`, `commit_message`, `writable_files`, `context_files`, `requirements`, `acceptance_criteria`, `targeted_checks`, `needs_node_modules`, `non_testable`, `worktree_copies`, `commit_hash`, `last_error`, `duration_sec`, `usage`.
 - **Context file specs**:
   - `path/to/file.go` — full file with `L<num>: ` prefixes (UTF-8 & newline-safe 24 KB cap).
@@ -130,7 +145,7 @@ Schema definition: [`plan.schema.json`](../plan.schema.json).
 | `-timeout` | `6m` | Default per-task timeout |
 | `-idle-timeout` | `2m` | Kill worker if no stdout JSON events arrive (`0` disables) |
 | `-sandbox` | `false` | OS sandbox (`sandbox-exec` on macOS, `bwrap` on Linux) |
-| `-runner` | `pi` | Worker adapter (`pi`, `claude`, `codex`, or custom registered adapter) |
+| `-runner` | `pi` | Worker adapter (`pi`, `opencode`, `commandcode`, `kiro`, `kilo`, `cursor`, `claude`, `codex`, or custom runner in `orchestrator.json` / `runners.json`) |
 | `-task` | `""` | Execute or recover a single task ID |
 | `-skip-worker` | `false` | Skip worker and run gate + integration on existing worktree |
 | `-feedback` | `""` | Feedback file path for `-task` recovery |

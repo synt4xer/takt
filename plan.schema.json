@@ -27,7 +27,12 @@
       "type": "string",
       "minLength": 1,
       "default": "9router/cmc/deepseek/deepseek-v4.1-flash",
-      "description": "Default model identifier passed to pi --model."
+      "description": "Default model identifier passed to the active runner."
+    },
+    "runner": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Default worker runner name (e.g. pi, opencode, commandcode, kiro, kilo, cursor, claude, codex, or custom runner)."
     },
     "escalation_model": {
       "type": "string",
@@ -38,6 +43,11 @@
       "type": "string",
       "minLength": 1,
       "description": "Optional read-only cross-model micro-auditor run against git diff and acceptance criteria before integration."
+    },
+    "auditor_runner": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional runner name for cross-model auditing (defaults to plan runner)."
     },
     "shared_context": {
       "type": "array",
