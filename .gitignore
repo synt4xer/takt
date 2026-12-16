@@ -1,8 +1,29 @@
-# Binaries
+# Binaries for programs and plugins
 /takt
 *.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Test binary, built with `go test -c`
+*.test
+
+# Code coverage profiles and other test artifacts
 *.out
 coverage.out
+coverage.html
+coverage.txt
+coverage.xml
+*.coverprofile
+profile.cov
+
+# Go workspace file
+go.work
+go.work.sum
+
+# env file
+.env
 
 # Orchestrator runtime artifacts
 .worktrees/
