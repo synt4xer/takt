@@ -799,3 +799,55 @@ func TestWrapSandboxCmdWithWriteDirs(t *testing.T) {
 		t.Fatalf("expected claude sandbox args not to include unrelated ~/.pi, got: %s", joined)
 	}
 }
+
+func TestBuildArgsLargePromptStdinFallback(t *testing.T) {
+	largePrompt := strings.Repeat("x", 128*1024+1)
+	specs := DefaultRunnerSpecs()
+
+	for _, name := range []string{"opencode", "claude", "kiro", "kilo", "cursor"} {
+		spec := specs[name]
+		args, useStdin := spec.BuildArgs(RunRequest{Prompt: largePrompt, Model: "m1"}, false)
+		if !useStdin {
+			t.Fatalf("%s: expected large prompt (>128KB) to fall back to stdin", name)
+		}
+		for _, a := range args {
+			if strings.Contains(a, largePrompt) {
+				t.Fatalf("%s: expected large prompt not to appear in CLI args when using stdin", name)
+			}
+		}
+	}
+
+	piArgs, piStdin := piRunnerSpec().BuildArgs(RunRequest{Prompt: largePrompt, Model: "m1"}, false)
+	if !piStdin {
+		t.Fatal("pi: expected large prompt (>128KB) to fall back to stdin")
+	}
+	for _, a := range piArgs {
+		if strings.Contains(a, largePrompt) {
+			t.Fatal("pi: expected large prompt not to appear in CLI args when using stdin")
+		}
+	}
+}
+
+func TestMergeWorkerEnvDeduplication(t *testing.T) {
+	base := []string{"PATH=/usr/bin", "FOO=old", "FOO=mid", "BAR=1"}
+	merged := MergeWorkerEnv(base, map[string]string{
+		"FOO": "new",
+		"BAZ": "2",
+	})
+	counts := make(map[string]int)
+	vals := make(map[string]string)
+	for _, entry := range merged {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok {
+			t.Fatalf("unexpected env entry without '=': %q", entry)
+		}
+		counts[k]++
+		vals[k] = v
+	}
+	if counts["FOO"] != 1 || vals["FOO"] != "new" {
+		t.Fatalf("expected single FOO=new, got count=%d val=%q (env=%v)", counts["FOO"], vals["FOO"], merged)
+	}
+	if counts["PATH"] != 1 || counts["BAR"] != 1 || counts["BAZ"] != 1 || vals["BAZ"] != "2" {
+		t.Fatalf("unexpected merged env: %v", merged)
+	}
+}

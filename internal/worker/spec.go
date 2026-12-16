@@ -13,6 +13,10 @@ const (
 	PromptModeArg   = "arg"
 	PromptModeStdin = "stdin"
 
+	// LargePromptStdinThreshold is the prompt byte length above which stdin-capable
+	// runners automatically switch from CLI argument passing to stdin to avoid OS ARG_MAX.
+	LargePromptStdinThreshold = 64 * 1024
+
 	OutputFormatText      = "text"
 	OutputFormatJSONLines = "json_lines"
 	OutputFormatPiJSONL   = "pi_jsonl"
@@ -40,6 +44,7 @@ type RunnerSpec struct {
 	EnvAllow         []string          `json:"env_allow,omitempty"`
 	AuditArgs        []string          `json:"audit_args,omitempty"`
 	SandboxWriteDirs []string          `json:"sandbox_write_dirs,omitempty"`
+	StdinFallback    bool              `json:"stdin_fallback,omitempty"`
 }
 
 // BinaryProvider is optionally implemented by WorkerAdapters backed by a CLI binary.
@@ -96,6 +101,7 @@ func DefaultRunnerSpecs() map[string]RunnerSpec {
 			OutputFormat:     OutputFormatJSONLines,
 			OutputParser:     newStructuredParser("part.tokens"),
 			SandboxWriteDirs: []string{".opencode", ".config/opencode", ".local/share/opencode"},
+			StdinFallback:    true,
 			// opencode has no dedicated --no-tools flag; the built-in plan agent is read-only
 			// and omits --auto so mutations are never auto-approved during audits.
 			AuditArgs: []string{"run", "--format", "json", "--agent", "plan"},
@@ -119,6 +125,7 @@ func DefaultRunnerSpecs() map[string]RunnerSpec {
 			OutputFormat:     OutputFormatJSONLines,
 			OutputParser:     newStructuredParser("usage"),
 			SandboxWriteDirs: []string{".kiro", ".config/kiro", ".local/share/kiro"},
+			StdinFallback:    true,
 			// kiro-cli lacks a dedicated --no-tools flag; an empty --trust-tools list keeps
 			// every tool untrusted so non-interactive audits cannot modify the worktree.
 			AuditArgs: []string{"chat", "--no-interactive", "--v3", "--output-format", "stream-json", "--trust-tools="},
@@ -131,6 +138,7 @@ func DefaultRunnerSpecs() map[string]RunnerSpec {
 			OutputFormat:     OutputFormatJSONLines,
 			OutputParser:     newStructuredParser("part.tokens"),
 			SandboxWriteDirs: []string{".kilocode", ".config/kilo", ".local/share/kilo"},
+			StdinFallback:    true,
 			// kilo has no dedicated --no-tools flag; its built-in ask agent is read-only and
 			// audit args omit --auto so edits and shell commands are not auto-approved.
 			AuditArgs: []string{"run", "--format", "json", "--agent", "ask"},
@@ -143,6 +151,7 @@ func DefaultRunnerSpecs() map[string]RunnerSpec {
 			OutputFormat:     OutputFormatJSONLines,
 			OutputParser:     newStructuredParser("part.tokens"),
 			SandboxWriteDirs: []string{".kilocode", ".config/kilo", ".local/share/kilo"},
+			StdinFallback:    true,
 			// kilo has no dedicated --no-tools flag; its built-in ask agent is read-only and
 			// audit args omit --auto so edits and shell commands are not auto-approved.
 			AuditArgs: []string{"run", "--format", "json", "--agent", "ask"},
@@ -155,6 +164,7 @@ func DefaultRunnerSpecs() map[string]RunnerSpec {
 			OutputFormat:     OutputFormatJSONLines,
 			OutputParser:     newStructuredParser("usage"),
 			SandboxWriteDirs: []string{".cursor", ".config/Cursor"},
+			StdinFallback:    true,
 			// --mode=ask is Cursor's read-only mode and --force is intentionally omitted.
 			AuditArgs: []string{"-p", "--trust", "--mode=ask", "--output-format", "stream-json"},
 		},
@@ -166,6 +176,7 @@ func DefaultRunnerSpecs() map[string]RunnerSpec {
 			OutputFormat:     OutputFormatJSONLines,
 			OutputParser:     newStructuredParser("message.usage"),
 			SandboxWriteDirs: []string{".claude", ".claude.json"},
+			StdinFallback:    true,
 			// plan permission mode restricts Claude to read-only exploration.
 			AuditArgs: []string{"-p", "{{prompt}}", "--output-format", "stream-json", "--verbose", "--permission-mode", "plan"},
 		},
@@ -239,6 +250,11 @@ func (s RunnerSpec) BuildArgs(req RunRequest, forAudit bool) ([]string, bool) {
 	if forAudit && len(s.AuditArgs) > 0 {
 		base = s.AuditArgs
 	}
+	useStdin := strings.EqualFold(strings.TrimSpace(s.PromptMode), PromptModeStdin)
+	if !useStdin && s.StdinFallback && len(req.Prompt) > LargePromptStdinThreshold {
+		useStdin = true
+	}
+
 	replacer := strings.NewReplacer(
 		"{{prompt}}", req.Prompt,
 		"{{model}}", req.Model,
@@ -251,6 +267,9 @@ func (s RunnerSpec) BuildArgs(req RunRequest, forAudit bool) ([]string, bool) {
 	promptPlaced := false
 	for _, tok := range base {
 		if strings.Contains(tok, "{{prompt}}") {
+			if useStdin {
+				continue
+			}
 			promptPlaced = true
 		}
 		args = append(args, replacer.Replace(tok))
@@ -258,6 +277,9 @@ func (s RunnerSpec) BuildArgs(req RunRequest, forAudit bool) ([]string, bool) {
 	if strings.TrimSpace(req.Model) != "" {
 		for _, tok := range s.ModelArgs {
 			if strings.Contains(tok, "{{prompt}}") {
+				if useStdin {
+					continue
+				}
 				promptPlaced = true
 			}
 			args = append(args, replacer.Replace(tok))
@@ -266,13 +288,15 @@ func (s RunnerSpec) BuildArgs(req RunRequest, forAudit bool) ([]string, bool) {
 	if strings.TrimSpace(req.Thinking) != "" {
 		for _, tok := range s.ThinkingArgs {
 			if strings.Contains(tok, "{{prompt}}") {
+				if useStdin {
+					continue
+				}
 				promptPlaced = true
 			}
 			args = append(args, replacer.Replace(tok))
 		}
 	}
 
-	useStdin := strings.EqualFold(strings.TrimSpace(s.PromptMode), PromptModeStdin)
 	if !useStdin && !promptPlaced && req.Prompt != "" {
 		args = append(args, req.Prompt)
 	}

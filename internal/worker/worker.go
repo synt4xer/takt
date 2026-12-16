@@ -185,6 +185,7 @@ func piRunnerSpec() RunnerSpec {
 		OutputFormat:     OutputFormatPiJSONL,
 		AuditArgs:        []string{"-p", "--no-session", "--no-tools"},
 		SandboxWriteDirs: []string{".pi"},
+		StdinFallback:    true,
 	}
 }
 
@@ -271,17 +272,7 @@ func (c *CommandAdapter) Run(ctx context.Context, req RunRequest) (RunResult, er
 			}
 		}
 	}
-	if len(c.Spec.Env) > 0 {
-		keys := make([]string, 0, len(c.Spec.Env))
-		for k := range c.Spec.Env {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			sanitized = append(sanitized, k+"="+c.Spec.Env[k])
-		}
-	}
-	cmd.Env = sanitized
+	cmd.Env = MergeWorkerEnv(sanitized, c.Spec.Env)
 
 	if useStdin {
 		cmd.Stdin = strings.NewReader(req.Prompt)
@@ -840,6 +831,43 @@ func SanitizeWorkerEnv(env []string, excludeRules, forceInlineRules []string) []
 	}
 	if forceInlineRules != nil {
 		out = append(out, "AGY_RULES_FORCE_INLINE="+strings.Join(forceInlineRules, ","))
+	}
+	return MergeWorkerEnv(out, nil)
+}
+
+// MergeWorkerEnv deduplicates environment entries by key (preserving order of first
+// occurrence while keeping the latest value) and applies overrides on top.
+func MergeWorkerEnv(base []string, overrides map[string]string) []string {
+	out := make([]string, 0, len(base)+len(overrides))
+	indexByKey := make(map[string]int, len(base)+len(overrides))
+	for _, entry := range base {
+		eq := strings.IndexByte(entry, '=')
+		if eq <= 0 {
+			continue
+		}
+		k := entry[:eq]
+		if idx, exists := indexByKey[k]; exists {
+			out[idx] = entry
+			continue
+		}
+		indexByKey[k] = len(out)
+		out = append(out, entry)
+	}
+	if len(overrides) > 0 {
+		keys := make([]string, 0, len(overrides))
+		for k := range overrides {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			entry := k + "=" + overrides[k]
+			if idx, exists := indexByKey[k]; exists {
+				out[idx] = entry
+				continue
+			}
+			indexByKey[k] = len(out)
+			out = append(out, entry)
+		}
 	}
 	return out
 }
