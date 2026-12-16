@@ -55,20 +55,36 @@ type ToolLoopDetector struct {
 	consecutiveSameFails int
 }
 
-// Observe inspects a single JSONL event line and returns an error when a failure loop is detected.
-func (d *ToolLoopDetector) Observe(line []byte) error {
+func parsePiJSONEvent(line []byte) (piJSONEvent, bool) {
 	trimmed := bytes.TrimSpace(line)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return nil
+		return piJSONEvent{}, false
 	}
 	var ev piJSONEvent
 	if err := json.Unmarshal(trimmed, &ev); err != nil {
+		return piJSONEvent{}, false
+	}
+	return ev, true
+}
+
+// Observe inspects a single JSONL event line and returns an error when a failure loop is detected.
+func (d *ToolLoopDetector) Observe(line []byte) error {
+	ev, ok := parsePiJSONEvent(line)
+	if !ok {
 		return nil
 	}
+	var target string
+	if ev.Type == "tool_execution_start" {
+		target = SummarizeToolArgs(ev.Args)
+	}
+	return d.observeEvent(&ev, target)
+}
+
+func (d *ToolLoopDetector) observeEvent(ev *piJSONEvent, toolTarget string) error {
 	switch ev.Type {
 	case "tool_execution_start":
 		d.lastToolName = ev.ToolName
-		d.lastToolTarget = SummarizeToolArgs(ev.Args)
+		d.lastToolTarget = toolTarget
 	case "tool_execution_end":
 		if ev.IsError {
 			d.consecutiveErrors++
@@ -98,32 +114,38 @@ func ExtractNeedFileRequest(line []byte) string {
 		return ""
 	}
 	if trimmed[0] == '{' {
-		var ev piJSONEvent
-		if err := json.Unmarshal(trimmed, &ev); err == nil && ev.Type == "message_end" && ev.Message.Role == "assistant" {
-			if len(ev.Message.Content) > 0 {
-				var blocks []struct {
-					Type string `json:"type"`
-					Text string `json:"text"`
-				}
-				if err := json.Unmarshal(ev.Message.Content, &blocks); err == nil {
-					for _, blk := range blocks {
-						if m := needFileRegex.FindStringSubmatch(blk.Text); len(m) > 1 {
-							return strings.TrimSpace(m[1])
-						}
-					}
-				}
-				var plain string
-				if err := json.Unmarshal(ev.Message.Content, &plain); err == nil {
-					if m := needFileRegex.FindStringSubmatch(plain); len(m) > 1 {
-						return strings.TrimSpace(m[1])
-					}
-				}
-			}
+		ev, ok := parsePiJSONEvent(trimmed)
+		if !ok {
+			return ""
 		}
-		return ""
+		return extractNeedFileFromEvent(&ev)
 	}
 	if m := needFileRegex.FindStringSubmatch(string(trimmed)); len(m) > 1 {
 		return strings.TrimSpace(m[1])
+	}
+	return ""
+}
+
+func extractNeedFileFromEvent(ev *piJSONEvent) string {
+	if ev.Type != "message_end" || ev.Message.Role != "assistant" || len(ev.Message.Content) == 0 {
+		return ""
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(ev.Message.Content, &blocks); err == nil {
+		for _, blk := range blocks {
+			if m := needFileRegex.FindStringSubmatch(blk.Text); len(m) > 1 {
+				return strings.TrimSpace(m[1])
+			}
+		}
+	}
+	var plain string
+	if err := json.Unmarshal(ev.Message.Content, &plain); err == nil {
+		if m := needFileRegex.FindStringSubmatch(plain); len(m) > 1 {
+			return strings.TrimSpace(m[1])
+		}
 	}
 	return ""
 }
@@ -151,14 +173,14 @@ func ClassifyFailureReason(lastErr string) string {
 
 // ExtractPiUsage parses usage metrics from a pi JSONL message_end event.
 func ExtractPiUsage(line []byte) (UsageMetrics, bool) {
-	trimmed := bytes.TrimSpace(line)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
+	ev, ok := parsePiJSONEvent(line)
+	if !ok {
 		return UsageMetrics{}, false
 	}
-	var ev piJSONEvent
-	if err := json.Unmarshal(trimmed, &ev); err != nil {
-		return UsageMetrics{}, false
-	}
+	return extractPiUsageFromEvent(&ev)
+}
+
+func extractPiUsageFromEvent(ev *piJSONEvent) (UsageMetrics, bool) {
 	if ev.Type != "message_end" || ev.Message.Role != "assistant" || ev.Message.Usage == nil {
 		return UsageMetrics{}, false
 	}
@@ -173,19 +195,22 @@ func ExtractPiUsage(line []byte) (UsageMetrics, bool) {
 
 // FormatPiJSONEvent formats a pi JSONL line into a human-readable milestone and optional model error.
 func FormatPiJSONEvent(taskID string, line []byte) (milestone string, modelErr string, ok bool) {
-	trimmed := bytes.TrimSpace(line)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
+	ev, parsed := parsePiJSONEvent(line)
+	if !parsed {
 		return "", "", false
 	}
-	var ev piJSONEvent
-	if err := json.Unmarshal(trimmed, &ev); err != nil {
-		return "", "", false
+	var target string
+	if ev.Type == "tool_execution_start" {
+		target = SummarizeToolArgs(ev.Args)
 	}
+	return formatPiJSONEventParsed(taskID, &ev, target)
+}
+
+func formatPiJSONEventParsed(taskID string, ev *piJSONEvent, toolTarget string) (milestone string, modelErr string, ok bool) {
 	switch ev.Type {
 	case "tool_execution_start":
-		target := SummarizeToolArgs(ev.Args)
-		if target != "" {
-			return fmt.Sprintf("[%s] -> %s: %s", taskID, ev.ToolName, target), "", true
+		if toolTarget != "" {
+			return fmt.Sprintf("[%s] -> %s: %s", taskID, ev.ToolName, toolTarget), "", true
 		}
 		return fmt.Sprintf("[%s] -> %s", taskID, ev.ToolName), "", true
 	case "tool_execution_end":
@@ -208,6 +233,38 @@ func FormatPiJSONEvent(taskID string, line []byte) (milestone string, modelErr s
 	default:
 		return "", "", false
 	}
+}
+
+func processPiLine(taskID string, line []byte, loopDet *ToolLoopDetector, totalUsage *UsageMetrics) (scopeReq string, loopErr error, milestone string, modelErr string, ok bool) {
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) == 0 {
+		return "", nil, "", "", false
+	}
+	if trimmed[0] != '{' {
+		if m := needFileRegex.FindStringSubmatch(string(trimmed)); len(m) > 1 {
+			return strings.TrimSpace(m[1]), nil, "", "", false
+		}
+		return "", nil, "", "", false
+	}
+	ev, parsed := parsePiJSONEvent(trimmed)
+	if !parsed {
+		return "", nil, "", "", false
+	}
+	if u, hasUsage := extractPiUsageFromEvent(&ev); hasUsage {
+		totalUsage.Add(u)
+	}
+	if req := extractNeedFileFromEvent(&ev); req != "" {
+		return req, nil, "", "", false
+	}
+	var toolTarget string
+	if ev.Type == "tool_execution_start" {
+		toolTarget = SummarizeToolArgs(ev.Args)
+	}
+	if err := loopDet.observeEvent(&ev, toolTarget); err != nil {
+		return "", err, "", "", false
+	}
+	milestone, modelErr, ok = formatPiJSONEventParsed(taskID, &ev, toolTarget)
+	return "", nil, milestone, modelErr, ok
 }
 
 // SummarizeToolArgs extracts a short target summary from JSON tool arguments.
@@ -371,19 +428,16 @@ func RunPiWorkerWithProgressSandbox(
 			_, _ = logFile.Write(line)
 			_, _ = logFile.WriteString("\n")
 		}
-		if u, hasUsage := ExtractPiUsage(line); hasUsage {
-			totalUsage.Add(u)
-		}
-		if req := ExtractNeedFileRequest(line); req != "" {
+		req, loopErr, milestone, modelErr, ok := processPiLine(taskID, line, &loopDet, &totalUsage)
+		if req != "" {
 			scopeReq = req
 			workerCancel(fmt.Errorf("%w: %s", ErrScopeExpansion, req))
 			break
 		}
-		if loopErr := loopDet.Observe(line); loopErr != nil {
+		if loopErr != nil {
 			workerCancel(loopErr)
 			break
 		}
-		milestone, modelErr, ok := FormatPiJSONEvent(taskID, line)
 		if modelErr != "" {
 			lastModelErr = modelErr
 		}

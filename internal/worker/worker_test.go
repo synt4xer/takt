@@ -272,3 +272,50 @@ func TestWorkerAdapterRegistry(t *testing.T) {
 		t.Fatalf("expected error for unknown adapter")
 	}
 }
+
+func TestProcessPiLineSinglePassParity(t *testing.T) {
+	det := &ToolLoopDetector{}
+	var usage UsageMetrics
+
+	startLine := []byte(`{"type":"tool_execution_start","toolName":"read","args":{"path":"internal/auth.go"}}`)
+	req, loopErr, milestone, modelErr, ok := processPiLine("T1", startLine, det, &usage)
+	if req != "" || loopErr != nil || modelErr != "" || !ok || milestone != "[T1] -> read: internal/auth.go" {
+		t.Fatalf("unexpected startLine result: req=%q loopErr=%v milestone=%q modelErr=%q ok=%v", req, loopErr, milestone, modelErr, ok)
+	}
+
+	usageLine := []byte(`{"type":"message_end","message":{"role":"assistant","usage":{"input":120,"output":30,"cacheRead":50,"cacheWrite":10}}}`)
+	req, loopErr, milestone, modelErr, ok = processPiLine("T1", usageLine, det, &usage)
+	if req != "" || loopErr != nil || modelErr != "" || ok || usage.Input != 120 || usage.Output != 30 {
+		t.Fatalf("unexpected usageLine result: usage=%+v req=%q loopErr=%v ok=%v", usage, req, loopErr, ok)
+	}
+
+	needJSON := []byte(`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"NEED_FILE: internal/db.go — schema"}]}}`)
+	req, _, _, _, _ = processPiLine("T1", needJSON, det, &usage)
+	if !strings.HasPrefix(req, "NEED_FILE: internal/db.go") {
+		t.Fatalf("expected JSON NEED_FILE extraction, got %q", req)
+	}
+
+	needPlain := []byte(`NEED_FILE: internal/plain.go — plain text fallback`)
+	req, _, _, _, _ = processPiLine("T1", needPlain, det, &usage)
+	if !strings.HasPrefix(req, "NEED_FILE: internal/plain.go") {
+		t.Fatalf("expected plain NEED_FILE extraction, got %q", req)
+	}
+
+	errModel := []byte(`{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"rate limit exceeded"}}`)
+	_, _, milestone, modelErr, ok = processPiLine("T1", errModel, det, &usage)
+	if !ok || modelErr != "rate limit exceeded" || !strings.Contains(milestone, "model error") {
+		t.Fatalf("unexpected model error result: ok=%v modelErr=%q milestone=%q", ok, modelErr, milestone)
+	}
+
+	failLine := []byte(`{"type":"tool_execution_end","toolName":"read","isError":true,"durationMs":5}`)
+	for i := 0; i < 3; i++ {
+		_, _, _, _, _ = processPiLine("T1", startLine, det, &usage)
+		_, loopErr, _, _, _ = processPiLine("T1", failLine, det, &usage)
+		if i < 2 && loopErr != nil {
+			t.Fatalf("unexpected early loop error at %d: %v", i, loopErr)
+		}
+		if i == 2 && (loopErr == nil || !strings.Contains(loopErr.Error(), "loop detected")) {
+			t.Fatalf("expected loop detected on 3rd failure, got %v", loopErr)
+		}
+	}
+}
