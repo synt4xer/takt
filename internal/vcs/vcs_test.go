@@ -320,3 +320,78 @@ func TestPrepareWorktreeRunsSetupCmdConcurrentlyOutsideGitLock(t *testing.T) {
 		}
 	}
 }
+
+func TestCommitAndMergeWorktreeSplit(t *testing.T) {
+	repo := initTestGitRepo(t)
+	wtDir, err := PrepareWorktree(repo, WorktreeOptions{TaskID: "T-SPLIT-1"})
+	if err != nil {
+		t.Fatalf("PrepareWorktree: %v", err)
+	}
+
+	// Empty changedFiles with no pre-existing commit must fail.
+	if _, err := CommitWorktree(repo, wtDir, "T-SPLIT-1", "feat: empty", nil); err == nil {
+		t.Fatal("expected CommitWorktree with no changed files or commit to fail")
+	}
+
+	target := filepath.Join(wtDir, "split.txt")
+	if err := os.WriteFile(target, []byte("hello split\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wtHead, err := CommitWorktree(repo, wtDir, "T-SPLIT-1", "feat: add split", []string{"split.txt"})
+	if err != nil {
+		t.Fatalf("CommitWorktree: %v", err)
+	}
+	if len(wtHead) < 7 {
+		t.Fatalf("expected full wtHead SHA, got %q", wtHead)
+	}
+
+	shortHash, err := MergeWorktree(repo, "T-SPLIT-1", wtHead)
+	if err != nil {
+		t.Fatalf("MergeWorktree: %v", err)
+	}
+	if shortHash == "" {
+		t.Fatal("expected non-empty shortHash")
+	}
+
+	cleanedID := ""
+	if err := CleanWorktree(repo, "T-SPLIT-1", func(id string) { cleanedID = id }); err != nil {
+		t.Fatalf("CleanWorktree: %v", err)
+	}
+	if cleanedID != "T-SPLIT-1" {
+		t.Fatalf("expected onClean for T-SPLIT-1, got %q", cleanedID)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "split.txt")); err != nil {
+		t.Fatalf("expected split.txt merged into repo: %v", err)
+	}
+	if _, err := os.Stat(wtDir); !os.IsNotExist(err) {
+		t.Fatalf("expected worktree dir removed, got err=%v", err)
+	}
+
+	// Verify pre-committed worktree fallback (changedFiles == nil, commit already on wt/<id>).
+	wtDir2, err := PrepareWorktree(repo, WorktreeOptions{TaskID: "T-SPLIT-2"})
+	if err != nil {
+		t.Fatalf("PrepareWorktree 2: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wtDir2, "precommitted.txt"), []byte("ok\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := GitRun(wtDir2, "add", "precommitted.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if err := GitRun(wtDir2, "commit", "-m", "feat: precommitted"); err != nil {
+		t.Fatal(err)
+	}
+	wtHead2, err := CommitWorktree(repo, wtDir2, "T-SPLIT-2", "feat: ignored", nil)
+	if err != nil {
+		t.Fatalf("CommitWorktree precommitted: %v", err)
+	}
+	if _, err := MergeWorktree(repo, "T-SPLIT-2", wtHead2); err != nil {
+		t.Fatalf("MergeWorktree 2: %v", err)
+	}
+	if err := CleanWorktree(repo, "T-SPLIT-2", nil); err != nil {
+		t.Fatalf("CleanWorktree 2: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "precommitted.txt")); err != nil {
+		t.Fatalf("expected precommitted.txt merged into repo: %v", err)
+	}
+}

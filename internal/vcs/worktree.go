@@ -343,7 +343,10 @@ func HasUnintegratedWorktreeCommit(repoRoot, taskID string) bool {
 
 // IntegrateWorktree commits changedFiles in wtDir, merges/cherry-picks onto repoRoot HEAD,
 // and cleans up the worktree.
-func IntegrateWorktree(repoRoot, wtDir, taskID, commitMsg string, changedFiles []string, onClean func(string)) (string, error) {
+// CommitWorktree stages changedFiles in wtDir and creates the task commit,
+// returning the resulting worktree HEAD SHA. If changedFiles is empty, it verifies
+// an unintegrated commit already exists on wt/<taskID>.
+func CommitWorktree(repoRoot, wtDir, taskID, commitMsg string, changedFiles []string) (string, error) {
 	if len(changedFiles) > 0 {
 		addArgs := append([]string{"add", "--"}, changedFiles...)
 		if err := GitRun(wtDir, addArgs...); err != nil {
@@ -361,9 +364,13 @@ func IntegrateWorktree(repoRoot, wtDir, taskID, commitMsg string, changedFiles [
 	if err != nil {
 		return "", fmt.Errorf("worktree rev-parse HEAD: %w", err)
 	}
-	wtHead = strings.TrimSpace(wtHead)
-	branch := "wt/" + taskID
+	return strings.TrimSpace(wtHead), nil
+}
 
+// MergeWorktree fast-forwards or cherry-picks wtHead from wt/<taskID> into repoRoot,
+// returning the short commit hash on the integrated HEAD.
+func MergeWorktree(repoRoot, taskID, wtHead string) (string, error) {
+	branch := "wt/" + taskID
 	if err := GitRun(repoRoot, "merge", "--ff-only", branch); err != nil {
 		if cpErr := GitRun(repoRoot, "cherry-pick", wtHead); cpErr != nil {
 			_ = GitRun(repoRoot, "cherry-pick", "--abort")
@@ -375,12 +382,23 @@ func IntegrateWorktree(repoRoot, wtDir, taskID, commitMsg string, changedFiles [
 	if err != nil {
 		return "", fmt.Errorf("rev-parse integrated HEAD: %w", err)
 	}
+	return strings.TrimSpace(shortHash), nil
+}
 
+// IntegrateWorktree commits task changes in wtDir, merges them into repoRoot, and cleans up the worktree.
+func IntegrateWorktree(repoRoot, wtDir, taskID, commitMsg string, changedFiles []string, onClean func(string)) (string, error) {
+	wtHead, err := CommitWorktree(repoRoot, wtDir, taskID, commitMsg, changedFiles)
+	if err != nil {
+		return "", err
+	}
+	shortHash, err := MergeWorktree(repoRoot, taskID, wtHead)
+	if err != nil {
+		return "", err
+	}
 	if err := CleanWorktree(repoRoot, taskID, onClean); err != nil {
 		return "", fmt.Errorf("cleanup worktree: %w", err)
 	}
-
-	return strings.TrimSpace(shortHash), nil
+	return shortHash, nil
 }
 
 // CleanWorktree removes .worktrees/<taskID>, deletes wt/<taskID>, and invokes onClean if non-nil.

@@ -282,11 +282,15 @@ func RunDAG(
 	fmt.Println("==> Running DAG scheduler")
 	var planMu sync.Mutex
 	var wtMu sync.Mutex
+	var cleanWg sync.WaitGroup
+	defer cleanWg.Wait()
 	limiter := worker.NewRateLimiter(cfg.Concurrency)
 
 	type dagResult struct {
 		idx          int
 		wtDir        string
+		wtHead       string
+		commitErr    error
 		changedFiles []string
 		updatedTask  plan.Task
 		usage        worker.UsageMetrics
@@ -396,9 +400,20 @@ func RunDAG(
 						tracker,
 						registry,
 					)
+					var wtHead string
+					var commitErr error
+					if execErr == nil {
+						if err := plan.ValidateCommitMessage(updated.CommitMessage); err != nil {
+							commitErr = fmt.Errorf("invalid commit_message: %w", err)
+						} else {
+							wtHead, commitErr = vcs.CommitWorktree(repoRoot, dir, updated.ID, updated.CommitMessage, changed)
+						}
+					}
 					doneCh <- dagResult{
 						idx:          taskIdx,
 						wtDir:        dir,
+						wtHead:       wtHead,
+						commitErr:    commitErr,
 						changedFiles: changed,
 						updatedTask:  updated,
 						usage:        usage,
@@ -445,10 +460,10 @@ func RunDAG(
 
 		var hash string
 		var intErr error
-		if err := plan.ValidateCommitMessage(t.CommitMessage); err != nil {
-			intErr = fmt.Errorf("invalid commit_message: %w", err)
+		if res.commitErr != nil {
+			intErr = res.commitErr
 		} else {
-			hash, intErr = vcs.IntegrateWorktree(repoRoot, res.wtDir, t.ID, t.CommitMessage, res.changedFiles, onClean)
+			hash, intErr = vcs.MergeWorktree(repoRoot, t.ID, res.wtHead)
 		}
 		if intErr != nil {
 			planMu.Lock()
@@ -476,6 +491,20 @@ func RunDAG(
 		}
 		updatedDoneTask := p.Tasks[res.idx]
 		planMu.Unlock()
+
+		cleanWg.Add(1)
+		go func(taskID string) {
+			defer cleanWg.Done()
+			wtMu.Lock()
+			cleanErr := vcs.CleanWorktree(repoRoot, taskID, nil)
+			wtMu.Unlock()
+			if cleanErr != nil {
+				fmt.Fprintf(os.Stderr, "[%s] warning: async worktree cleanup: %v\n", taskID, cleanErr)
+			}
+			if onClean != nil {
+				onClean(taskID)
+			}
+		}(t.ID)
 		_ = telemetry.AppendRunLedger(repoRoot, runID, updatedDoneTask, res.duration, res.usage)
 		telemetry.RecordTaskHistory(repoRoot, runID, updatedDoneTask, res.duration, res.usage, "")
 		tracker.MarkFinished(t.ID, plan.StatusDone)
