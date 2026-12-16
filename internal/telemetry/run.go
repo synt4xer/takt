@@ -221,9 +221,6 @@ func AppendRunLedger(repoRoot, runID string, t plan.Task, dur time.Duration, usa
 	}
 	defer f.Close()
 	_, err = f.Write(append(line, '\n'))
-	if err == nil {
-		PruneOldRuns(repoRoot, MaxArchivedRuns)
-	}
 	return err
 }
 
@@ -247,9 +244,7 @@ func ArchiveTaskLogs(repoRoot, runID, taskID string) {
 			continue
 		}
 		dst := filepath.Join(dstDir, taskID+suffix)
-		if err := vcs.CopyPathRecursive(src, dst, info); err == nil {
-			PruneOldRuns(repoRoot, MaxArchivedRuns)
-		}
+		_ = vcs.CopyPathRecursive(src, dst, info)
 	}
 }
 

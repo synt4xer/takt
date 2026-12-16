@@ -211,3 +211,36 @@ func TestHistoricalTelemetryRecommendations(t *testing.T) {
 		t.Fatalf("unexpected adaptive recommendations: %+v", advice)
 	}
 }
+
+func TestAppendRunLedgerDoesNotPruneOldRuns(t *testing.T) {
+	repo := t.TempDir()
+	runsDir := filepath.Join(repo, ".agents", "runs")
+	for i := 0; i < MaxArchivedRuns+3; i++ {
+		dir := filepath.Join(runsDir, time.Date(2026, 1, 1, 0, i, 0, 0, time.UTC).Format("20060102T150405Z"))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	task := plan.Task{ID: "T1", Wave: 1, Status: plan.StatusDone, Attempts: 1}
+	if err := AppendRunLedger(repo, "20260101T010000Z", task, time.Second, worker.UsageMetrics{}); err != nil {
+		t.Fatalf("AppendRunLedger failed: %v", err)
+	}
+
+	entries, err := os.ReadDir(runsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != MaxArchivedRuns+4 {
+		t.Fatalf("expected AppendRunLedger not to prune runs, got %d entries", len(entries))
+	}
+
+	PruneOldRuns(repo, MaxArchivedRuns)
+	entries, err = os.ReadDir(runsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != MaxArchivedRuns {
+		t.Fatalf("expected PruneOldRuns to keep %d runs, got %d", MaxArchivedRuns, len(entries))
+	}
+}

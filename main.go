@@ -178,6 +178,7 @@ func runCtx(ctx context.Context, cfg Config) (retErr error) {
 				fmt.Fprintf(os.Stderr, "[WARN] write run report %q: %v\n", cfg.ReportPath, repErr)
 			}
 		}
+		telemetry.PruneOldRuns(repoRoot, telemetry.MaxArchivedRuns)
 	}()
 
 	runCfg := scheduler.RunConfig{
