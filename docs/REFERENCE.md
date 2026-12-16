@@ -163,6 +163,8 @@ Schema definition: [`plan.schema.json`](../plan.schema.json).
 - `takt approve-scope <id> <file> [-plan path]` — Append `<file>` to `writable_files` and unblock task to `TODO`.
 - `takt inspect <id> [-plan path]` — Print task status, metadata, usage, `last_error`, and log tail.
 - `takt resume [flags...]` — Reset `IN_PROGRESS` tasks to `TODO` and resume execution.
+- `takt lint [-plan path] [-json]` — Inspect plan schema, parallel `writable_files` overlaps, missing checks/criteria, wide scopes, and critical-path/bottleneck metrics.
+- `takt plan-optimize [-plan path] [-write] [-json]` — Serialize overlapping `writable_files` via `depends_on` and compact wave numbers topologically.
 - `takt help` — Print subcommand help.
 
 ---
@@ -172,6 +174,7 @@ Schema definition: [`plan.schema.json`](../plan.schema.json).
 - **Environment Hygiene (`worker.SanitizeWorkerEnv`)**: Strips host secrets (`DATABASE_URL`, `AWS_*`, `GCP_*`, `AZURE_*`, `STRIPE_*`, `*_SECRET`, `*_PASSWORD`, `*_PRIVATE_KEY`, `GITHUB_TOKEN`, `SSH_AUTH_SOCK`, etc.) and passes only allowlisted toolchain/provider variables plus `AGY_RULES_EXCLUDE` and `AGY_RULES_FORCE_INLINE`.
 - **Symlink & Traversal Guards (`vcs.CopyPathRecursive`)**: Uses `os.Lstat`, enforces `maxCopyDepth = 32`, and rejects symlinks escaping the source boundary.
 - **OS Sandboxing (`worker.WrapSandboxCmd`)**: Restricts filesystem writes to the task worktree, temp dirs, and toolchain caches via `sandbox-exec` (macOS) or `bwrap` (Linux).
+- **Deterministic Check Cache (`.takt/cache/`)**: Caches passing `targeted_checks` and `wave_checks` keyed by git `HEAD` + dirty/untracked file SHA-256 fingerprint + command (failures are never cached; set `TAKT_NO_CHECK_CACHE=1` to bypass).
 - **Artifacts under `.agents/`**:
   - `.agents/status.json` — Live atomic snapshot for `-watch`.
   - `.agents/logs/<id>.log` (5 MB rotation) — Active worker JSONL logs.
