@@ -1,4 +1,15 @@
-# takt
+<div align="center">
+
+<img src="docs/assets/logo.png" alt="takt" width="480" />
+
+<p>
+  <a href="https://github.com/synt4xer/takt/actions/workflows/ci.yml"><img src="https://github.com/synt4xer/takt/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="go.mod"><img src="https://img.shields.io/github/go-mod/go-version/synt4xer/takt" alt="Go Version" /></a>
+  <a href="https://goreportcard.com/report/github.com/synt4xer/takt"><img src="https://goreportcard.com/badge/github.com/synt4xer/takt" alt="Go Report Card" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/synt4xer/takt" alt="License" /></a>
+</p>
+
+</div>
 
 `takt` is a runner-agnostic Go CLI orchestrator that executes multi-task coding plans from `.agents/PLAN.json` across any supported CLI coding agent. Each task runs in an isolated `git worktree`, passes deterministic verification gates, and merges onto your feature branch.
 
