@@ -21,6 +21,16 @@ func DefaultRunAuditCommand(ctx context.Context, wtDir, model, prompt string) (s
 	return string(out), err
 }
 
+// legacyAuditAdapter preserves the overridable RunAuditCommand hook while routing through the Registry.
+type legacyAuditAdapter struct{}
+
+func (legacyAuditAdapter) Name() string { return "pi" }
+
+func (legacyAuditAdapter) Run(ctx context.Context, req worker.RunRequest) (worker.RunResult, error) {
+	out, err := RunAuditCommand(ctx, req.WorkDir, req.Model, req.Prompt)
+	return worker.RunResult{AssistantText: out, RawOutput: out}, err
+}
+
 // RunCrossModelAudit runs a read-only cross-model diff audit against requirements and acceptance criteria.
 func RunCrossModelAudit(ctx context.Context, wtDir, auditorModel string, requirements, acceptanceCriteria []string) error {
 	return RunCrossModelAuditWithRunner(ctx, nil, "pi", wtDir, auditorModel, requirements, acceptanceCriteria)
@@ -55,7 +65,7 @@ func buildAuditDiff(wtDir string) string {
 }
 
 // RunCrossModelAuditWithRunner runs a read-only cross-model diff audit using the specified runner
-// from registry (falling back to RunAuditCommand for "pi" or when registry is nil).
+// resolved from registry (or a default registry wrapping RunAuditCommand when registry is nil).
 func RunCrossModelAuditWithRunner(ctx context.Context, registry *worker.Registry, runnerName, wtDir, auditorModel string, requirements, acceptanceCriteria []string) error {
 	diffOut := buildAuditDiff(wtDir)
 	if len(diffOut) > maxAuditDiffBytes {
@@ -74,29 +84,27 @@ func RunCrossModelAuditWithRunner(ctx context.Context, registry *worker.Registry
 	}
 	b.WriteString("\n## Diff\n```diff\n" + diffOut + "\n```\n")
 
-	var (
-		out string
-		err error
-	)
+	if registry == nil {
+		registry = worker.NewRegistry()
+		registry.Register(legacyAuditAdapter{})
+	}
 	runner := strings.TrimSpace(runnerName)
-	if runner == "" || strings.EqualFold(runner, "pi") || registry == nil {
-		out, err = RunAuditCommand(ctx, wtDir, auditorModel, b.String())
-	} else {
-		adapter, getErr := registry.Get(runner)
-		if getErr != nil {
-			return fmt.Errorf("cross-model auditor (%s/%s): %w", runner, auditorModel, getErr)
-		}
-		res, runErr := adapter.Run(ctx, worker.RunRequest{
-			WorkDir:   wtDir,
-			Model:     auditorModel,
-			Prompt:    b.String(),
-			AuditMode: true,
-		})
-		out = res.AssistantText
-		if out == "" {
-			out = res.RawOutput
-		}
-		err = runErr
+	if runner == "" {
+		runner = "pi"
+	}
+	adapter, getErr := registry.Get(runner)
+	if getErr != nil {
+		return fmt.Errorf("cross-model auditor (%s/%s): %w", runner, auditorModel, getErr)
+	}
+	res, err := adapter.Run(ctx, worker.RunRequest{
+		WorkDir:   wtDir,
+		Model:     auditorModel,
+		Prompt:    b.String(),
+		AuditMode: true,
+	})
+	out := res.AssistantText
+	if out == "" {
+		out = res.RawOutput
 	}
 	if err != nil {
 		return fmt.Errorf("cross-model auditor (%s) failed: %w\n%s", auditorModel, err, trimTailLines(out, 20))

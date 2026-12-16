@@ -162,113 +162,27 @@ func (r *Registry) Names() []string {
 	return names
 }
 
-// PiAdapter executes the default `pi` CLI with JSONL stream telemetry.
+// PiAdapter executes the default `pi` CLI via the unified CommandAdapter path with JSONL stream telemetry.
 type PiAdapter struct{}
 
 func (p *PiAdapter) Name() string       { return "pi" }
 func (p *PiAdapter) BinaryName() string { return "pi" }
 
 func (p *PiAdapter) Run(ctx context.Context, req RunRequest) (RunResult, error) {
-	start := time.Now()
-	if req.Timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, req.Timeout)
-		defer cancel()
-	}
+	adapter := &CommandAdapter{AdapterName: "pi", Spec: piRunnerSpec()}
+	return adapter.Run(ctx, req)
+}
 
-	args := []string{
-		"--mode", "json",
-		"-p",
-		"--no-session",
-		"--tools", "read,bash,edit,write,grep,find,ls",
-		"--model", req.Model,
+func piRunnerSpec() RunnerSpec {
+	return RunnerSpec{
+		Binary:       "pi",
+		Args:         []string{"--mode", "json", "-p", "--no-session", "--tools", "read,bash,edit,write,grep,find,ls"},
+		ModelArgs:    []string{"--model", "{{model}}"},
+		ThinkingArgs: []string{"--thinking", "{{thinking}}"},
+		PromptMode:   PromptModeArg,
+		OutputFormat: OutputFormatPiJSONL,
+		AuditArgs:    []string{"-p", "--no-session", "--no-tools"},
 	}
-	if strings.TrimSpace(req.Thinking) != "" {
-		args = append(args, "--thinking", req.Thinking)
-	}
-	args = append(args, req.Prompt)
-
-	cmd, err := WrapSandboxCmd(ctx, req.WorkDir, req.Sandbox, "pi", args...)
-	if err != nil {
-		return RunResult{}, err
-	}
-	cmd.Dir = req.WorkDir
-	cmd.Env = SanitizeWorkerEnv(os.Environ(), nil, nil)
-
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		return RunResult{}, fmt.Errorf("pi stdout pipe: %w", err)
-	}
-	if err := cmd.Start(); err != nil {
-		return RunResult{}, fmt.Errorf("start pi: %w", err)
-	}
-
-	var logWriter io.WriteCloser
-	if req.LogPath != "" {
-		_ = os.MkdirAll(filepath.Dir(req.LogPath), 0o755)
-		if f, openErr := os.Create(req.LogPath); openErr == nil {
-			logWriter = f
-			defer func() { _ = logWriter.Close() }()
-		}
-	}
-
-	var rawBuf strings.Builder
-	var lastAssistant strings.Builder
-	var usage UsageMetrics
-
-	scanner := bufio.NewScanner(stdoutPipe)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	for scanner.Scan() {
-		line := scanner.Text()
-		rawBuf.WriteString(line)
-		rawBuf.WriteByte('\n')
-		if logWriter != nil {
-			_, _ = io.WriteString(logWriter, line+"\n")
-		}
-
-		var ev map[string]any
-		if err := json.Unmarshal([]byte(line), &ev); err != nil {
-			continue
-		}
-		if req.OnProgress != nil {
-			if m := ExtractMilestoneFromEvent(ev); m != "" {
-				req.OnProgress(m)
-			}
-		}
-		if u, ok := ExtractUsageFromEvent(ev); ok {
-			usage.Add(u)
-		}
-		if txt := ExtractAssistantTextFromEvent(ev); txt != "" {
-			lastAssistant.Reset()
-			lastAssistant.WriteString(txt)
-		}
-	}
-
-	waitErr := cmd.Wait()
-	dur := time.Since(start)
-	if logWriter != nil && stderr.Len() > 0 {
-		_, _ = io.WriteString(logWriter, "\n--- STDERR ---\n"+stderr.String())
-	}
-
-	res := RunResult{
-		RawOutput:     rawBuf.String(),
-		AssistantText: lastAssistant.String(),
-		Usage:         usage,
-		Duration:      dur,
-	}
-
-	if scanErr := scanner.Err(); scanErr != nil && waitErr == nil {
-		return res, fmt.Errorf("read pi stdout: %w", scanErr)
-	}
-	if waitErr != nil {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return res, fmt.Errorf("pi timed out after %s: %w", req.Timeout, ctx.Err())
-		}
-		return res, fmt.Errorf("pi exited with error: %w (stderr: %s)", waitErr, strings.TrimSpace(stderr.String()))
-	}
-	return res, nil
 }
 
 // CommandAdapter is a reusable WorkerAdapter for generic CLI agents (opencode, commandcode, kiro, kilo, cursor, claude, codex, or custom).
@@ -474,6 +388,17 @@ func (c *CommandAdapter) Run(ctx context.Context, req RunRequest) (RunResult, er
 		rawBuf.WriteString(sl.text)
 
 		if outFormat == OutputFormatPiJSONL && !sl.isStderr {
+			if trimmed := strings.TrimSpace(sl.text); strings.HasPrefix(trimmed, "{") {
+				var ev map[string]any
+				if json.Unmarshal([]byte(trimmed), &ev) == nil {
+					if txt := ExtractAssistantTextFromEvent(ev); txt != "" {
+						if assistantBuf.Len() > 0 {
+							assistantBuf.WriteByte('\n')
+						}
+						assistantBuf.WriteString(txt)
+					}
+				}
+			}
 			reqFile, loopErr, milestone, modelErr, ok := processPiLine(req.TaskID, []byte(sl.text), &loopDet, &totalUsage)
 			if reqFile != "" {
 				scopeReq = reqFile

@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/synt4xer/takt/internal/worker"
 )
 
 func TestParseVerdict(t *testing.T) {
@@ -100,5 +102,49 @@ func TestRunCrossModelAuditIncludesUntrackedAndRejectsOversizedDiff(t *testing.T
 	}
 	if called {
 		t.Fatal("expected oversized diff to short-circuit before invoking auditor")
+	}
+}
+
+type stubAuditAdapter struct {
+	name string
+	fn   func(context.Context, worker.RunRequest) (worker.RunResult, error)
+}
+
+func (a *stubAuditAdapter) Name() string { return a.name }
+
+func (a *stubAuditAdapter) Run(ctx context.Context, req worker.RunRequest) (worker.RunResult, error) {
+	return a.fn(ctx, req)
+}
+
+func TestRunCrossModelAuditWithRunnerRoutesThroughRegistry(t *testing.T) {
+	orig := RunAuditCommand
+	defer func() { RunAuditCommand = orig }()
+	RunAuditCommand = func(ctx context.Context, wtDir, model, prompt string) (string, error) {
+		t.Fatal("RunAuditCommand should not be called when a registry adapter handles the audit runner")
+		return "", nil
+	}
+
+	for _, runnerName := range []string{"pi", "custom-auditor"} {
+		t.Run(runnerName, func(t *testing.T) {
+			reg := worker.NewRegistry()
+			var gotReq worker.RunRequest
+			reg.Register(&stubAuditAdapter{
+				name: runnerName,
+				fn: func(ctx context.Context, req worker.RunRequest) (worker.RunResult, error) {
+					gotReq = req
+					return worker.RunResult{AssistantText: "AUDIT: PASS"}, nil
+				},
+			})
+
+			if err := RunCrossModelAuditWithRunner(context.Background(), reg, runnerName, t.TempDir(), "auditor-model", []string{"req-1"}, []string{"ac-1"}); err != nil {
+				t.Fatalf("expected PASS through registry adapter %q, got %v", runnerName, err)
+			}
+			if !gotReq.AuditMode || gotReq.Model != "auditor-model" {
+				t.Fatalf("unexpected audit request: %+v", gotReq)
+			}
+			if !strings.Contains(gotReq.Prompt, "req-1") || !strings.Contains(gotReq.Prompt, "ac-1") {
+				t.Fatalf("expected audit prompt to include requirements and criteria: %s", gotReq.Prompt)
+			}
+		})
 	}
 }

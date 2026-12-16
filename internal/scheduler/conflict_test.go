@@ -94,3 +94,40 @@ func TestMergeWorktreeWithSemanticConflictResolver(t *testing.T) {
 		t.Fatalf("expected combined resolution in shared.txt, got:\n%s", string(merged))
 	}
 }
+
+func TestResolveMergeConflictsRoutesPiOverrideThroughRegistry(t *testing.T) {
+	repo := t.TempDir()
+	conflictPath := filepath.Join(repo, "conflict.txt")
+	if err := os.WriteFile(conflictPath, []byte("<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> feat\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	reg := worker.NewRegistry()
+	resolverCalled := false
+	reg.Register(&stubWorkerAdapter{
+		name: "pi",
+		fn: func(ctx context.Context, req worker.RunRequest) (worker.RunResult, error) {
+			resolverCalled = true
+			if req.TaskID != "T-PI-merge" {
+				t.Errorf("expected merge micro-task ID T-PI-merge, got %q", req.TaskID)
+			}
+			if err := os.WriteFile(filepath.Join(req.WorkDir, "conflict.txt"), []byte("resolved\n"), 0o644); err != nil {
+				return worker.RunResult{}, err
+			}
+			return worker.RunResult{RawOutput: "resolved"}, nil
+		},
+	})
+
+	p := &plan.Plan{Model: "m1", Runner: "pi"}
+	task := plan.Task{
+		ID:             "T-PI",
+		Title:          "Pi conflict resolver routing",
+		TargetedChecks: []string{"test -f conflict.txt"},
+	}
+	if err := ResolveMergeConflicts(context.Background(), repo, p, task, RunConfig{Runner: "pi"}, reg, []string{"conflict.txt"}); err != nil {
+		t.Fatalf("ResolveMergeConflicts failed: %v", err)
+	}
+	if !resolverCalled {
+		t.Fatal("expected registry pi override to handle conflict resolution")
+	}
+}

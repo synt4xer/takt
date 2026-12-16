@@ -47,24 +47,20 @@ func ResolveMergeConflicts(
 
 	env := worker.SanitizeWorkerEnv(os.Environ(), p.ExcludeRules, p.ForceInlineRules)
 	var runErr error
-	if strings.EqualFold(runnerName, "pi") {
-		_, _, runErr = worker.RunPiWorkerWithProgressSandbox(resCtx, repoRoot, repoRoot, model, "medium", prompt, env, t.ID+"-merge", 1, 1, cfg.IdleTimeout, cfg.Sandbox, nil)
-	} else {
-		_, _, runErr = runTaskWithAdapter(resCtx, registry, runnerName, worker.RunRequest{
-			TaskID:      t.ID + "-merge",
-			WorkDir:     repoRoot,
-			Model:       model,
-			Thinking:    "medium",
-			Prompt:      prompt,
-			LogPath:     filepath.Join(repoRoot, ".agents", "logs", fmt.Sprintf("%s-merge.log", t.ID)),
-			Timeout:     timeout,
-			IdleTimeout: cfg.IdleTimeout,
-			Sandbox:     cfg.Sandbox,
-			Env:         env,
-			Attempt:     1,
-			MaxAttempts: 1,
-		})
-	}
+	_, _, runErr = runTaskWithAdapter(resCtx, registry, runnerName, worker.RunRequest{
+		TaskID:      t.ID + "-merge",
+		WorkDir:     repoRoot,
+		Model:       model,
+		Thinking:    "medium",
+		Prompt:      prompt,
+		LogPath:     filepath.Join(repoRoot, ".agents", "logs", fmt.Sprintf("%s-merge.log", t.ID)),
+		Timeout:     timeout,
+		IdleTimeout: cfg.IdleTimeout,
+		Sandbox:     cfg.Sandbox,
+		Env:         env,
+		Attempt:     1,
+		MaxAttempts: 1,
+	})
 	if runErr != nil {
 		return fmt.Errorf("conflict resolver worker (%s): %w", runnerName, runErr)
 	}

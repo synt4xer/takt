@@ -187,36 +187,30 @@ func executeTaskWithRetriesPhases(
 			runErr       error
 		)
 		workerStart := time.Now()
-		if strings.EqualFold(runnerName, "pi") {
-			workerOut, attemptUsage, runErr = worker.RunPiWorkerWithProgressSandbox(ctx, wtDir, repoRoot, model, thinking, prompt, env, t.ID, attempt, plan.MaxAttempts, cfg.IdleTimeout, cfg.Sandbox, func(milestone string) {
-				tracker.UpdateMilestone(t.ID, milestone)
-			})
-		} else {
-			var lastMilestone string
-			workerOut, attemptUsage, runErr = runTaskWithAdapter(ctx, registry, runnerName, worker.RunRequest{
-				TaskID:      t.ID,
-				WorkDir:     wtDir,
-				Model:       model,
-				Thinking:    thinking,
-				Prompt:      prompt,
-				LogPath:     filepath.Join(repoRoot, ".agents", "logs", fmt.Sprintf("%s.log", t.ID)),
-				Timeout:     taskTimeout,
-				IdleTimeout: cfg.IdleTimeout,
-				Sandbox:     cfg.Sandbox,
-				Env:         env,
-				Attempt:     attempt,
-				MaxAttempts: plan.MaxAttempts,
-				OnProgress: func(milestone string) {
-					if !strings.EqualFold(cfg.Events, ui.EventFormatJSON) && milestone != "" && milestone != lastMilestone {
-						lastMilestone = milestone
-						if line := ui.FormatMilestoneLine(t.ID, milestone); line != "" {
-							fmt.Println(line)
-						}
+		var lastMilestone string
+		workerOut, attemptUsage, runErr = runTaskWithAdapter(ctx, registry, runnerName, worker.RunRequest{
+			TaskID:      t.ID,
+			WorkDir:     wtDir,
+			Model:       model,
+			Thinking:    thinking,
+			Prompt:      prompt,
+			LogPath:     filepath.Join(repoRoot, ".agents", "logs", fmt.Sprintf("%s.log", t.ID)),
+			Timeout:     taskTimeout,
+			IdleTimeout: cfg.IdleTimeout,
+			Sandbox:     cfg.Sandbox,
+			Env:         env,
+			Attempt:     attempt,
+			MaxAttempts: plan.MaxAttempts,
+			OnProgress: func(milestone string) {
+				if !strings.EqualFold(cfg.Events, ui.EventFormatJSON) && milestone != "" && milestone != lastMilestone {
+					lastMilestone = milestone
+					if line := ui.FormatMilestoneLine(t.ID, milestone); line != "" {
+						fmt.Println(line)
 					}
-					tracker.UpdateMilestone(t.ID, milestone)
-				},
-			})
-		}
+				}
+				tracker.UpdateMilestone(t.ID, milestone)
+			},
+		})
 		workerSec := time.Since(workerStart).Seconds()
 		phases.Worker += workerSec
 		tracker.RecordPhaseDuration(t.ID, "worker", workerSec)

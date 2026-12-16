@@ -563,3 +563,136 @@ func TestWrapSandboxCommandFailsWhenWrapperMissing(t *testing.T) {
 		t.Fatal("expected WrapSandboxCommand to return error when sandbox wrapper is missing")
 	}
 }
+
+func writeFakePiScript(t *testing.T, body string) {
+	t.Helper()
+	binDir := t.TempDir()
+	fakePi := filepath.Join(binDir, "pi")
+	if err := os.WriteFile(fakePi, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func TestPiAdapterUnifiedPathParity(t *testing.T) {
+	t.Run("streams telemetry milestones and rotates logs", func(t *testing.T) {
+		writeFakePiScript(t, "#!/bin/sh\n"+
+			"echo '{\"type\":\"tool_execution_start\",\"toolName\":\"bash\",\"args\":{\"command\":\"echo ok\"}}'\n"+
+			"echo '{\"type\":\"tool_execution_end\",\"toolName\":\"bash\",\"isError\":false,\"durationMs\":5}'\n"+
+			"echo '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"parity output\"}],\"usage\":{\"input\":12,\"output\":4,\"cacheRead\":2,\"cacheWrite\":1}}}'\n")
+
+		workDir := t.TempDir()
+		logPath := filepath.Join(workDir, "logs", "T1.log")
+		if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		logFile, err := os.Create(logPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := logFile.Truncate(MaxTaskLogBytes); err != nil {
+			_ = logFile.Close()
+			t.Fatal(err)
+		}
+		_ = logFile.Close()
+
+		var milestones []string
+		res, err := (&PiAdapter{}).Run(context.Background(), RunRequest{
+			TaskID:      "T1",
+			WorkDir:     workDir,
+			Model:       "test-model",
+			Thinking:    "low",
+			Prompt:      "hi",
+			LogPath:     logPath,
+			Attempt:     1,
+			MaxAttempts: 2,
+			OnProgress: func(m string) {
+				milestones = append(milestones, m)
+			},
+		})
+		if err != nil {
+			t.Fatalf("PiAdapter.Run failed: %v", err)
+		}
+		if !strings.Contains(res.AssistantText, "parity output") {
+			t.Fatalf("unexpected AssistantText: %q", res.AssistantText)
+		}
+		if res.Usage.Input != 12 || res.Usage.Output != 4 || res.Usage.CacheRead != 2 || res.Usage.CacheWrite != 1 {
+			t.Fatalf("unexpected Usage: %+v", res.Usage)
+		}
+		if len(milestones) == 0 {
+			t.Fatal("expected streaming milestones from pi events")
+		}
+		sawBash := false
+		for _, m := range milestones {
+			if strings.Contains(m, "-> bash: echo ok") {
+				sawBash = true
+				break
+			}
+		}
+		if !sawBash {
+			t.Fatalf("expected bash milestone, got %v", milestones)
+		}
+		if _, err := os.Stat(logPath + ".1"); err != nil {
+			t.Fatalf("expected rotated log %s.1: %v", logPath, err)
+		}
+		logData, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(logData), "=== Attempt 1/2 (runner=pi") || !strings.Contains(string(logData), "parity output") {
+			t.Fatalf("unexpected log content: %q", string(logData))
+		}
+	})
+
+	t.Run("extracts NEED_FILE requests", func(t *testing.T) {
+		writeFakePiScript(t, "#!/bin/sh\n"+
+			"echo '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"NEED_FILE: internal/types.go — missing types\"}]}}'\n")
+
+		_, err := (&PiAdapter{}).Run(context.Background(), RunRequest{
+			TaskID:  "T1",
+			WorkDir: t.TempDir(),
+			Prompt:  "go",
+		})
+		if !errors.Is(err, ErrScopeExpansion) || !strings.Contains(err.Error(), "internal/types.go") {
+			t.Fatalf("expected ErrScopeExpansion for NEED_FILE, got %v", err)
+		}
+	})
+
+	t.Run("aborts repeated failing tool loops", func(t *testing.T) {
+		writeFakePiScript(t, "#!/bin/sh\n"+
+			"for i in 1 2 3; do\n"+
+			"  echo '{\"type\":\"tool_execution_start\",\"toolName\":\"edit\",\"args\":{\"path\":\"main.go\"}}'\n"+
+			"  echo '{\"type\":\"tool_execution_end\",\"toolName\":\"edit\",\"isError\":true,\"durationMs\":1}'\n"+
+			"done\n")
+
+		_, err := (&PiAdapter{}).Run(context.Background(), RunRequest{
+			TaskID:  "T1",
+			WorkDir: t.TempDir(),
+			Prompt:  "go",
+		})
+		if err == nil || !strings.Contains(err.Error(), "loop detected") {
+			t.Fatalf("expected loop detected error, got %v", err)
+		}
+	})
+
+	t.Run("enforces idle timeout and kills process group", func(t *testing.T) {
+		writeFakePiScript(t, "#!/bin/sh\n"+
+			"echo '{\"type\":\"agent_start\"}'\n"+
+			"sleep 10\n")
+
+		start := time.Now()
+		_, err := (&PiAdapter{}).Run(context.Background(), RunRequest{
+			TaskID:      "T1",
+			WorkDir:     t.TempDir(),
+			Prompt:      "go",
+			IdleTimeout: 120 * time.Millisecond,
+		})
+		elapsed := time.Since(start)
+		if err == nil || !strings.Contains(err.Error(), "idle timeout") {
+			t.Fatalf("expected idle timeout error, got %v", err)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("expected idle watchdog to terminate quickly, took %s", elapsed)
+		}
+	})
+}
