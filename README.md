@@ -1,6 +1,19 @@
 # takt
 
-`takt` is a runner-agnostic Go CLI orchestrator that runs multi-task coding plans from `.agents/PLAN.json` across any supported CLI coding agent. Each task runs in its own `git worktree`, passes deterministic verification gates, and merges onto your feature branch.
+`takt` is a runner-agnostic Go CLI orchestrator that executes multi-task coding plans from `.agents/PLAN.json` across any supported CLI coding agent. Each task runs in an isolated `git worktree`, passes deterministic verification gates, and merges onto your feature branch.
+
+## Why takt
+
+Most agent orchestrators lock you into one CLI vendor, let parallel workers collide in the same working tree, or treat an agent's exit code as proof of correctness. `takt` separates scheduling, isolation, execution, and verification into deterministic stages:
+
+| Capability | Typical orchestrator | `takt` |
+| --- | --- | --- |
+| Agent lock-in | Tied to one CLI or SDK | 9 built-in adapters plus custom `runners.json` (`output_parser` dot-paths), per-task `runner` overrides, `fallback_runner`, and `escalation_chain` |
+| Parallel isolation | Shared working directory or ad-hoc branches | Lazy `.worktrees/<id>` sandboxes on `wt/<id>`, critical-path DAG scheduling, and disjoint `writable_files` enforcement |
+| Verification | Trusts agent self-report or runs one final test | `writable_files` allowlist, `gofmt`, Go semantic diff checks, `targeted_checks` with SHA-256 check cache, and cross-runner `auditor_runner` diff audits |
+| Failure recovery | Restarts from scratch or loses state | Resumable state machine (`GATE_PASSED` / `INTEGRATE_FAILED` retry without re-running the worker), tool-loop and `NEED_FILE` early aborts, and `retry` / `approve-scope` / `resume` |
+| Runtime safety | Inherits full host environment | Strips host secrets (`DATABASE_URL`, `AWS_*`, `*_SECRET`, `GITHUB_TOKEN`), plus optional `--sandbox` (`sandbox-exec` on macOS, `bwrap` on Linux) |
+| Observability | Opaque stdout logs | Atomic `.agents/status.json`, `--watch` TUI, `--events json` NDJSON stream, `.agents/last-run.json`, and `takt inspect` |
 
 ## Supported runners
 
@@ -20,20 +33,12 @@
 
 You can also define custom runners with `output_parser` dot-path extraction for `json_lines` in `.agents/orchestrator.json` or `~/.config/takt/runners.json` (overridable with `$TAKT_RUNNERS_CONFIG`).
 
-Multi-runner orchestration supports:
+## How it works
 
-- Global runner selection via `--runner <name>` or `runner` in `.agents/PLAN.json`
-- Per-task `runner` overrides so different tasks can target different agents
-- Automatic failover with `fallback_runner` and ordered `escalation_chain` retries
-- Cross-model diff auditing via `auditor_runner` and `auditor_model`
-
-## What it does
-
-- Runs each task in `.worktrees/<id>` on branch `wt/<id>` and integrates verified changes onto `feature_branch`.
-- Schedules ready DAG or wave tasks by critical-path priority up to `--concurrency`, keeping `writable_files` disjoint across parallel workers.
-- Checks `writable_files` allowlists, `gofmt`, Go semantic diffs, `targeted_checks`, optional cross-model diff audits, rate-limit backoffs, and tool-loop or scope-expansion aborts.
-- Isolates worker writes with sanitized environments and optional `--sandbox` (`sandbox-exec` on macOS, `bwrap` on Linux).
-- Tracks runs with `takt doctor`, `takt lint`, `takt plan-optimize`, `--dry-run`, `--watch`, `--events json`, and recovery subcommands (`retry`, `approve-scope`, `inspect`, `resume`).
+- Schedules ready DAG or wave tasks by critical-path depth and downstream fan-out up to `--concurrency`, skipping tasks whose `writable_files` overlap active workers.
+- Escalates `thinking` (`low` to `medium` to `high`), switches models or runners on retry while keeping prompt prefixes cache-friendly, and backs off automatically on HTTP `429` or quota errors.
+- Verifies every diff before merge: blocks `.agents/` edits and out-of-scope files, rejects unreferenced Go functions or missing `*_test.go` updates, and skips redundant `wave_checks` when changes are already covered.
+- Validates and optimizes plans ahead of execution with `takt doctor`, `takt lint`, `takt plan-optimize`, and `--dry-run` (using `.agents/history.jsonl` to flag risky scopes and timeouts).
 
 ## Quick start
 
