@@ -1,40 +1,48 @@
 # takt
 
-`takt` is a Go CLI for orchestrating multi-task coding plans from `.agents/PLAN.json` using isolated `git worktree` sandboxes, DAG/wave scheduling, and deterministic verification gates.
+`takt` is a Go CLI that runs multi-task coding plans from `.agents/PLAN.json`. Each task runs in its own `git worktree`, passes a deterministic verification gate, and merges onto your feature branch.
 
-## Highlights
+## What it does
 
-- **Isolated Git Worktrees:** Executes each task in `.worktrees/<id>` on branch `wt/<id>`, verifies changes, and integrates onto `feature_branch`.
-- **Wave & DAG Scheduling:** Schedules ready tasks by critical-path priority up to `-concurrency` while enforcing disjoint `writable_files`.
-- **Deterministic Gate & Retries:** Enforces `writable_files` allowlists, `gofmt`, Go semantic diff checks, `targeted_checks`, optional cross-model diff auditing, rate-limit backoff, and loop/scope-expansion detection.
-- **Pluggable Workers & Sandboxing:** Supports `pi`, `opencode`, `commandcode`, `kiro`, `kilo`/`kilocode`, `cursor`, `copilot`/`github-copilot`, `claude`, `codex`, or custom `RunnerSpec`/`WorkerAdapter` runners, with sanitized worker environments and optional `-sandbox` (`sandbox-exec` / `bwrap`).
-- **Observability & Recovery:** Includes `-dry-run`, `-watch` live TUI, `retry` / `approve-scope` / `inspect` / `resume` subcommands, run ledgers, and historical recommendations.
+- Runs each task in `.worktrees/<id>` on branch `wt/<id>` and integrates verified changes onto `feature_branch`.
+- Schedules ready DAG or wave tasks by critical-path priority up to `--concurrency`, keeping `writable_files` disjoint across parallel workers.
+- Checks `writable_files` allowlists, `gofmt`, Go semantic diffs, `targeted_checks`, optional cross-model diff audits, rate-limit backoffs, and tool-loop or scope-expansion aborts.
+- Supports `pi`, `opencode`, `commandcode`, `kiro`, `kilo`/`kilocode`, `cursor`, `copilot`/`github-copilot`, `claude`, `codex`, and custom runners configured in `.agents/orchestrator.json` or `~/.config/takt/runners.json`.
+- Isolates worker writes with sanitized environments and optional `--sandbox` (`sandbox-exec` on macOS, `bwrap` on Linux).
+- Tracks runs with `takt doctor`, `takt lint`, `takt plan-optimize`, `--dry-run`, `--watch`, `--events json`, and recovery subcommands (`retry`, `approve-scope`, `inspect`, `resume`).
 
-## Quick Start
+## Quick start
+
+Build and install from source:
 
 ```bash
-go install github.com/synt4xer/takt/cmd@latest
+make build
 ```
 
-Or build from source:
+Or install directly into `~/.local/bin`:
 
 ```bash
-go vet ./...
-go test -race ./...
-go build -o ~/.local/bin/takt ./cmd
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ~/.local/bin/takt ./cmd
 ```
 
-Basic usage:
+Verify your environment and run a plan:
 
 ```bash
+takt doctor
+takt lint
 takt --dry-run
 takt --concurrency 3
 takt --watch
-takt doctor
+```
+
+Run tests before making changes:
+
+```bash
+make check
 ```
 
 ## Documentation
 
-- Detailed architecture, schema, flags, subcommands, and guardrails: [`docs/REFERENCE.md`](./docs/REFERENCE.md)
+- Architecture, config schema, flags, subcommands, and guardrails: [`docs/REFERENCE.md`](./docs/REFERENCE.md)
 - Plan JSON Schema: [`plan.schema.json`](./plan.schema.json)
-- Agent orchestration skill: [`skills/takt/SKILL.md`](./skills/takt/SKILL.md)
+- Agent skill for authoring and running plans: [`skills/takt/SKILL.md`](./skills/takt/SKILL.md)
