@@ -760,7 +760,7 @@ func RunDAG(
 	}
 
 	if err := ctx.Err(); err != nil {
-		plan.ResetInProgressTasks(cfg.PlanPath, p, &planMu)
+		plan.ResetInProgressTasksWithSaver(cfg.PlanPath, p, &planMu, saver)
 		fmt.Fprintf(os.Stderr, "\n[SHUTDOWN] Interrupted; reset IN_PROGRESS tasks to TODO in %s\n", cfg.PlanPath)
 		return fmt.Errorf("interrupted: %w", err)
 	}
@@ -810,7 +810,7 @@ func RunSingleTask(
 
 	for _, waveNum := range waves.Order {
 		if err := ctx.Err(); err != nil {
-			plan.ResetInProgressTasks(cfg.PlanPath, p, &planMu)
+			plan.ResetInProgressTasksWithSaver(cfg.PlanPath, p, &planMu, saver)
 			fmt.Fprintf(os.Stderr, "\n[SHUTDOWN] Interrupted; reset IN_PROGRESS tasks to TODO in %s\n", cfg.PlanPath)
 			return fmt.Errorf("interrupted: %w", err)
 		}
@@ -926,7 +926,7 @@ func RunSingleTask(
 					statsByID[t.ID] = telemetry.TaskExecStats{Duration: res.duration, Usage: res.usage}
 				}
 			}
-			plan.ResetInProgressTasks(cfg.PlanPath, p, &planMu)
+			plan.ResetInProgressTasksWithSaver(cfg.PlanPath, p, &planMu, saver)
 			fmt.Fprintf(os.Stderr, "\n[SHUTDOWN] Interrupted; reset IN_PROGRESS tasks to TODO in %s\n", cfg.PlanPath)
 			return fmt.Errorf("interrupted: %w", err)
 		}

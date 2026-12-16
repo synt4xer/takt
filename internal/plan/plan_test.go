@@ -439,6 +439,36 @@ func TestResetInProgressTasks(t *testing.T) {
 	}
 }
 
+func TestResetInProgressTasksWithSaver(t *testing.T) {
+	tmp := t.TempDir()
+	planPath := filepath.Join(tmp, "PLAN.json")
+	p := &Plan{
+		FeatureBranch: "feat/reset-saver",
+		Tasks: []Task{
+			{ID: "T1", Status: StatusInProgress},
+		},
+	}
+	var mu sync.Mutex
+	saver := NewPlanSaver(planPath, 100*time.Millisecond)
+	defer func() { _ = saver.Close(nil) }()
+
+	if err := saver.MarkDirty(p); err != nil {
+		t.Fatalf("MarkDirty: %v", err)
+	}
+	ResetInProgressTasksWithSaver(planPath, p, &mu, saver)
+
+	// Wait past the debounce window to ensure no pending write overwrites TODO.
+	time.Sleep(150 * time.Millisecond)
+
+	loaded, err := LoadPlan(planPath)
+	if err != nil {
+		t.Fatalf("LoadPlan: %v", err)
+	}
+	if loaded.Tasks[0].Status != StatusTodo {
+		t.Fatalf("expected T1 status TODO on disk after coordinated reset, got %s", loaded.Tasks[0].Status)
+	}
+}
+
 func TestResolveTaskTimeout(t *testing.T) {
 	d, err := ResolveTaskTimeout("", 6*time.Minute)
 	if err != nil || d != 6*time.Minute {

@@ -515,6 +515,11 @@ func IsWaveComplete(tasks []Task, waveNum int) bool {
 
 // ResetInProgressTasks resets IN_PROGRESS tasks back to TODO and saves planPath.
 func ResetInProgressTasks(planPath string, p *Plan, planMu *sync.Mutex) {
+	ResetInProgressTasksWithSaver(planPath, p, planMu, nil)
+}
+
+// ResetInProgressTasksWithSaver resets IN_PROGRESS tasks back to TODO and coordinates persistence with saver.
+func ResetInProgressTasksWithSaver(planPath string, p *Plan, planMu *sync.Mutex, saver *PlanSaver) {
 	planMu.Lock()
 	defer planMu.Unlock()
 	changed := false
@@ -524,9 +529,14 @@ func ResetInProgressTasks(planPath string, p *Plan, planMu *sync.Mutex) {
 			changed = true
 		}
 	}
-	if changed {
-		_ = SavePlan(planPath, p)
+	if !changed {
+		return
 	}
+	if saver != nil {
+		_ = saver.Close(p)
+		return
+	}
+	_ = SavePlan(planPath, p)
 }
 
 // ResolveTaskTimeout parses taskTimeout or falls back to defaultTimeout (6m if <= 0).
