@@ -699,6 +699,8 @@ func runSubcommand(ctx context.Context, subcmd string, args []string) error {
 		return runLintSubcommand(args)
 	case "plan-optimize":
 		return runPlanOptimizeSubcommand(args)
+	case "doctor":
+		return runDoctorSubcommand(ctx, args)
 	case "help":
 		fmt.Println("Subcommands:")
 		fmt.Println("  retry <id> [--reset] [-plan path]      Reset failed/blocked task to TODO")
@@ -707,9 +709,10 @@ func runSubcommand(ctx context.Context, subcmd string, args []string) error {
 		fmt.Println("  resume [flags...]                      Reset IN_PROGRESS tasks to TODO and resume run")
 		fmt.Println("  lint [-plan path] [-json]              Lint plan for overlaps, weak checks, and critical path")
 		fmt.Println("  plan-optimize [-plan path] [-write] [-json]  Compact waves and serialize writable_files overlaps")
+		fmt.Println("  doctor [-runner name] [-all-runners] [-sandbox] [-json]  Run preflight & runner diagnostics")
 		return nil
 	default:
-		return fmt.Errorf("unknown subcommand %q (expected retry, approve-scope, inspect, resume, lint, plan-optimize, or help)", subcmd)
+		return fmt.Errorf("unknown subcommand %q (expected retry, approve-scope, inspect, resume, lint, plan-optimize, doctor, or help)", subcmd)
 	}
 }
 
