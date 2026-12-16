@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -26,6 +27,9 @@ type WorktreeOptions struct {
 	WorktreeCopies   []string
 	SetupCmd         string
 	SkipWorker       bool
+	// GitLock, when non-nil, serializes only git worktree metadata operations
+	// so symlink, asset copies, and SetupCmd can run concurrently across tasks.
+	GitLock *sync.Mutex
 }
 
 // AcquireOrchestratorLock acquires an advisory exclusive flock on .agents/.orchestrator.lock.
@@ -59,25 +63,34 @@ func PrepareWorktree(repoRoot string, opts WorktreeOptions) (string, error) {
 	wtDir := filepath.Join(repoRoot, ".worktrees", opts.TaskID)
 	branch := "wt/" + opts.TaskID
 
-	_, statErr := os.Stat(wtDir)
-	if opts.SkipWorker && statErr != nil {
-		return "", fmt.Errorf("existing worktree %s not found for -skip-worker: %w", wtDir, statErr)
-	}
+	if err := func() error {
+		if opts.GitLock != nil {
+			opts.GitLock.Lock()
+			defer opts.GitLock.Unlock()
+		}
+		_, statErr := os.Stat(wtDir)
+		if opts.SkipWorker && statErr != nil {
+			return fmt.Errorf("existing worktree %s not found for -skip-worker: %w", wtDir, statErr)
+		}
 
-	if !opts.SkipWorker && statErr != nil {
-		if err := os.MkdirAll(filepath.Dir(wtDir), 0o755); err != nil {
-			return "", err
-		}
-		if (opts.TaskStatus == "GATE_PASSED" || opts.TaskStatus == "INTEGRATE_FAILED") &&
-			GitRun(repoRoot, "show-ref", "--verify", "--quiet", "refs/heads/"+branch) == nil {
-			if err := GitRun(repoRoot, "worktree", "add", wtDir, branch); err != nil {
-				return "", err
+		if !opts.SkipWorker && statErr != nil {
+			if err := os.MkdirAll(filepath.Dir(wtDir), 0o755); err != nil {
+				return err
 			}
-		} else if err := GitRun(repoRoot, "worktree", "add", "-B", branch, wtDir, "HEAD"); err != nil {
-			return "", err
+			if (opts.TaskStatus == "GATE_PASSED" || opts.TaskStatus == "INTEGRATE_FAILED") &&
+				GitRun(repoRoot, "show-ref", "--verify", "--quiet", "refs/heads/"+branch) == nil {
+				if err := GitRun(repoRoot, "worktree", "add", wtDir, branch); err != nil {
+					return err
+				}
+			} else if err := GitRun(repoRoot, "worktree", "add", "-B", branch, wtDir, "HEAD"); err != nil {
+				return err
+			}
+		} else if !opts.SkipWorker && statErr == nil {
+			AutoRebaseWorktreeIfStale(repoRoot, wtDir)
 		}
-	} else if !opts.SkipWorker && statErr == nil {
-		AutoRebaseWorktreeIfStale(repoRoot, wtDir)
+		return nil
+	}(); err != nil {
+		return "", err
 	}
 
 	if opts.NeedsNodeModules {

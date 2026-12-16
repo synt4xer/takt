@@ -342,7 +342,6 @@ func RunDAG(
 					copies = append(copies, p.WorktreeCopies...)
 					copies = append(copies, snap.WorktreeCopies...)
 
-					wtMu.Lock()
 					dir, prepErr := vcs.PrepareWorktree(repoRoot, vcs.WorktreeOptions{
 						TaskID:           snap.ID,
 						TaskStatus:       snap.Status,
@@ -350,8 +349,8 @@ func RunDAG(
 						WorktreeCopies:   copies,
 						SetupCmd:         p.WorktreeSetupCmd,
 						SkipWorker:       cfg.SkipWorker,
+						GitLock:          &wtMu,
 					})
-					wtMu.Unlock()
 					if prepErr != nil {
 						doneCh <- dagResult{
 							idx:         taskIdx,

@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -277,5 +278,45 @@ func TestCopyPathRecursiveSymlinkEscape(t *testing.T) {
 	dst := filepath.Join(t.TempDir(), "dst")
 	if err := CopyPathRecursive(sub, dst, info); err == nil || !strings.Contains(err.Error(), "escapes repository boundary") {
 		t.Fatalf("expected symlink escape error, got %v", err)
+	}
+}
+
+func TestPrepareWorktreeRunsSetupCmdConcurrentlyOutsideGitLock(t *testing.T) {
+	repo := initTestGitRepo(t)
+	syncDir := t.TempDir()
+	var gitMu sync.Mutex
+
+	setupFor := func(self, peer string) string {
+		selfFile := filepath.Join(syncDir, self)
+		peerFile := filepath.Join(syncDir, peer)
+		return "touch '" + selfFile + "' && i=0; while [ ! -f '" + peerFile + "' ] && [ $i -lt 200 ]; do sleep 0.01; i=$((i+1)); done; test -f '" + peerFile + "'"
+	}
+
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	tasks := []struct {
+		id  string
+		cmd string
+	}{
+		{id: "T-PAR-1", cmd: setupFor("t1", "t2")},
+		{id: "T-PAR-2", cmd: setupFor("t2", "t1")},
+	}
+	for i, tc := range tasks {
+		wg.Add(1)
+		go func(idx int, taskID, cmd string) {
+			defer wg.Done()
+			_, errs[idx] = PrepareWorktree(repo, WorktreeOptions{
+				TaskID:   taskID,
+				SetupCmd: cmd,
+				GitLock:  &gitMu,
+			})
+		}(i, tc.id, tc.cmd)
+	}
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("PrepareWorktree[%d] failed (SetupCmd likely serialized under GitLock): %v", i, err)
+		}
 	}
 }
