@@ -105,28 +105,20 @@ func RunDeterministicGate(ctx context.Context, wtDir string, t plan.Task, audito
 	return changed, nil
 }
 
-func runTargetedChecks(ctx context.Context, wtDir string, t plan.Task) error {
-	var checks []string
-	for _, checkCmd := range t.TargetedChecks {
-		if strings.TrimSpace(checkCmd) != "" {
-			checks = append(checks, checkCmd)
+func nonEmptyChecks(checks []string) []string {
+	var out []string
+	for _, c := range checks {
+		if strings.TrimSpace(c) != "" {
+			out = append(out, c)
 		}
 	}
+	return out
+}
+
+func runChecksConcurrent(ctx context.Context, checks []string, runOne func(context.Context, string) error) error {
 	if len(checks) == 0 {
 		return nil
 	}
-
-	runOne := func(checkCtx context.Context, checkCmd string) error {
-		out, err := RunShellCommand(checkCtx, wtDir, checkCmd, nil)
-		if err != nil {
-			return fmt.Errorf("targeted_check %q failed: %w\n%s", checkCmd, err, TrimTailLines(out, maxErrorTailLines))
-		}
-		if !t.NonTestable && IsGoTestCommand(checkCmd) && strings.Contains(out, "[no tests to run]") {
-			return fmt.Errorf("targeted_check %q produced [no tests to run] (dummy or unmatched test pattern)", checkCmd)
-		}
-		return nil
-	}
-
 	if len(checks) == 1 {
 		return runOne(ctx, checks[0])
 	}
@@ -153,6 +145,23 @@ func runTargetedChecks(ctx context.Context, wtDir string, t plan.Task) error {
 	}
 	wg.Wait()
 	return firstErr
+}
+
+func runTargetedChecks(ctx context.Context, wtDir string, t plan.Task) error {
+	checks := nonEmptyChecks(t.TargetedChecks)
+	if len(checks) == 0 {
+		return nil
+	}
+	return runChecksConcurrent(ctx, checks, func(checkCtx context.Context, checkCmd string) error {
+		out, err := RunShellCommand(checkCtx, wtDir, checkCmd, nil)
+		if err != nil {
+			return fmt.Errorf("targeted_check %q failed: %w\n%s", checkCmd, err, TrimTailLines(out, maxErrorTailLines))
+		}
+		if !t.NonTestable && IsGoTestCommand(checkCmd) && strings.Contains(out, "[no tests to run]") {
+			return fmt.Errorf("targeted_check %q produced [no tests to run] (dummy or unmatched test pattern)", checkCmd)
+		}
+		return nil
+	})
 }
 
 // ShouldSkipWaveChecks reports whether waveChecks can be skipped for waveTasks/waveChangedFiles.
@@ -210,17 +219,18 @@ func RunWaveChecks(ctx context.Context, repoRoot string, waveNum int, checks []s
 		}
 		return nil
 	}
+	filtered := nonEmptyChecks(checks)
+	if len(filtered) == 0 {
+		return nil
+	}
 	fmt.Printf("==> Running wave_checks (wave %d)\n", waveNum)
-	for _, cmdStr := range checks {
-		if strings.TrimSpace(cmdStr) == "" {
-			continue
-		}
+	return runChecksConcurrent(ctx, filtered, func(checkCtx context.Context, cmdStr string) error {
 		fmt.Printf("  $ %s\n", cmdStr)
-		if out, err := RunShellCommand(ctx, repoRoot, cmdStr, nil); err != nil {
+		if out, err := RunShellCommand(checkCtx, repoRoot, cmdStr, nil); err != nil {
 			return fmt.Errorf("wave_check %q (wave %d) failed: %w\n%s", cmdStr, waveNum, err, TrimTailLines(out, maxErrorTailLines))
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 // VerifyGoDiffSemantics checks for untested behavioral Go changes and unreferenced newly added symbols.

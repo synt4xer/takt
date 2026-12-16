@@ -224,3 +224,29 @@ func TestRunTargetedChecksCancelsOnFirstError(t *testing.T) {
 		t.Fatalf("expected sibling check to be cancelled quickly, took %s", elapsed)
 	}
 }
+
+func TestRunWaveChecksConcurrentFastCancel(t *testing.T) {
+	repoRoot := t.TempDir()
+	syncDir := t.TempDir()
+
+	barrier := func(self, peer string) string {
+		selfFile := filepath.Join(syncDir, self)
+		peerFile := filepath.Join(syncDir, peer)
+		return "touch '" + selfFile + "' && i=0; while [ ! -f '" + peerFile + "' ] && [ $i -lt 200 ]; do sleep 0.01; i=$((i+1)); done; test -f '" + peerFile + "'"
+	}
+
+	waveTasks := []plan.Task{{ID: "T-1", NonTestable: false}}
+	if err := RunWaveChecks(context.Background(), repoRoot, 1, []string{barrier("w1", "w2"), barrier("w2", "w1")}, waveTasks, []string{"main.go"}); err != nil {
+		t.Fatalf("expected concurrent wave_checks to pass barrier, got %v", err)
+	}
+
+	start := time.Now()
+	err := RunWaveChecks(context.Background(), repoRoot, 2, []string{"echo waveboom && exit 1", "sleep 5"}, waveTasks, []string{"main.go"})
+	elapsed := time.Since(start)
+	if err == nil || !strings.Contains(err.Error(), "waveboom") {
+		t.Fatalf("expected waveboom failure, got %v", err)
+	}
+	if elapsed >= 2*time.Second {
+		t.Fatalf("expected sibling wave check to be cancelled quickly, took %s", elapsed)
+	}
+}
