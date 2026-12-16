@@ -455,7 +455,6 @@ func RunDAG(
 		}
 		p.Tasks[res.idx].Status = plan.StatusGatePassed
 		p.Tasks[res.idx].LastError = ""
-		_ = plan.SavePlan(cfg.PlanPath, p)
 		planMu.Unlock()
 
 		var hash string
