@@ -89,8 +89,9 @@ func RunDeterministicGateWithRunner(ctx context.Context, wtDir string, t plan.Ta
 	}
 	if len(goFiles) > 0 {
 		args := append([]string{"-w"}, goFiles...)
-		cmd := exec.Command("gofmt", args...)
+		cmd := exec.CommandContext(ctx, "gofmt", args...)
 		cmd.Dir = wtDir
+		ConfigureProcessGroup(cmd)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return nil, fmt.Errorf("gofmt failed: %w\n%s", err, TrimTailLines(string(out), maxErrorTailLines))
 		}

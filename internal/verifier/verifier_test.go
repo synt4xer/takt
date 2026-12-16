@@ -148,3 +148,11 @@ func TestRunCrossModelAuditWithRunnerRoutesThroughRegistry(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildAuditDiffContextCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if got := buildAuditDiff(ctx, t.TempDir()); got != "" {
+		t.Fatalf("expected empty diff on canceled context, got %q", got)
+	}
+}

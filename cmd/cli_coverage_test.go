@@ -131,3 +131,141 @@ func TestLintAndPlanOptimizeHumanAndJSON(t *testing.T) {
 		}
 	})
 }
+
+func TestResumeAndSubcommandErrors_TableDriven(t *testing.T) {
+	t.Run("resume resets IN_PROGRESS tasks and runs dry-run", func(t *testing.T) {
+		repo := initDoctorTestRepo(t, ".worktrees/\n")
+		binDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(binDir, "pi"), []byte("#!/bin/sh\necho \"pi 1.0.0\"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		origWD, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chdir(repo); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+		planPath := filepath.Join(repo, "PLAN.json")
+		p := &plan.Plan{
+			FeatureBranch: "feat/resume",
+			Runner:        "pi",
+			Model:         plan.DefaultModel,
+			Tasks: []plan.Task{
+				{
+					ID:                 "T1",
+					Wave:               1,
+					Title:              "Interrupted task",
+					Status:             plan.StatusInProgress,
+					CommitMessage:      "feat: resume t1",
+					WritableFiles:      []string{"a.go"},
+					Requirements:       []string{"req"},
+					AcceptanceCriteria: []string{"ac"},
+					TargetedChecks:     []string{"go test ./..."},
+				},
+			},
+		}
+		if err := plan.SavePlan(planPath, p); err != nil {
+			t.Fatal(err)
+		}
+
+		var out bytes.Buffer
+		cmd := NewRootCmd(context.Background())
+		cmd.SetOut(&out)
+		cmd.SetArgs([]string{"resume", "--plan", planPath, "--dry-run"})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("resume --dry-run failed: %v", err)
+		}
+		if !strings.Contains(out.String(), "[RESUME] reset 1 IN_PROGRESS task(s) to TODO") {
+			t.Fatalf("expected resume reset message, got:\n%s", out.String())
+		}
+		reloaded, err := plan.LoadPlan(planPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if reloaded.Tasks[0].Status != plan.StatusTodo {
+			t.Fatalf("expected task status reset to %q, got %q", plan.StatusTodo, reloaded.Tasks[0].Status)
+		}
+	})
+
+	t.Run("resume missing plan returns error", func(t *testing.T) {
+		var out, errBuf bytes.Buffer
+		cmd := NewRootCmd(context.Background())
+		cmd.SetOut(&out)
+		cmd.SetErr(&errBuf)
+		cmd.SetArgs([]string{"resume", "--plan", filepath.Join(t.TempDir(), "missing.json")})
+		if err := cmd.Execute(); err == nil {
+			t.Fatal("expected error for missing plan")
+		}
+	})
+
+	t.Run("lint returns error when plan has overlapping writable_files in same wave", func(t *testing.T) {
+		dir := t.TempDir()
+		planPath := filepath.Join(dir, "PLAN.json")
+		p := &plan.Plan{
+			FeatureBranch: "feat/lint-err",
+			Model:         plan.DefaultModel,
+			Tasks: []plan.Task{
+				{
+					ID:                 "T1",
+					Wave:               1,
+					Title:              "Task 1",
+					Status:             plan.StatusTodo,
+					CommitMessage:      "feat: t1",
+					WritableFiles:      []string{"shared.go"},
+					Requirements:       []string{"r1"},
+					AcceptanceCriteria: []string{"a1"},
+					TargetedChecks:     []string{"go test ./..."},
+				},
+				{
+					ID:                 "T2",
+					Wave:               1,
+					Title:              "Task 2",
+					Status:             plan.StatusTodo,
+					CommitMessage:      "feat: t2",
+					WritableFiles:      []string{"shared.go"},
+					Requirements:       []string{"r2"},
+					AcceptanceCriteria: []string{"a2"},
+					TargetedChecks:     []string{"go test ./..."},
+				},
+			},
+		}
+		if err := plan.SavePlan(planPath, p); err != nil {
+			t.Fatal(err)
+		}
+		var out, errBuf bytes.Buffer
+		cmd := NewRootCmd(context.Background())
+		cmd.SetOut(&out)
+		cmd.SetErr(&errBuf)
+		cmd.SetArgs([]string{"lint", "--plan", planPath})
+		if err := cmd.Execute(); err == nil {
+			t.Fatal("expected lint error for overlapping writable_files")
+		}
+	})
+
+	t.Run("doctor --all-runners json", func(t *testing.T) {
+		repo := initDoctorTestRepo(t, ".worktrees/\n")
+		origWD, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chdir(repo); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+		var out, errBuf bytes.Buffer
+		cmd := NewRootCmd(context.Background())
+		cmd.SetOut(&out)
+		cmd.SetErr(&errBuf)
+		cmd.SetArgs([]string{"doctor", "--all-runners", "--json"})
+		_ = cmd.Execute()
+		if !strings.Contains(out.String(), `"runners"`) {
+			t.Fatalf("expected runners JSON field, got:\n%s", out.String())
+		}
+	})
+}

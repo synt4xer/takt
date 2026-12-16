@@ -38,7 +38,10 @@ func RunCrossModelAudit(ctx context.Context, wtDir, auditorModel string, require
 
 const maxAuditDiffBytes = 24 * 1024
 
-func buildAuditDiff(wtDir string) string {
+func buildAuditDiff(ctx context.Context, wtDir string) string {
+	if ctx.Err() != nil {
+		return ""
+	}
 	diffOut, _ := vcs.GitOutput(wtDir, "diff", "HEAD")
 	untracked, err := vcs.GitOutput(wtDir, "ls-files", "--others", "--exclude-standard")
 	if err != nil || strings.TrimSpace(untracked) == "" {
@@ -47,11 +50,14 @@ func buildAuditDiff(wtDir string) string {
 	var b strings.Builder
 	b.WriteString(diffOut)
 	for _, line := range strings.Split(untracked, "\n") {
+		if ctx.Err() != nil {
+			break
+		}
 		f := strings.TrimSpace(line)
 		if f == "" {
 			continue
 		}
-		cmd := exec.Command("git", "diff", "--no-index", "--", "/dev/null", f)
+		cmd := exec.CommandContext(ctx, "git", "diff", "--no-index", "--", "/dev/null", f)
 		cmd.Dir = wtDir
 		out, _ := cmd.Output()
 		if len(out) > 0 {
@@ -67,7 +73,7 @@ func buildAuditDiff(wtDir string) string {
 // RunCrossModelAuditWithRunner runs a read-only cross-model diff audit using the specified runner
 // resolved from registry (or a default registry wrapping RunAuditCommand when registry is nil).
 func RunCrossModelAuditWithRunner(ctx context.Context, registry *worker.Registry, runnerName, wtDir, auditorModel string, requirements, acceptanceCriteria []string) error {
-	diffOut := buildAuditDiff(wtDir)
+	diffOut := buildAuditDiff(ctx, wtDir)
 	if len(diffOut) > maxAuditDiffBytes {
 		return fmt.Errorf("cross-model auditor (%s) AUDIT: INCONCLUSIVE: diff size (%d bytes) exceeds %d-byte audit limit", auditorModel, len(diffOut), maxAuditDiffBytes)
 	}

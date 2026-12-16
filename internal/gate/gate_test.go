@@ -284,3 +284,20 @@ func TestVerifyGoDiffSemanticsTrackedAndUntrackedSymbols(t *testing.T) {
 		t.Fatalf("expected unreferenced orphanHelper error, got %v", err)
 	}
 }
+
+func TestRunWaveChecksContextCancellation(t *testing.T) {
+	repoRoot := initTestGitRepo(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+
+	waveTasks := []plan.Task{{ID: "T-1", NonTestable: false}}
+	start := time.Now()
+	err := RunWaveChecks(ctx, repoRoot, 1, []string{"sleep 10"}, waveTasks, []string{"main.go"})
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected RunWaveChecks to fail when context is canceled")
+	}
+	if elapsed >= 2*time.Second {
+		t.Fatalf("expected RunWaveChecks to cancel promptly, took %s", elapsed)
+	}
+}
