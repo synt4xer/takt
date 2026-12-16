@@ -210,3 +210,33 @@ func TestPhaseStreamingAndBottleneckFormatting(t *testing.T) {
 		t.Fatalf("expected [worktree_setup gate] task_phase events, got %v", phaseEvents)
 	}
 }
+
+func TestReadLastLogLine(t *testing.T) {
+	tmp := t.TempDir()
+	emptyPath := filepath.Join(tmp, "empty.log")
+	if err := os.WriteFile(emptyPath, []byte("\n   \n\t\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	multiPath := filepath.Join(tmp, "multi.log")
+	if err := os.WriteFile(multiPath, []byte("first line\n  second line  \n\n   \n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name string
+		path string
+		want string
+	}{
+		{name: "missing file", path: filepath.Join(tmp, "missing.log"), want: ""},
+		{name: "whitespace only", path: emptyPath, want: ""},
+		{name: "last non-empty trimmed", path: multiPath, want: "second line"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ReadLastLogLine(tc.path); got != tc.want {
+				t.Fatalf("ReadLastLogLine(%q) = %q, want %q", tc.path, got, tc.want)
+			}
+		})
+	}
+}

@@ -178,3 +178,87 @@ func TestResolveTool(t *testing.T) {
 		})
 	}
 }
+
+func TestRunLanguageFormattersAndSyntax_MultiLangAndErrors(t *testing.T) {
+	writeFakeTool := func(t *testing.T, dir, name, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("deleted files skipped", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("PATH", t.TempDir())
+		if err := RunLanguageFormattersAndSyntax(context.Background(), dir, []string{"gone.ts", "gone.py", "gone.rs"}, map[string]bool{"gone.ts": true, "gone.py": true, "gone.rs": true}); err != nil {
+			t.Fatalf("expected nil for deleted files, got %v", err)
+		}
+	})
+
+	t.Run("prettier success and failure", func(t *testing.T) {
+		dir := t.TempDir()
+		binDir := t.TempDir()
+		t.Setenv("PATH", binDir)
+		writeFakeTool(t, binDir, "prettier", "exit 0")
+		if err := RunLanguageFormattersAndSyntax(context.Background(), dir, []string{"a.ts", "b.jsx"}, map[string]bool{}); err != nil {
+			t.Fatalf("expected prettier pass, got %v", err)
+		}
+		writeFakeTool(t, binDir, "prettier", "echo bad syntax >&2; exit 1")
+		if err := RunLanguageFormattersAndSyntax(context.Background(), dir, []string{"a.tsx"}, map[string]bool{}); err == nil || !strings.Contains(err.Error(), "prettier failed") {
+			t.Fatalf("expected prettier failure, got %v", err)
+		}
+	})
+
+	t.Run("node fallback success and failure", func(t *testing.T) {
+		dir := t.TempDir()
+		binDir := t.TempDir()
+		t.Setenv("PATH", binDir)
+		writeFakeTool(t, binDir, "node", "exit 0")
+		if err := RunLanguageFormattersAndSyntax(context.Background(), dir, []string{"a.js", "b.mjs", "c.jsx"}, map[string]bool{}); err != nil {
+			t.Fatalf("expected node --check pass, got %v", err)
+		}
+		writeFakeTool(t, binDir, "node", "echo syntax err >&2; exit 1")
+		if err := RunLanguageFormattersAndSyntax(context.Background(), dir, []string{"a.cjs"}, map[string]bool{}); err == nil || !strings.Contains(err.Error(), "node --check a.cjs failed") {
+			t.Fatalf("expected node --check failure, got %v", err)
+		}
+	})
+
+	t.Run("python ruff black and py_compile", func(t *testing.T) {
+		dir := t.TempDir()
+		binDir := t.TempDir()
+		t.Setenv("PATH", binDir)
+		writeFakeTool(t, binDir, "ruff", "exit 0")
+		writeFakeTool(t, binDir, "python3", "exit 0")
+		if err := RunLanguageFormattersAndSyntax(context.Background(), dir, []string{"app.py"}, map[string]bool{}); err != nil {
+			t.Fatalf("expected ruff+python3 pass, got %v", err)
+		}
+
+		writeFakeTool(t, binDir, "ruff", "exit 1")
+		if err := RunLanguageFormattersAndSyntax(context.Background(), dir, []string{"app.py"}, map[string]bool{}); err == nil || !strings.Contains(err.Error(), "ruff format failed") {
+			t.Fatalf("expected ruff failure, got %v", err)
+		}
+
+		// Remove ruff to exercise black fallback and python3 failure
+		_ = os.Remove(filepath.Join(binDir, "ruff"))
+		writeFakeTool(t, binDir, "black", "exit 0")
+		writeFakeTool(t, binDir, "python3", "exit 1")
+		if err := RunLanguageFormattersAndSyntax(context.Background(), dir, []string{"app.py"}, map[string]bool{}); err == nil || !strings.Contains(err.Error(), "python3 -m py_compile failed") {
+			t.Fatalf("expected py_compile failure, got %v", err)
+		}
+
+		writeFakeTool(t, binDir, "black", "exit 1")
+		if err := RunLanguageFormattersAndSyntax(context.Background(), dir, []string{"app.py"}, map[string]bool{}); err == nil || !strings.Contains(err.Error(), "black failed") {
+			t.Fatalf("expected black failure, got %v", err)
+		}
+	})
+
+	t.Run("rustfmt failure", func(t *testing.T) {
+		dir := t.TempDir()
+		binDir := t.TempDir()
+		t.Setenv("PATH", binDir)
+		writeFakeTool(t, binDir, "rustfmt", "exit 1")
+		if err := RunLanguageFormattersAndSyntax(context.Background(), dir, []string{"lib.rs"}, map[string]bool{}); err == nil || !strings.Contains(err.Error(), "rustfmt failed") {
+			t.Fatalf("expected rustfmt failure, got %v", err)
+		}
+	})
+}

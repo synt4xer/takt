@@ -312,3 +312,27 @@ func TestCleanWorktreeWithLockConcurrent(t *testing.T) {
 		}
 	}
 }
+
+func TestCloneOrCopyPath(t *testing.T) {
+	tmp := t.TempDir()
+	srcDir := filepath.Join(tmp, "src-dir")
+	if err := os.MkdirAll(filepath.Join(srcDir, "nested"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "nested", "data.txt"), []byte("hello cache"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	dstDir := filepath.Join(tmp, "dst-dir")
+	if err := cloneOrCopyPath(srcDir, dstDir); err != nil {
+		t.Fatalf("cloneOrCopyPath dir failed: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dstDir, "nested", "data.txt"))
+	if err != nil || string(got) != "hello cache" {
+		t.Fatalf("unexpected copied content: %q (err=%v)", string(got), err)
+	}
+
+	if err := cloneOrCopyPath(filepath.Join(tmp, "does-not-exist"), filepath.Join(tmp, "unused")); err == nil {
+		t.Fatal("expected error for missing source path")
+	}
+}

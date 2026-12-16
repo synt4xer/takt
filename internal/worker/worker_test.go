@@ -898,3 +898,54 @@ func TestBuildBwrapArgsPrecreatesMissingRunnerDirs(t *testing.T) {
 		t.Fatalf("expected .json file path %q not to be created as a directory, got err=%v", missingJSON, err)
 	}
 }
+
+func TestLoadUserRunnerSpecs_EdgeCases(t *testing.T) {
+	t.Run("missing env config file returns nil", func(t *testing.T) {
+		t.Setenv("TAKT_RUNNERS_CONFIG", filepath.Join(t.TempDir(), "missing.json"))
+		specs, err := LoadUserRunnerSpecs()
+		if err != nil || specs != nil {
+			t.Fatalf("expected (nil, nil), got (%v, %v)", specs, err)
+		}
+	})
+
+	t.Run("default home config path missing and present", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("TAKT_RUNNERS_CONFIG", "")
+		t.Setenv("HOME", home)
+
+		specs, err := LoadUserRunnerSpecs()
+		if err != nil || specs != nil {
+			t.Fatalf("expected (nil, nil) when default config missing, got (%v, %v)", specs, err)
+		}
+
+		cfgDir := filepath.Join(home, ".config", "takt")
+		if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cfgDir, "runners.json"), []byte(`{"custom":{"binary":"custom-bin"}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		specs, err = LoadUserRunnerSpecs()
+		if err != nil || specs["custom"].Binary != "custom-bin" {
+			t.Fatalf("expected custom spec from HOME, got (%v, %v)", specs, err)
+		}
+	})
+
+	t.Run("invalid json returns parse error", func(t *testing.T) {
+		badFile := filepath.Join(t.TempDir(), "bad.json")
+		if err := os.WriteFile(badFile, []byte(`{bad json`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TAKT_RUNNERS_CONFIG", badFile)
+		if _, err := LoadUserRunnerSpecs(); err == nil || !strings.Contains(err.Error(), "parse user runners config") {
+			t.Fatalf("expected parse error, got %v", err)
+		}
+	})
+
+	t.Run("directory path returns read error", func(t *testing.T) {
+		t.Setenv("TAKT_RUNNERS_CONFIG", t.TempDir())
+		if _, err := LoadUserRunnerSpecs(); err == nil || !strings.Contains(err.Error(), "read user runners config") {
+			t.Fatalf("expected read error, got %v", err)
+		}
+	})
+}

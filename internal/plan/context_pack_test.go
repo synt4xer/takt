@@ -96,3 +96,49 @@ func TestGoExprBaseName(t *testing.T) {
 		})
 	}
 }
+
+func TestResolveGoSymbolLineRange(t *testing.T) {
+	src := []byte(`package demo
+
+const Version = "1.0"
+
+type Box[T any] struct {
+	Val T
+}
+
+func TopFunc() {}
+
+func (b *Box[T]) Get() T {
+	return b.Val
+}
+`)
+
+	cases := []struct {
+		name   string
+		data   []byte
+		symbol string
+		wantOK bool
+		start  int
+		end    int
+	}{
+		{name: "const value spec", data: src, symbol: "Version", wantOK: true, start: 3, end: 3},
+		{name: "generic type spec", data: src, symbol: "Box", wantOK: true, start: 5, end: 7},
+		{name: "top-level func", data: src, symbol: "TopFunc", wantOK: true, start: 9, end: 9},
+		{name: "method by Receiver.Method", data: src, symbol: "Box.Get", wantOK: true, start: 11, end: 13},
+		{name: "method by bare name", data: src, symbol: "Get", wantOK: true, start: 11, end: 13},
+		{name: "missing symbol", data: src, symbol: "Missing", wantOK: false},
+		{name: "invalid go source", data: []byte("package ???"), symbol: "TopFunc", wantOK: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			start, end, ok := resolveGoSymbolLineRange(tc.data, tc.symbol)
+			if ok != tc.wantOK {
+				t.Fatalf("resolveGoSymbolLineRange(%q) ok = %v, want %v", tc.symbol, ok, tc.wantOK)
+			}
+			if ok && (start != tc.start || end != tc.end) {
+				t.Fatalf("resolveGoSymbolLineRange(%q) = (%d, %d), want (%d, %d)", tc.symbol, start, end, tc.start, tc.end)
+			}
+		})
+	}
+}
