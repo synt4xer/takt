@@ -156,3 +156,32 @@ func TestBuildAuditDiffContextCanceled(t *testing.T) {
 		t.Fatalf("expected empty diff on canceled context, got %q", got)
 	}
 }
+
+func TestDefaultRunAuditCommand(t *testing.T) {
+	wtDir := t.TempDir()
+	binDir := t.TempDir()
+	argsPath := filepath.Join(wtDir, "pi-args.txt")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + argsPath + "\necho 'AUDIT: PASS'\n"
+	if err := os.WriteFile(filepath.Join(binDir, "pi"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir)
+
+	out, err := DefaultRunAuditCommand(context.Background(), wtDir, "test-model", "audit prompt")
+	if err != nil {
+		t.Fatalf("DefaultRunAuditCommand failed: %v (out=%q)", err, out)
+	}
+	if !strings.Contains(out, "AUDIT: PASS") {
+		t.Fatalf("expected AUDIT: PASS output, got %q", out)
+	}
+	argsRaw, err := os.ReadFile(argsPath)
+	if err != nil {
+		t.Fatalf("read recorded args: %v", err)
+	}
+	argsText := string(argsRaw)
+	for _, want := range []string{"-p", "--no-session", "--no-tools", "--model", "test-model", "audit prompt"} {
+		if !strings.Contains(argsText, want) {
+			t.Fatalf("expected arg %q in pi invocation, got:\n%s", want, argsText)
+		}
+	}
+}

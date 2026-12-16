@@ -3,7 +3,6 @@ package verifier
 import (
 	"context"
 	"fmt"
-	"os"
 	"os/exec"
 	"strings"
 
@@ -13,14 +12,22 @@ import (
 // RunAuditCommand executes the cross-model audit CLI. Exposed as a var for testing.
 var RunAuditCommand = DefaultRunAuditCommand
 
-// DefaultRunAuditCommand invokes `pi` in read-only no-tools mode for diff auditing.
+// DefaultRunAuditCommand invokes `pi` in read-only no-tools mode via the worker registry.
 func DefaultRunAuditCommand(ctx context.Context, wtDir, model, prompt string) (string, error) {
-	cmd := exec.CommandContext(ctx, "pi", "-p", "--no-session", "--no-tools", "--model", model, prompt)
-	cmd.Dir = wtDir
-	cmd.Env = worker.SanitizeWorkerEnv(os.Environ(), nil, nil)
-	worker.ConfigureProcessGroup(cmd)
-	out, err := cmd.CombinedOutput()
-	return string(out), err
+	adapter, err := worker.NewRegistry().Get("pi")
+	if err != nil {
+		return "", err
+	}
+	res, runErr := adapter.Run(ctx, worker.RunRequest{
+		WorkDir:   wtDir,
+		Model:     model,
+		Prompt:    prompt,
+		AuditMode: true,
+	})
+	if res.AssistantText != "" {
+		return res.AssistantText, runErr
+	}
+	return res.RawOutput, runErr
 }
 
 // legacyAuditAdapter preserves the overridable RunAuditCommand hook while routing through the Registry.
