@@ -727,16 +727,17 @@ func TestPiAdapterUnifiedPathParity(t *testing.T) {
 
 	t.Run("sends SIGTERM before SIGKILL on timeout so worker can flush output", func(t *testing.T) {
 		writeFakePiScript(t, "#!/bin/sh\n"+
-			"trap 'echo \"{\\\"type\\\":\\\"message_update\\\",\\\"assistantMessageEvent\\\":{\\\"type\\\":\\\"text_delta\\\",\\\"delta\\\":\\\"flushed-on-sigterm\\\"}}\"; exit 0' TERM\n"+
+			"trap 'echo \"{\\\"type\\\":\\\"message_update\\\",\\\"assistantMessageEvent\\\":{\\\"type\\\":\\\"text_delta\\\",\\\"delta\\\":\\\"flushed-on-sigterm\\\"}}\"; kill $pid 2>/dev/null; exit 0' TERM\n"+
 			"echo '{\"type\":\"agent_start\"}'\n"+
 			"sleep 10 &\n"+
-			"wait\n")
+			"pid=$!\n"+
+			"wait $pid\n")
 
 		res, err := (&PiAdapter{}).Run(context.Background(), RunRequest{
 			TaskID:    "T12-term",
 			WorkDir:   t.TempDir(),
 			Prompt:    "go",
-			Timeout:   400 * time.Millisecond,
+			Timeout:   750 * time.Millisecond,
 			KillGrace: 2 * time.Second,
 		})
 		if err == nil || !strings.Contains(err.Error(), "timeout") {
