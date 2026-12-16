@@ -404,12 +404,15 @@ func RunDAG(
 	registry *worker.Registry,
 ) error {
 	fmt.Println("==> Running DAG scheduler")
+	dagCtx, cancelDAG := context.WithCancel(ctx)
+	defer cancelDAG()
+
 	var planMu sync.Mutex
 	var wtMu sync.Mutex
 	var cleanWg sync.WaitGroup
 	defer cleanWg.Wait()
 	prewarmer := newWorktreePrewarmer(repoRoot, p, cfg, &wtMu)
-	prewarmer.ctx = ctx
+	prewarmer.ctx = dagCtx
 	defer prewarmer.CleanupUnused(&cleanWg)
 	limiter := worker.NewRateLimiter(cfg.Concurrency)
 
@@ -429,6 +432,8 @@ func RunDAG(
 	doneCh := make(chan dagResult, len(p.Tasks))
 	running := make(map[int]bool)
 	checkedWaves := make(map[int]bool)
+	waveCheckCh := make(map[int]chan error)
+	waveCheckDone := make(map[int]bool)
 	waveChanged := make(map[int][]string)
 	var waveCheckWg sync.WaitGroup
 	waveErrCh := make(chan string, len(p.Tasks)+1)
@@ -460,7 +465,7 @@ func RunDAG(
 	critDepth, fanOut := ComputeDAGPriorityScores(schedTasks)
 
 	for {
-		if ctx.Err() == nil {
+		if dagCtx.Err() == nil {
 			planMu.Lock()
 			for i := range schedTasks {
 				schedTasks[i].Status = p.Tasks[i].Status
@@ -475,78 +480,104 @@ func RunDAG(
 				return !plan.OverlapsAnyTask(cand, selected)
 			})
 			var startIndices []int
+			waveCheckFailed := false
 			for _, idx := range ready {
-				if ctx.Err() != nil || len(running)+len(startIndices) >= cfg.Concurrency {
+				if dagCtx.Err() != nil || len(running)+len(startIndices) >= cfg.Concurrency {
+					break
+				}
+				candWave := schedTasks[idx].Wave
+				for w, ch := range waveCheckCh {
+					if w >= candWave || waveCheckDone[w] {
+						continue
+					}
+					select {
+					case wErr := <-ch:
+						waveCheckDone[w] = true
+						if wErr != nil {
+							waveCheckFailed = true
+							cancelDAG()
+						}
+					case <-dagCtx.Done():
+						waveCheckFailed = true
+					}
+					if waveCheckFailed {
+						break
+					}
+				}
+				if waveCheckFailed {
+					startIndices = nil
 					break
 				}
 				startIndices = append(startIndices, idx)
 			}
-			snapshots := markTasksInProgress(cfg.PlanPath, p, &planMu, startIndices)
-			for i, idx := range startIndices {
-				taskSnapshot := snapshots[i]
-				running[idx] = true
-				fmt.Printf("[START] %s (wave %d)\n", taskSnapshot.ID, taskSnapshot.Wave)
-				tracker.MarkStarted(taskSnapshot.ID, taskSnapshot.Wave)
-				go func(taskIdx int, snap plan.Task) {
-					taskStart := time.Now()
-					var phases telemetry.PhaseDurations
-					dir, setupSec, prepErr := prepareTaskWorktree(prewarmer, snap, tracker)
-					phases.WorktreeSetup += setupSec
-					if prepErr != nil {
+			if !waveCheckFailed && len(startIndices) > 0 {
+				snapshots := markTasksInProgress(cfg.PlanPath, p, &planMu, startIndices)
+				for i, idx := range startIndices {
+					taskSnapshot := snapshots[i]
+					running[idx] = true
+					fmt.Printf("[START] %s (wave %d)\n", taskSnapshot.ID, taskSnapshot.Wave)
+					tracker.MarkStarted(taskSnapshot.ID, taskSnapshot.Wave)
+					go func(taskIdx int, snap plan.Task) {
+						taskStart := time.Now()
+						var phases telemetry.PhaseDurations
+						dir, setupSec, prepErr := prepareTaskWorktree(prewarmer, snap, tracker)
+						phases.WorktreeSetup += setupSec
+						if prepErr != nil {
+							doneCh <- dagResult{
+								idx:         taskIdx,
+								updatedTask: snap,
+								phases:      phases,
+								duration:    time.Since(taskStart),
+								err:         fmt.Errorf("prepare worktree: %w", prepErr),
+							}
+							return
+						}
+						changed, updated, usage, execPhases, execErr := executeTaskWithRetriesPhases(
+							dagCtx,
+							repoRoot,
+							dir,
+							p,
+							snap,
+							cfg,
+							feedbackText,
+							&planMu,
+							cfg.PlanPath,
+							taskIdx,
+							limiter,
+							tracker,
+							registry,
+						)
+						phases.Add(execPhases)
+						var wtHead string
+						var commitErr error
+						if execErr == nil {
+							tracker.UpdatePhase(updated.ID, "integrate")
+							intStart := time.Now()
+							if err := plan.ValidateCommitMessage(updated.CommitMessage); err != nil {
+								commitErr = fmt.Errorf("invalid commit_message: %w", err)
+							} else {
+								wtHead, commitErr = vcs.CommitWorktree(repoRoot, dir, updated.ID, updated.CommitMessage, changed)
+							}
+							intSec := time.Since(intStart).Seconds()
+							phases.Integrate += intSec
+							tracker.RecordPhaseDuration(updated.ID, "integrate", intSec)
+						}
 						doneCh <- dagResult{
-							idx:         taskIdx,
-							updatedTask: snap,
-							phases:      phases,
-							duration:    time.Since(taskStart),
-							err:         fmt.Errorf("prepare worktree: %w", prepErr),
+							idx:          taskIdx,
+							wtDir:        dir,
+							wtHead:       wtHead,
+							commitErr:    commitErr,
+							changedFiles: changed,
+							updatedTask:  updated,
+							usage:        usage,
+							phases:       phases,
+							duration:     time.Since(taskStart),
+							err:          execErr,
 						}
-						return
-					}
-					changed, updated, usage, execPhases, execErr := executeTaskWithRetriesPhases(
-						ctx,
-						repoRoot,
-						dir,
-						p,
-						snap,
-						cfg,
-						feedbackText,
-						&planMu,
-						cfg.PlanPath,
-						taskIdx,
-						limiter,
-						tracker,
-						registry,
-					)
-					phases.Add(execPhases)
-					var wtHead string
-					var commitErr error
-					if execErr == nil {
-						tracker.UpdatePhase(updated.ID, "integrate")
-						intStart := time.Now()
-						if err := plan.ValidateCommitMessage(updated.CommitMessage); err != nil {
-							commitErr = fmt.Errorf("invalid commit_message: %w", err)
-						} else {
-							wtHead, commitErr = vcs.CommitWorktree(repoRoot, dir, updated.ID, updated.CommitMessage, changed)
-						}
-						intSec := time.Since(intStart).Seconds()
-						phases.Integrate += intSec
-						tracker.RecordPhaseDuration(updated.ID, "integrate", intSec)
-					}
-					doneCh <- dagResult{
-						idx:          taskIdx,
-						wtDir:        dir,
-						wtHead:       wtHead,
-						commitErr:    commitErr,
-						changedFiles: changed,
-						updatedTask:  updated,
-						usage:        usage,
-						phases:       phases,
-						duration:     time.Since(taskStart),
-						err:          execErr,
-					}
-				}(idx, taskSnapshot)
+					}(idx, taskSnapshot)
+				}
+				prewarmer.PrewarmCandidates(schedTasks, running, cfg.Concurrency)
 			}
-			prewarmer.PrewarmCandidates(schedTasks, running, cfg.Concurrency)
 		}
 
 		if len(running) == 0 {
@@ -664,15 +695,21 @@ func RunDAG(
 			waveNum := t.Wave
 			waveMarker := vcs.CurrentHead(repoRoot)
 			waveCheckWg.Add(1)
+			ch := make(chan error, 1)
+			waveCheckCh[waveNum] = ch
 			go func() {
 				defer waveCheckWg.Done()
-				if err := gate.RunWaveChecks(ctx, repoRoot, waveNum, p.WaveChecks, waveTasks, changedSnap); err != nil {
+				err := gate.RunWaveChecks(dagCtx, repoRoot, waveNum, p.WaveChecks, waveTasks, changedSnap)
+				if err != nil {
 					if waveMarker != "" {
 						waveErrCh <- fmt.Sprintf("%v (bisect marker HEAD=%s)", err, waveMarker)
 					} else {
 						waveErrCh <- err.Error()
 					}
+					cancelDAG()
 				}
+				ch <- err
+				close(ch)
 			}()
 		}
 	}

@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -392,5 +393,64 @@ func TestRunDAGPerTaskTimeoutOverride(t *testing.T) {
 				t.Fatalf("worker RunRequest.Timeout = %s, want %s", gotTimeout, tc.wantTimeout)
 			}
 		})
+	}
+}
+
+func TestRunDAGWaveChecksFailFastPreventsNextWave(t *testing.T) {
+	repo := initSchedulerTestGitRepo(t)
+	planPath := filepath.Join(repo, "PLAN.json")
+	p := &plan.Plan{
+		Runner:     "stub",
+		WaveChecks: []string{"false"},
+		Tasks: []plan.Task{
+			{ID: "T1", Title: "Stage 1 Task", Wave: 1, Status: plan.StatusTodo, CommitMessage: "feat: stage one", WritableFiles: []string{"w1.go"}, TargetedChecks: []string{"test -f w1.go"}},
+			{ID: "T2", Title: "Stage 2 Task", Wave: 2, Status: plan.StatusTodo, DependsOn: []string{"T1"}, CommitMessage: "feat: stage two", WritableFiles: []string{"w2.go"}, TargetedChecks: []string{"test -f w2.go"}},
+		},
+	}
+	if err := plan.SavePlan(planPath, p); err != nil {
+		t.Fatalf("SavePlan: %v", err)
+	}
+
+	var mu sync.Mutex
+	var called []string
+	reg := worker.NewRegistry()
+	reg.Register(&stubWorkerAdapter{
+		name: "stub",
+		fn: func(ctx context.Context, req worker.RunRequest) (worker.RunResult, error) {
+			mu.Lock()
+			called = append(called, req.TaskID)
+			mu.Unlock()
+			target := "w1.go"
+			if req.TaskID == "T2" {
+				target = "w2.go"
+			}
+			if err := os.WriteFile(filepath.Join(req.WorkDir, target), []byte("package main\n"), 0o644); err != nil {
+				return worker.RunResult{}, err
+			}
+			return worker.RunResult{}, nil
+		},
+	})
+
+	cfg := RunConfig{
+		PlanPath:    planPath,
+		ReviewPath:  filepath.Join(repo, ".agents", "REVIEW.md"),
+		Concurrency: 2,
+		Runner:      "stub",
+		Timeout:     10 * time.Second,
+	}
+	err := RunDAG(context.Background(), repo, cfg, p, "", map[string]telemetry.TaskExecStats{}, nil, "run-wave-failfast", reg)
+	if err == nil {
+		t.Fatal("expected RunDAG to fail when wave 1 wave_checks fails")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	for _, id := range called {
+		if id == "T2" {
+			t.Fatalf("expected wave 2 task T2 not to run after wave 1 wave_checks failed; called=%v", called)
+		}
+	}
+	if len(called) != 1 || called[0] != "T1" {
+		t.Fatalf("expected only T1 to run, got %v", called)
 	}
 }
