@@ -693,3 +693,26 @@ func TestResolveRunnerAndModelForAttemptAndConfigDefaults(t *testing.T) {
 		t.Fatalf("ApplyRepoConfigDefaults did not propagate fallback fields: %+v", defPlan)
 	}
 }
+
+func TestBuildWorkerPromptWorktreeAndWebSearchRules(t *testing.T) {
+	wt := t.TempDir()
+	prompt, err := BuildWorkerPrompt(Task{
+		ID:            "T11",
+		Title:         "Scoped edit",
+		Wave:          1,
+		WritableFiles: []string{"internal/plan/prompt.go"},
+		Requirements:  []string{"Update prompt rules"},
+	}, nil, wt, "")
+	if err != nil {
+		t.Fatalf("BuildWorkerPrompt error: %v", err)
+	}
+	if strings.Contains(prompt, "use MCP tools (batch_search, quick_outline, read_slices, apply_edits, run_checks)") {
+		t.Fatalf("prompt must not direct worktree workers to use host-root MCP apply_edits")
+	}
+	if !strings.Contains(prompt, "native worktree-scoped file tools") {
+		t.Fatalf("prompt missing native worktree-scoped file tools guidance:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, "Do NOT perform web searches or web fetches") {
+		t.Fatalf("prompt missing web search/fetch prohibition:\n%s", prompt)
+	}
+}
