@@ -58,15 +58,20 @@ func (m UsageMetrics) Summary() string {
 
 // RunRequest describes a single worker or verifier invocation.
 type RunRequest struct {
-	TaskID     string
-	WorkDir    string
-	Model      string
-	Thinking   string
-	Prompt     string
-	LogPath    string
-	Timeout    time.Duration
-	Sandbox    bool
-	OnProgress func(milestone string)
+	TaskID      string
+	WorkDir     string
+	Model       string
+	Thinking    string
+	Prompt      string
+	LogPath     string
+	Timeout     time.Duration
+	IdleTimeout time.Duration
+	Sandbox     bool
+	Env         []string
+	AuditMode   bool
+	Attempt     int
+	MaxAttempts int
+	OnProgress  func(milestone string)
 }
 
 // RunResult captures the output and telemetry of a worker invocation.
@@ -92,24 +97,29 @@ type Registry struct {
 
 // NewRegistry returns a Registry pre-populated with built-in adapters.
 func NewRegistry() *Registry {
+	return NewRegistryWithSpecs(nil)
+}
+
+// NewRegistryWithSpecs returns a Registry pre-populated with built-in adapters
+// plus custom RunnerSpec overrides/additions.
+func NewRegistryWithSpecs(custom map[string]RunnerSpec) *Registry {
 	r := &Registry{
 		adapters: make(map[string]WorkerAdapter),
 	}
 	r.Register(&PiAdapter{})
-	r.Register(&CommandAdapter{AdapterName: "claude", Binary: "claude", ArgsBuilder: func(req RunRequest) []string {
-		args := []string{"-p", req.Prompt}
-		if strings.TrimSpace(req.Model) != "" {
-			args = append([]string{"--model", req.Model}, args...)
+	for name, spec := range DefaultRunnerSpecs() {
+		r.Register(&CommandAdapter{AdapterName: name, Spec: spec})
+	}
+	for name, spec := range custom {
+		trimmed := strings.TrimSpace(name)
+		if trimmed == "" || strings.TrimSpace(spec.Binary) == "" {
+			continue
 		}
-		return args
-	}})
-	r.Register(&CommandAdapter{AdapterName: "codex", Binary: "codex", ArgsBuilder: func(req RunRequest) []string {
-		args := []string{"exec", req.Prompt}
-		if strings.TrimSpace(req.Model) != "" {
-			args = append([]string{"--model", req.Model}, args...)
+		if strings.EqualFold(trimmed, "pi") && strings.EqualFold(strings.TrimSpace(spec.Binary), "pi") && len(spec.Args) == 0 {
+			continue
 		}
-		return args
-	}})
+		r.Register(&CommandAdapter{AdapterName: trimmed, Spec: spec})
+	}
 	return r
 }
 
@@ -153,7 +163,8 @@ func (r *Registry) Names() []string {
 // PiAdapter executes the default `pi` CLI with JSONL stream telemetry.
 type PiAdapter struct{}
 
-func (p *PiAdapter) Name() string { return "pi" }
+func (p *PiAdapter) Name() string       { return "pi" }
+func (p *PiAdapter) BinaryName() string { return "pi" }
 
 func (p *PiAdapter) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 	start := time.Now()
@@ -256,14 +267,22 @@ func (p *PiAdapter) Run(ctx context.Context, req RunRequest) (RunResult, error) 
 	return res, nil
 }
 
-// CommandAdapter is a reusable WorkerAdapter for generic CLI agents (claude, codex, etc.).
+// CommandAdapter is a reusable WorkerAdapter for generic CLI agents (opencode, commandcode, kiro, kilo, cursor, claude, codex, or custom).
 type CommandAdapter struct {
 	AdapterName string
 	Binary      string
+	Spec        RunnerSpec
 	ArgsBuilder func(req RunRequest) []string
 }
 
 func (c *CommandAdapter) Name() string { return c.AdapterName }
+
+func (c *CommandAdapter) BinaryName() string {
+	if strings.TrimSpace(c.Spec.Binary) != "" {
+		return strings.TrimSpace(c.Spec.Binary)
+	}
+	return strings.TrimSpace(c.Binary)
+}
 
 func (c *CommandAdapter) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 	start := time.Now()
@@ -272,34 +291,329 @@ func (c *CommandAdapter) Run(ctx context.Context, req RunRequest) (RunResult, er
 		ctx, cancel = context.WithTimeout(ctx, req.Timeout)
 		defer cancel()
 	}
+	workerCtx, workerCancel := context.WithCancelCause(ctx)
+	defer workerCancel(nil)
+
+	binary := c.BinaryName()
+	if binary == "" {
+		return RunResult{Duration: time.Since(start)}, fmt.Errorf("runner %q has empty binary", c.AdapterName)
+	}
+
 	var args []string
+	var useStdin bool
 	if c.ArgsBuilder != nil {
 		args = c.ArgsBuilder(req)
 	} else {
-		args = []string{req.Prompt}
+		args, useStdin = c.Spec.BuildArgs(req, req.AuditMode)
 	}
-	bin, finalArgs := WrapSandboxCommand(req.Sandbox, req.WorkDir, c.Binary, args)
-	cmd := exec.CommandContext(ctx, bin, finalArgs...)
-	cmd.Dir = req.WorkDir
-	cmd.Env = SanitizeWorkerEnv(os.Environ(), nil, nil)
 
-	out, err := cmd.CombinedOutput()
+	cmd, sbErr := WrapSandboxCmd(workerCtx, req.WorkDir, req.Sandbox, binary, args...)
+	if sbErr != nil {
+		return RunResult{Duration: time.Since(start)}, sbErr
+	}
+	cmd.Dir = req.WorkDir
+	configureProcessGroup(cmd)
+
+	baseEnv := req.Env
+	if len(baseEnv) == 0 {
+		baseEnv = os.Environ()
+	}
+	sanitized := SanitizeWorkerEnv(baseEnv, nil, nil)
+	if len(c.Spec.EnvAllow) > 0 {
+		allowedSet := make(map[string]bool, len(c.Spec.EnvAllow))
+		for _, k := range c.Spec.EnvAllow {
+			if upper := strings.ToUpper(strings.TrimSpace(k)); upper != "" && !deniedWorkerEnvExact[upper] {
+				allowedSet[upper] = true
+			}
+		}
+		present := make(map[string]bool, len(sanitized))
+		for _, entry := range sanitized {
+			if eq := strings.IndexByte(entry, '='); eq > 0 {
+				present[strings.ToUpper(entry[:eq])] = true
+			}
+		}
+		for _, src := range [][]string{baseEnv, os.Environ()} {
+			for _, entry := range src {
+				eq := strings.IndexByte(entry, '=')
+				if eq <= 0 {
+					continue
+				}
+				upper := strings.ToUpper(entry[:eq])
+				if allowedSet[upper] && !present[upper] {
+					sanitized = append(sanitized, entry)
+					present[upper] = true
+				}
+			}
+		}
+	}
+	if len(c.Spec.Env) > 0 {
+		keys := make([]string, 0, len(c.Spec.Env))
+		for k := range c.Spec.Env {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			sanitized = append(sanitized, k+"="+c.Spec.Env[k])
+		}
+	}
+	cmd.Env = sanitized
+
+	if useStdin {
+		cmd.Stdin = strings.NewReader(req.Prompt)
+	}
+
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return RunResult{Duration: time.Since(start)}, fmt.Errorf("stdout pipe: %w", err)
+	}
+	stderrPipe, err := cmd.StderrPipe()
+	if err != nil {
+		return RunResult{Duration: time.Since(start)}, fmt.Errorf("stderr pipe: %w", err)
+	}
+
+	var logFile *os.File
 	if req.LogPath != "" {
 		_ = os.MkdirAll(filepath.Dir(req.LogPath), 0o755)
-		_ = os.WriteFile(req.LogPath, out, 0o644)
+		_ = RotateLogIfNeeded(req.LogPath, MaxTaskLogBytes)
+		if f, fErr := os.OpenFile(req.LogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); fErr == nil {
+			logFile = f
+			if req.Attempt > 0 && req.MaxAttempts > 0 {
+				_, _ = fmt.Fprintf(logFile, "=== Attempt %d/%d (runner=%s, model=%s, thinking=%s) ===\n", req.Attempt, req.MaxAttempts, c.AdapterName, req.Model, req.Thinking)
+			}
+			defer logFile.Close()
+		}
 	}
+
+	if err := cmd.Start(); err != nil {
+		return RunResult{Duration: time.Since(start)}, fmt.Errorf("start %s (%s): %w", c.AdapterName, binary, err)
+	}
+
+	activityCh := make(chan struct{}, 1)
+	doneCh := make(chan struct{})
+	if req.IdleTimeout > 0 {
+		go func() {
+			timer := time.NewTimer(req.IdleTimeout)
+			defer timer.Stop()
+			for {
+				select {
+				case <-doneCh:
+					return
+				case <-ctx.Done():
+					return
+				case <-activityCh:
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					timer.Reset(req.IdleTimeout)
+				case <-timer.C:
+					workerCancel(fmt.Errorf("worker idle timeout after %s with no output", req.IdleTimeout))
+					return
+				}
+			}
+		}()
+	}
+
+	type streamLine struct {
+		text     string
+		isStderr bool
+	}
+	lineCh := make(chan streamLine, 64)
+	var pipeWG sync.WaitGroup
+	scanPipe := func(r io.Reader, isStderr bool) {
+		defer pipeWG.Done()
+		sc := bufio.NewScanner(r)
+		sc.Buffer(make([]byte, 64*1024), 8*1024*1024)
+		for sc.Scan() {
+			lineCh <- streamLine{text: sc.Text(), isStderr: isStderr}
+		}
+	}
+	pipeWG.Add(2)
+	go scanPipe(stdoutPipe, false)
+	go scanPipe(stderrPipe, true)
+	go func() {
+		pipeWG.Wait()
+		close(lineCh)
+	}()
+
+	var (
+		rawBuf       strings.Builder
+		assistantBuf strings.Builder
+		totalUsage   UsageMetrics
+		loopDet      ToolLoopDetector
+		scopeReq     string
+		lastModelErr string
+		outFormat    = strings.ToLower(strings.TrimSpace(c.Spec.OutputFormat))
+	)
+
+	for sl := range lineCh {
+		select {
+		case activityCh <- struct{}{}:
+		default:
+		}
+		if logFile != nil {
+			if sl.isStderr {
+				_, _ = logFile.WriteString("[stderr] " + sl.text + "\n")
+			} else {
+				_, _ = logFile.WriteString(sl.text + "\n")
+			}
+		}
+		if rawBuf.Len() > 0 {
+			rawBuf.WriteByte('\n')
+		}
+		rawBuf.WriteString(sl.text)
+
+		if outFormat == OutputFormatPiJSONL && !sl.isStderr {
+			reqFile, loopErr, milestone, modelErr, ok := processPiLine(req.TaskID, []byte(sl.text), &loopDet, &totalUsage)
+			if reqFile != "" {
+				scopeReq = reqFile
+				workerCancel(fmt.Errorf("%w: %s", ErrScopeExpansion, reqFile))
+				continue
+			}
+			if loopErr != nil {
+				workerCancel(loopErr)
+				continue
+			}
+			if modelErr != "" {
+				lastModelErr = modelErr
+			}
+			if ok && req.OnProgress != nil {
+				req.OnProgress(milestone)
+			}
+			continue
+		}
+
+		if outFormat == OutputFormatJSONLines && !sl.isStderr {
+			if parsedText, milestone, modelErr := parseGenericJSONLine([]byte(sl.text), &totalUsage); parsedText != "" || milestone != "" || modelErr != "" {
+				if modelErr != "" {
+					lastModelErr = modelErr
+				}
+				if parsedText != "" {
+					if assistantBuf.Len() > 0 {
+						assistantBuf.WriteByte('\n')
+					}
+					assistantBuf.WriteString(parsedText)
+					if reqFile := ExtractNeedFileRequest([]byte(parsedText)); reqFile != "" {
+						scopeReq = reqFile
+						workerCancel(fmt.Errorf("%w: %s", ErrScopeExpansion, reqFile))
+						continue
+					}
+				}
+				if milestone != "" && req.OnProgress != nil {
+					req.OnProgress(milestone)
+				}
+				continue
+			}
+		}
+
+		if reqFile := ExtractNeedFileRequest([]byte(sl.text)); reqFile != "" {
+			scopeReq = reqFile
+			workerCancel(fmt.Errorf("%w: %s", ErrScopeExpansion, reqFile))
+			continue
+		}
+		if !sl.isStderr {
+			if assistantBuf.Len() > 0 {
+				assistantBuf.WriteByte('\n')
+			}
+			assistantBuf.WriteString(sl.text)
+		}
+		if req.OnProgress != nil {
+			trimmed := strings.TrimSpace(sl.text)
+			if trimmed != "" {
+				if len(trimmed) > 100 {
+					trimmed = trimmed[:100] + "..."
+				}
+				req.OnProgress(trimmed)
+			}
+		}
+	}
+
+	close(doneCh)
+	waitErr := cmd.Wait()
+
 	res := RunResult{
-		RawOutput:     string(out),
-		AssistantText: string(out),
+		RawOutput:     rawBuf.String(),
+		AssistantText: assistantBuf.String(),
+		Usage:         totalUsage,
 		Duration:      time.Since(start),
 	}
-	if err != nil {
+	if res.AssistantText == "" {
+		res.AssistantText = res.RawOutput
+	}
+
+	if scopeReq != "" {
+		return res, fmt.Errorf("%w: %s", ErrScopeExpansion, scopeReq)
+	}
+	if cause := context.Cause(workerCtx); cause != nil && !errors.Is(cause, context.Canceled) && !errors.Is(cause, context.DeadlineExceeded) {
+		return res, cause
+	}
+	if waitErr != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return res, fmt.Errorf("%s timed out after %s: %w", c.AdapterName, req.Timeout, ctx.Err())
 		}
-		return res, fmt.Errorf("%s exited with error: %w", c.AdapterName, err)
+		if lastModelErr != "" {
+			return res, fmt.Errorf("%s failed: %s", c.AdapterName, lastModelErr)
+		}
+		return res, fmt.Errorf("%s exited with error: %w", c.AdapterName, waitErr)
+	}
+	if lastModelErr != "" {
+		return res, fmt.Errorf("%s model error: %s", c.AdapterName, lastModelErr)
 	}
 	return res, nil
+}
+
+func parseGenericJSONLine(line []byte, usage *UsageMetrics) (text, milestone, modelErr string) {
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return "", "", ""
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		return "", "", ""
+	}
+	if errVal, ok := obj["error"]; ok && errVal != nil {
+		switch v := errVal.(type) {
+		case string:
+			if strings.TrimSpace(v) != "" {
+				modelErr = strings.TrimSpace(v)
+			}
+		case map[string]any:
+			if msg, ok := v["message"].(string); ok && strings.TrimSpace(msg) != "" {
+				modelErr = strings.TrimSpace(msg)
+			}
+		}
+	}
+	if usage != nil {
+		if u, ok := obj["usage"].(map[string]any); ok {
+			usage.Input += int64FromAny(u["input_tokens"]) + int64FromAny(u["input"])
+			usage.Output += int64FromAny(u["output_tokens"]) + int64FromAny(u["output"])
+			usage.CacheRead += int64FromAny(u["cache_read_input_tokens"]) + int64FromAny(u["cacheRead"])
+			usage.CacheWrite += int64FromAny(u["cache_creation_input_tokens"]) + int64FromAny(u["cacheWrite"])
+		}
+	}
+	for _, k := range []string{"text", "content", "result", "delta"} {
+		if s, ok := obj[k].(string); ok && strings.TrimSpace(s) != "" {
+			text = s
+			break
+		}
+	}
+	if typ, ok := obj["type"].(string); ok && typ != "" {
+		if tool, ok := obj["tool"].(string); ok && tool != "" {
+			milestone = "tool " + tool
+		} else if name, ok := obj["name"].(string); ok && name != "" {
+			milestone = typ + " " + name
+		}
+	}
+	return text, milestone, modelErr
+}
+
+func int64FromAny(v any) int64 {
+	if f, ok := v.(float64); ok {
+		return int64(f)
+	}
+	return 0
 }
 
 var allowedWorkerEnvExact = map[string]bool{

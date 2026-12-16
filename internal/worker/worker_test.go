@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -317,5 +318,157 @@ func TestProcessPiLineSinglePassParity(t *testing.T) {
 		if i == 2 && (loopErr == nil || !strings.Contains(loopErr.Error(), "loop detected")) {
 			t.Fatalf("expected loop detected on 3rd failure, got %v", loopErr)
 		}
+	}
+}
+
+func TestDefaultRunnerSpecsAndBuildArgs(t *testing.T) {
+	specs := DefaultRunnerSpecs()
+	for _, name := range []string{"opencode", "commandcode", "kiro", "kilo", "kilocode", "cursor", "claude", "codex"} {
+		spec, ok := specs[name]
+		if !ok {
+			t.Fatalf("expected built-in runner spec %q", name)
+		}
+		if strings.TrimSpace(spec.Binary) == "" {
+			t.Fatalf("expected non-empty binary for %q", name)
+		}
+	}
+
+	args, useStdin := specs["opencode"].BuildArgs(RunRequest{Prompt: "fix bug", Model: "openai/gpt-4o"}, false)
+	if useStdin {
+		t.Fatalf("expected arg prompt mode for opencode")
+	}
+	want := []string{"run", "--auto", "--model", "openai/gpt-4o", "fix bug"}
+	if strings.Join(args, "|") != strings.Join(want, "|") {
+		t.Fatalf("unexpected opencode args: got %v want %v", args, want)
+	}
+
+	argsNoModel, _ := specs["opencode"].BuildArgs(RunRequest{Prompt: "fix bug"}, false)
+	wantNoModel := []string{"run", "--auto", "fix bug"}
+	if strings.Join(argsNoModel, "|") != strings.Join(wantNoModel, "|") {
+		t.Fatalf("unexpected opencode args without model: got %v want %v", argsNoModel, wantNoModel)
+	}
+
+	cmdArgs, _ := specs["commandcode"].BuildArgs(RunRequest{Prompt: "lint", Model: "gpt-5"}, false)
+	wantCmd := []string{"-p", "lint", "--skip-onboarding", "--verbose", "--model", "gpt-5"}
+	if strings.Join(cmdArgs, "|") != strings.Join(wantCmd, "|") {
+		t.Fatalf("unexpected commandcode args: got %v want %v", cmdArgs, wantCmd)
+	}
+
+	stdinSpec := RunnerSpec{
+		Binary:       "custom-agent",
+		Args:         []string{"exec"},
+		ModelArgs:    []string{"-m", "{{model}}"},
+		ThinkingArgs: []string{"-t", "{{thinking}}"},
+		PromptMode:   PromptModeStdin,
+	}
+	sArgs, sUseStdin := stdinSpec.BuildArgs(RunRequest{Prompt: "hello", Model: "m1", Thinking: "high"}, false)
+	if !sUseStdin {
+		t.Fatalf("expected stdin prompt mode")
+	}
+	wantS := []string{"exec", "-m", "m1", "-t", "high"}
+	if strings.Join(sArgs, "|") != strings.Join(wantS, "|") {
+		t.Fatalf("unexpected stdin spec args: got %v want %v", sArgs, wantS)
+	}
+}
+
+func TestCommandAdapterStreamingStdinAndIdleTimeout(t *testing.T) {
+	tmp := t.TempDir()
+	script := filepath.Join(tmp, "mock-agent.sh")
+	body := `#!/bin/sh
+set -eu
+prompt=$(cat)
+echo "{\"type\":\"tool\",\"tool\":\"read\",\"text\":\"reading\"}"
+echo "{\"type\":\"message\",\"text\":\"prompt=${prompt} key=${CUSTOM_AGENT_KEY:-none} static=${STATIC_FLAG:-none}\",\"usage\":{\"input_tokens\":42,\"output_tokens\":8}}"
+echo "stderr progress" >&2
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	adapter := &CommandAdapter{
+		AdapterName: "custom-json",
+		Spec: RunnerSpec{
+			Binary:       script,
+			PromptMode:   PromptModeStdin,
+			OutputFormat: OutputFormatJSONLines,
+			EnvAllow:     []string{"CUSTOM_AGENT_KEY"},
+			Env:          map[string]string{"STATIC_FLAG": "enabled"},
+		},
+	}
+
+	logPath := filepath.Join(tmp, "logs", "T1.log")
+	var milestones []string
+	res, err := adapter.Run(context.Background(), RunRequest{
+		TaskID:      "T1",
+		WorkDir:     tmp,
+		Prompt:      "implement feature",
+		LogPath:     logPath,
+		Attempt:     1,
+		MaxAttempts: 3,
+		Env:         []string{"CUSTOM_AGENT_KEY=secret123", "PATH=" + os.Getenv("PATH")},
+		OnProgress: func(m string) {
+			milestones = append(milestones, m)
+		},
+	})
+	if err != nil {
+		t.Fatalf("CommandAdapter.Run failed: %v", err)
+	}
+	if !strings.Contains(res.AssistantText, "prompt=implement feature key=secret123 static=enabled") {
+		t.Fatalf("unexpected AssistantText: %q", res.AssistantText)
+	}
+	if res.Usage.Input != 42 || res.Usage.Output != 8 {
+		t.Fatalf("unexpected Usage: %+v", res.Usage)
+	}
+	if len(milestones) == 0 {
+		t.Fatalf("expected streaming milestones, got none")
+	}
+	logData, err := os.ReadFile(logPath)
+	if err != nil || !strings.Contains(string(logData), "=== Attempt 1/3 (runner=custom-json") || !strings.Contains(string(logData), "[stderr] stderr progress") {
+		t.Fatalf("unexpected log file content: %q err=%v", string(logData), err)
+	}
+
+	// Verify NEED_FILE triggers ErrScopeExpansion
+	needScript := filepath.Join(tmp, "need-agent.sh")
+	if err := os.WriteFile(needScript, []byte("#!/bin/sh\necho 'NEED_FILE: internal/missing.go — need types'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	needAdapter := &CommandAdapter{AdapterName: "need", Spec: RunnerSpec{Binary: needScript}}
+	_, needErr := needAdapter.Run(context.Background(), RunRequest{WorkDir: tmp, Prompt: "go"})
+	if !errors.Is(needErr, ErrScopeExpansion) {
+		t.Fatalf("expected ErrScopeExpansion, got %v", needErr)
+	}
+
+	// Verify IdleTimeout triggers on stalled non-pi runner
+	stallScript := filepath.Join(tmp, "stall-agent.sh")
+	if err := os.WriteFile(stallScript, []byte("#!/bin/sh\nsleep 2\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stallAdapter := &CommandAdapter{AdapterName: "stall", Spec: RunnerSpec{Binary: stallScript}}
+	_, stallErr := stallAdapter.Run(context.Background(), RunRequest{WorkDir: tmp, Prompt: "go", IdleTimeout: 120 * time.Millisecond})
+	if stallErr == nil || !strings.Contains(stallErr.Error(), "idle timeout") {
+		t.Fatalf("expected idle timeout error, got %v", stallErr)
+	}
+}
+
+func TestNewRegistryWithSpecsAndUserConfig(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "runners.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"my-cli":{"binary":"my-cli-bin","args":["run","{{prompt}}"]}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TAKT_RUNNERS_CONFIG", cfgPath)
+
+	userSpecs, err := LoadUserRunnerSpecs()
+	if err != nil {
+		t.Fatalf("LoadUserRunnerSpecs failed: %v", err)
+	}
+	reg := NewRegistryWithSpecs(userSpecs)
+	adapter, err := reg.Get("my-cli")
+	if err != nil {
+		t.Fatalf("expected my-cli in registry: %v", err)
+	}
+	bp, ok := adapter.(BinaryProvider)
+	if !ok || bp.BinaryName() != "my-cli-bin" {
+		t.Fatalf("expected BinaryName my-cli-bin, got %v", adapter)
 	}
 }
