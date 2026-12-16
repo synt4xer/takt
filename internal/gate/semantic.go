@@ -100,7 +100,7 @@ func RunDeterministicGateWithRunner(ctx context.Context, wtDir string, t plan.Ta
 		return nil, err
 	}
 
-	if err := runTargetedChecks(ctx, wtDir, t); err != nil {
+	if err := RunTargetedChecks(ctx, wtDir, t); err != nil {
 		return nil, err
 	}
 
@@ -153,6 +153,11 @@ func runChecksConcurrent(ctx context.Context, checks []string, runOne func(conte
 	}
 	wg.Wait()
 	return firstErr
+}
+
+// RunTargetedChecks executes a task's targeted checks concurrently and cancels on first failure.
+func RunTargetedChecks(ctx context.Context, wtDir string, t plan.Task) error {
+	return runTargetedChecks(ctx, wtDir, t)
 }
 
 func runTargetedChecks(ctx context.Context, wtDir string, t plan.Task) error {

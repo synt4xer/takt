@@ -370,11 +370,46 @@ func CommitWorktree(repoRoot, wtDir, taskID, commitMsg string, changedFiles []st
 // MergeWorktree fast-forwards or cherry-picks wtHead from wt/<taskID> into repoRoot,
 // returning the short commit hash on the integrated HEAD.
 func MergeWorktree(repoRoot, taskID, wtHead string) (string, error) {
+	return MergeWorktreeWithResolver(repoRoot, taskID, wtHead, nil)
+}
+
+// MergeWorktreeWithResolver fast-forwards or cherry-picks wtHead from wt/<taskID> into repoRoot.
+// When cherry-pick hits merge conflicts and resolver is non-nil, it invokes resolver(conflictFiles),
+// verifies no conflict markers remain, stages the resolved files, and finishes cherry-pick.
+func MergeWorktreeWithResolver(repoRoot, taskID, wtHead string, resolver func(conflictFiles []string) error) (string, error) {
 	branch := "wt/" + taskID
 	if err := GitRun(repoRoot, "merge", "--ff-only", branch); err != nil {
 		if cpErr := GitRun(repoRoot, "cherry-pick", wtHead); cpErr != nil {
-			_ = GitRun(repoRoot, "cherry-pick", "--abort")
-			return "", fmt.Errorf("merge --ff-only failed (%v) and cherry-pick failed: %w", err, cpErr)
+			conflictFiles := listConflictedFiles(repoRoot)
+			if len(conflictFiles) == 0 || resolver == nil {
+				_ = GitRun(repoRoot, "cherry-pick", "--abort")
+				return "", fmt.Errorf("merge --ff-only failed (%v) and cherry-pick failed: %w", err, cpErr)
+			}
+			if resErr := resolver(conflictFiles); resErr != nil {
+				_ = GitRun(repoRoot, "cherry-pick", "--abort")
+				return "", fmt.Errorf("semantic conflict resolution failed: %w", resErr)
+			}
+			for _, cf := range conflictFiles {
+				if hasConflictMarkers(filepath.Join(repoRoot, filepath.FromSlash(cf))) {
+					_ = GitRun(repoRoot, "cherry-pick", "--abort")
+					return "", fmt.Errorf("conflict markers remain in %s after resolution", cf)
+				}
+			}
+			addArgs := append([]string{"add", "--"}, conflictFiles...)
+			if addErr := GitRun(repoRoot, addArgs...); addErr != nil {
+				_ = GitRun(repoRoot, "cherry-pick", "--abort")
+				return "", fmt.Errorf("stage resolved conflicts: %w", addErr)
+			}
+			if rem := listConflictedFiles(repoRoot); len(rem) > 0 {
+				_ = GitRun(repoRoot, "cherry-pick", "--abort")
+				return "", fmt.Errorf("unresolved files remain: %s", strings.Join(rem, ", "))
+			}
+			contCmd := exec.Command("git", "-C", repoRoot, "cherry-pick", "--continue", "--no-edit")
+			contCmd.Env = append(os.Environ(), "GIT_EDITOR=true")
+			if contOut, contErr := contCmd.CombinedOutput(); contErr != nil {
+				_ = GitRun(repoRoot, "cherry-pick", "--abort")
+				return "", fmt.Errorf("cherry-pick --continue failed: %w (%s)", contErr, strings.TrimSpace(string(contOut)))
+			}
 		}
 	}
 
@@ -383,6 +418,33 @@ func MergeWorktree(repoRoot, taskID, wtHead string) (string, error) {
 		return "", fmt.Errorf("rev-parse integrated HEAD: %w", err)
 	}
 	return strings.TrimSpace(shortHash), nil
+}
+
+func listConflictedFiles(repoRoot string) []string {
+	out, err := GitOutput(repoRoot, "diff", "--name-only", "--diff-filter=U")
+	if err != nil {
+		return nil
+	}
+	var files []string
+	for _, line := range strings.Split(out, "\n") {
+		if trimmed := NormalizeRelPath(line); trimmed != "" {
+			files = append(files, trimmed)
+		}
+	}
+	return files
+}
+
+func hasConflictMarkers(absPath string) bool {
+	data, err := os.ReadFile(absPath)
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, "<<<<<<<") || strings.HasPrefix(line, "=======") || strings.HasPrefix(line, ">>>>>>>") {
+			return true
+		}
+	}
+	return false
 }
 
 // IntegrateWorktree commits task changes in wtDir, merges them into repoRoot, and cleans up the worktree.

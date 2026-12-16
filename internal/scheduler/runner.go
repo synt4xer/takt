@@ -477,7 +477,10 @@ func RunDAG(
 		if res.commitErr != nil {
 			intErr = res.commitErr
 		} else {
-			hash, intErr = vcs.MergeWorktree(repoRoot, t.ID, res.wtHead)
+			hash, intErr = vcs.MergeWorktreeWithResolver(repoRoot, t.ID, res.wtHead, func(conflictFiles []string) error {
+				fmt.Printf("[%s] merge conflict in %s; invoking semantic conflict resolver\n", t.ID, strings.Join(conflictFiles, ", "))
+				return ResolveMergeConflicts(ctx, repoRoot, p, t, cfg, registry, conflictFiles)
+			})
 		}
 		if intErr != nil {
 			planMu.Lock()
