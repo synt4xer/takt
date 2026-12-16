@@ -1,8 +1,10 @@
 package worker
 
 import (
+	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -423,5 +425,35 @@ func TestBuiltinStructuredPresetsParseAndAuditArgs(t *testing.T) {
 				t.Fatalf("preset %q audit prompt occurrences = %d, want 1", tc.name, promptCount)
 			}
 		})
+	}
+}
+
+func TestPiAdapterBinaryNameAndConfigureProcessGroup(t *testing.T) {
+	a := &PiAdapter{}
+	if got := a.BinaryName(); got != "pi" {
+		t.Fatalf("PiAdapter.BinaryName() = %q, want %q", got, "pi")
+	}
+
+	cmd := exec.Command("sh", "-c", "sleep 10")
+	ConfigureProcessGroup(cmd)
+	if cmd.SysProcAttr == nil || !cmd.SysProcAttr.Setpgid {
+		t.Fatalf("expected Setpgid=true, got %+v", cmd.SysProcAttr)
+	}
+	if cmd.WaitDelay != 2*time.Second {
+		t.Fatalf("expected WaitDelay=2s, got %v", cmd.WaitDelay)
+	}
+	if cmd.Cancel == nil {
+		t.Fatal("expected non-nil Cancel func")
+	}
+	if err := cmd.Cancel(); err != nil {
+		t.Fatalf("Cancel() with nil Process should return nil, got %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	bgCmd := exec.CommandContext(ctx, "sh", "-c", "sleep 10")
+	ConfigureProcessGroup(bgCmd)
+	if err := bgCmd.Run(); err == nil {
+		t.Fatal("expected canceled process group command to return error")
 	}
 }

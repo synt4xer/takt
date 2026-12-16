@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"go/ast"
 	"os"
 	"path/filepath"
 	"strings"
@@ -69,5 +70,29 @@ func TestPackTaskContextDiscoveryBudgetAndCache(t *testing.T) {
 	}
 	if !strings.Contains(prompt, "## Prefetched Neighborhood Context") || !strings.Contains(prompt, "pkg/types/model.go") {
 		t.Fatalf("expected Prefetched Neighborhood Context in prompt, got:\n%s", prompt)
+	}
+}
+
+func TestGoExprBaseName(t *testing.T) {
+	ident := &ast.Ident{Name: "Box"}
+	cases := []struct {
+		name string
+		expr ast.Expr
+		want string
+	}{
+		{name: "ident", expr: ident, want: "Box"},
+		{name: "pointer", expr: &ast.StarExpr{X: ident}, want: "Box"},
+		{name: "single type arg", expr: &ast.IndexExpr{X: ident, Index: &ast.Ident{Name: "T"}}, want: "Box"},
+		{name: "multi type args", expr: &ast.IndexListExpr{X: ident, Indices: []ast.Expr{&ast.Ident{Name: "K"}, &ast.Ident{Name: "V"}}}, want: "Box"},
+		{name: "unsupported selector", expr: &ast.SelectorExpr{X: ident, Sel: &ast.Ident{Name: "Sub"}}, want: ""},
+		{name: "nil expr", expr: nil, want: ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := goExprBaseName(tc.expr); got != tc.want {
+				t.Fatalf("goExprBaseName() = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

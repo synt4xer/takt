@@ -135,3 +135,46 @@ func TestRunLanguageFormattersGracefulSkipAndFakeTool(t *testing.T) {
 		t.Fatalf("expected rustfmt marker file to be created: %v", err)
 	}
 }
+
+func TestResolveTool(t *testing.T) {
+	wtDir := t.TempDir()
+	binDir := t.TempDir()
+
+	localBinDir := filepath.Join(wtDir, "node_modules", ".bin")
+	if err := os.MkdirAll(localBinDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	localTool := filepath.Join(localBinDir, "eslint")
+	if err := os.WriteFile(localTool, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(localBinDir, "dir-only"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	pathTool := filepath.Join(binDir, "prettier")
+	if err := os.WriteFile(pathTool, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir)
+
+	cases := []struct {
+		name string
+		tool string
+		want string
+	}{
+		{name: "local node_modules binary", tool: "eslint", want: localTool},
+		{name: "local directory ignored when not in PATH", tool: "dir-only", want: ""},
+		{name: "fallback to PATH", tool: "prettier", want: pathTool},
+		{name: "missing tool", tool: "nonexistent-tool-xyz", want: ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := resolveTool(wtDir, tc.tool)
+			if got != tc.want {
+				t.Fatalf("resolveTool(%q) = %q, want %q", tc.tool, got, tc.want)
+			}
+		})
+	}
+}
