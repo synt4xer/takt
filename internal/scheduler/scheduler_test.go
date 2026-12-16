@@ -1,11 +1,18 @@
 package scheduler
 
 import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/synt4xer/takt/internal/plan"
+	"github.com/synt4xer/takt/internal/ui"
+	"github.com/synt4xer/takt/internal/worker"
 )
 
 func TestSelectReadyDAGTasks(t *testing.T) {
@@ -100,5 +107,100 @@ func TestMarkTasksInProgressBatchesSave(t *testing.T) {
 	}
 	if empty := markTasksInProgress(planPath, p, &mu, nil); len(empty) != 0 {
 		t.Fatalf("expected empty snapshots for empty indices, got %d", len(empty))
+	}
+}
+
+type stubWorkerAdapter struct {
+	name string
+	fn   func(ctx context.Context, req worker.RunRequest) (worker.RunResult, error)
+}
+
+func (s *stubWorkerAdapter) Name() string       { return s.name }
+func (s *stubWorkerAdapter) BinaryName() string { return s.name }
+func (s *stubWorkerAdapter) Run(ctx context.Context, req worker.RunRequest) (worker.RunResult, error) {
+	return s.fn(ctx, req)
+}
+
+func TestExecuteTaskWithRetriesEscalationAndFailFast(t *testing.T) {
+	// Test 1: fail-fast on non-retryable error when no fallback runner exists
+	tmp := t.TempDir()
+	planPath := filepath.Join(tmp, "PLAN.json")
+	reg := worker.NewRegistry()
+	calls := 0
+	reg.Register(&stubWorkerAdapter{
+		name: "primary",
+		fn: func(ctx context.Context, req worker.RunRequest) (worker.RunResult, error) {
+			calls++
+			return worker.RunResult{RawOutput: "401 Unauthorized"}, errors.New("exit status 1")
+		},
+	})
+	p := &plan.Plan{
+		Model:  "m1",
+		Runner: "primary",
+		Tasks: []plan.Task{
+			{ID: "T1", Title: "Fail fast", WritableFiles: []string{"a.txt"}, Requirements: []string{"r"}, AcceptanceCriteria: []string{"a"}, TargetedChecks: []string{"true"}},
+		},
+	}
+	var mu sync.Mutex
+	tracker := ui.NewStatusTracker(filepath.Join(tmp, "status.json"), "feat/test", []ui.TaskInit{{ID: "T1"}}, plan.MaxAttempts)
+	_, updated, _, err := ExecuteTaskWithRetries(context.Background(), tmp, tmp, p, p.Tasks[0], RunConfig{Runner: "primary"}, "", &mu, planPath, 0, nil, tracker, reg)
+	if err == nil || !strings.Contains(err.Error(), "non-retryable") {
+		t.Fatalf("expected non-retryable error, got %v", err)
+	}
+	if calls != 1 || updated.Attempts != 1 {
+		t.Fatalf("expected fast-fail after 1 attempt, got calls=%d attempts=%d", calls, updated.Attempts)
+	}
+
+	// Test 2: escalate from primary to fallback runner and include previous error in retry handoff
+	repo2 := t.TempDir()
+	wt2 := t.TempDir()
+	planPath2 := filepath.Join(repo2, "PLAN.json")
+	if err := exec.Command("git", "-C", wt2, "init").Run(); err != nil {
+		t.Fatalf("git init: %v", err)
+	}
+	var prompts []string
+	var models []string
+	reg2 := worker.NewRegistry()
+	reg2.Register(&stubWorkerAdapter{
+		name: "primary",
+		fn: func(ctx context.Context, req worker.RunRequest) (worker.RunResult, error) {
+			prompts = append(prompts, req.Prompt)
+			models = append(models, req.Model)
+			return worker.RunResult{RawOutput: "compile failed: undefined foo"}, errors.New("exit status 1")
+		},
+	})
+	reg2.Register(&stubWorkerAdapter{
+		name: "fallback",
+		fn: func(ctx context.Context, req worker.RunRequest) (worker.RunResult, error) {
+			prompts = append(prompts, req.Prompt)
+			models = append(models, req.Model)
+			if err := os.WriteFile(filepath.Join(req.WorkDir, "a.txt"), []byte("ok\n"), 0o644); err != nil {
+				return worker.RunResult{}, err
+			}
+			return worker.RunResult{RawOutput: "done"}, nil
+		},
+	})
+	p2 := &plan.Plan{
+		Model:          "m-fast",
+		Runner:         "primary",
+		FallbackRunner: "fallback",
+		FallbackModel:  "m-strong",
+		Tasks: []plan.Task{
+			{ID: "T2", Title: "Escalate", WritableFiles: []string{"a.txt"}, Requirements: []string{"r"}, AcceptanceCriteria: []string{"a"}, TargetedChecks: []string{"test -f a.txt"}},
+		},
+	}
+	tracker2 := ui.NewStatusTracker(filepath.Join(repo2, "status.json"), "feat/test", []ui.TaskInit{{ID: "T2"}}, plan.MaxAttempts)
+	changed, updated2, _, err2 := ExecuteTaskWithRetries(context.Background(), repo2, wt2, p2, p2.Tasks[0], RunConfig{Runner: "primary"}, "", &mu, planPath2, 0, nil, tracker2, reg2)
+	if err2 != nil {
+		t.Fatalf("expected escalation to succeed, got %v", err2)
+	}
+	if updated2.Attempts != 2 || len(changed) != 1 {
+		t.Fatalf("expected 2 attempts and 1 changed file, got attempts=%d changed=%v", updated2.Attempts, changed)
+	}
+	if len(models) != 2 || models[0] != "m-fast" || models[1] != "m-strong" {
+		t.Fatalf("unexpected models per attempt: %v", models)
+	}
+	if len(prompts) != 2 || !strings.Contains(prompts[1], "Previous Failure Summary") || !strings.Contains(prompts[1], "undefined foo") {
+		t.Fatalf("expected retry handoff prompt to include previous error summary")
 	}
 }

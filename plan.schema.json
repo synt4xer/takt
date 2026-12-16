@@ -39,6 +39,21 @@
       "minLength": 1,
       "description": "Optional stronger model identifier used automatically on attempt >= 3 or repeated identical errors."
     },
+    "fallback_runner": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional fallback runner name used on retry attempts (>= 2)."
+    },
+    "fallback_model": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional fallback model identifier used on retry attempts (>= 2)."
+    },
+    "escalation_chain": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/escalation_target" },
+      "description": "Optional ordered list of runner/model pairs tried on retry attempts (attempt 2 uses index 0, attempt 3 uses index 1, etc.)."
+    },
     "auditor_model": {
       "type": "string",
       "minLength": 1,
@@ -100,6 +115,14 @@
     }
   },
   "$defs": {
+    "escalation_target": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "runner": { "type": "string", "minLength": 1 },
+        "model": { "type": "string", "minLength": 1 }
+      }
+    },
     "task": {
       "type": "object",
       "additionalProperties": false,
@@ -159,6 +182,26 @@
           "type": "string",
           "minLength": 1,
           "description": "Optional per-task model override (escalation_model still applies on attempt >= 3 if configured)."
+        },
+        "runner": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional per-task runner override."
+        },
+        "fallback_runner": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional per-task fallback runner used on retry attempts (>= 2)."
+        },
+        "fallback_model": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional per-task fallback model used on retry attempts (>= 2)."
+        },
+        "escalation_chain": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/escalation_target" },
+          "description": "Optional per-task ordered escalation chain tried on retry attempts."
         },
         "timeout": {
           "type": "string",

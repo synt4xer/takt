@@ -40,10 +40,19 @@ type RunConfig struct {
 
 // BuildRetryHandoffContext formats diff stat and patch tail for retry attempt >= 2.
 func BuildRetryHandoffContext(wtDir string, attempt int, errCategory string) string {
+	return BuildRetryHandoffContextWithError(wtDir, attempt, errCategory, "")
+}
+
+// BuildRetryHandoffContextWithError formats failure category, concise previous error summary,
+// diff stat, and patch tail for retry attempt >= 2.
+func BuildRetryHandoffContextWithError(wtDir string, attempt int, errCategory string, prevErr string) string {
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("## Retry Handoff (Attempt %d)\n", attempt))
 	if errCategory != "" {
 		b.WriteString(fmt.Sprintf("- Classified Failure Category: `%s`\n", errCategory))
+	}
+	if trimmedErr := strings.TrimSpace(prevErr); trimmedErr != "" {
+		b.WriteString("- Previous Failure Summary:\n```\n" + gate.TrimTailLines(trimmedErr, 20) + "\n```\n")
 	}
 	if statOut, err := vcs.GitOutput(wtDir, "diff", "--stat"); err == nil && strings.TrimSpace(statOut) != "" {
 		b.WriteString("- Current Worktree Diff Stat:\n```\n" + strings.TrimSpace(statOut) + "\n```\n")
@@ -100,7 +109,7 @@ func ExecuteTaskWithRetries(
 		if t.LastError != "" {
 			prevErrCategory = curErrCategory
 		}
-		model := plan.ResolveModelForAttempt(p.Model, p.EscalationModel, t.Model, attempt, repeatedErr)
+		runnerName, model := plan.ResolveRunnerAndModelForAttempt(p, t, cfg.Runner, attempt, repeatedErr)
 
 		planMu.Lock()
 		p.Tasks[taskIdx].Attempts = t.Attempts
@@ -111,7 +120,7 @@ func ExecuteTaskWithRetries(
 		var retryCtx string
 		baselineDir := wtDir
 		if attempt >= 2 {
-			retryCtx = BuildRetryHandoffContext(wtDir, attempt, curErrCategory)
+			retryCtx = BuildRetryHandoffContextWithError(wtDir, attempt, curErrCategory, t.LastError)
 			if strings.TrimSpace(repoRoot) != "" {
 				baselineDir = repoRoot
 			}
@@ -137,7 +146,6 @@ func ExecuteTaskWithRetries(
 			t.LastError = gate.TrimTailLines(lastErr.Error(), maxErrorTailLines)
 			break
 		}
-		runnerName := plan.ResolveTaskRunner(t, p, cfg.Runner)
 		fmt.Printf("[%s] attempt %d/%d (runner=%s, model=%s, thinking=%s)\n", t.ID, attempt, plan.MaxAttempts, runnerName, model, thinking)
 		tracker.MarkRunning(t.ID, attempt, thinking)
 		ctx, cancel := context.WithTimeout(parentCtx, taskTimeout)
@@ -207,6 +215,15 @@ func ExecuteTaskWithRetries(
 				lastErr = fmt.Errorf("%w: %s", worker.ErrScopeExpansion, gate.TrimTailLines(workerOut, maxErrorTailLines))
 				t.LastError = gate.TrimTailLines(lastErr.Error(), maxErrorTailLines)
 				break
+			}
+			if reason, nonRetryable := worker.IsNonRetryableError(workerOut, runErr); nonRetryable {
+				nextRunner, _ := plan.ResolveRunnerAndModelForAttempt(p, t, cfg.Runner, attempt+1, true)
+				if attempt >= plan.MaxAttempts || strings.EqualFold(nextRunner, runnerName) {
+					lastErr = fmt.Errorf("%s non-retryable failure (%s): %w\n%s", runnerName, reason, runErr, gate.TrimTailLines(workerOut, maxErrorTailLines))
+					t.LastError = gate.TrimTailLines(lastErr.Error(), maxErrorTailLines)
+					break
+				}
+				fmt.Printf("[%s] %s hit non-retryable error (%s); escalating to fallback runner %s\n", t.ID, runnerName, reason, nextRunner)
 			}
 			lastErr = fmt.Errorf("%s invocation failed: %w\n%s", runnerName, runErr, gate.TrimTailLines(workerOut, maxErrorTailLines))
 			t.LastError = gate.TrimTailLines(lastErr.Error(), maxErrorTailLines)

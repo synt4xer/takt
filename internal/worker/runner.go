@@ -171,6 +171,37 @@ func ClassifyFailureReason(lastErr string) string {
 	}
 }
 
+// IsNonRetryableError reports whether a worker invocation failed due to a fatal environment,
+// binary, authentication, or CLI configuration error where retrying the same runner will not help.
+func IsNonRetryableError(workerOut string, runErr error) (string, bool) {
+	if runErr == nil {
+		return "", false
+	}
+	if errors.Is(runErr, exec.ErrNotFound) {
+		return "missing_binary", true
+	}
+	combined := strings.ToLower(runErr.Error() + "\n" + workerOut)
+	switch {
+	case strings.Contains(combined, "executable file not found") || strings.Contains(combined, "command not found"):
+		return "missing_binary", true
+	case strings.Contains(combined, "unknown runner"):
+		return "unknown_runner", true
+	case strings.Contains(combined, "invalid api key") ||
+		strings.Contains(combined, "authentication failed") ||
+		strings.Contains(combined, "not authenticated") ||
+		strings.Contains(combined, "401 unauthorized") ||
+		strings.Contains(combined, "403 forbidden") ||
+		strings.Contains(combined, "please login"):
+		return "auth_failure", true
+	case strings.Contains(combined, "unknown flag") ||
+		strings.Contains(combined, "unrecognized option") ||
+		strings.Contains(combined, "invalid model"):
+		return "invalid_config", true
+	default:
+		return "", false
+	}
+}
+
 // ExtractPiUsage parses usage metrics from a pi JSONL message_end event.
 func ExtractPiUsage(line []byte) (UsageMetrics, bool) {
 	ev, ok := parsePiJSONEvent(line)

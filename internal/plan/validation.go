@@ -371,6 +371,60 @@ func ResolveModelForAttempt(planModel, escalationModel, taskModel string, attemp
 	return strings.TrimSpace(planModel)
 }
 
+// ResolveRunnerAndModelForAttempt selects the effective runner and model for a given attempt,
+// supporting task/plan escalation_chain, fallback_runner/fallback_model, and legacy escalation_model.
+func ResolveRunnerAndModelForAttempt(p *Plan, t Task, defaultRunner string, attempt int, repeatedErr bool) (string, string) {
+	baseRunner := ResolveTaskRunner(t, p, defaultRunner)
+	planModel := ""
+	planEscalationModel := ""
+	planFallbackRunner := ""
+	planFallbackModel := ""
+	var planChain []EscalationTarget
+	if p != nil {
+		planModel = p.Model
+		planEscalationModel = p.EscalationModel
+		planFallbackRunner = p.FallbackRunner
+		planFallbackModel = p.FallbackModel
+		planChain = p.EscalationChain
+	}
+	baseModel := strings.TrimSpace(t.Model)
+	if baseModel == "" {
+		baseModel = strings.TrimSpace(planModel)
+	}
+	if attempt < 2 {
+		return baseRunner, baseModel
+	}
+
+	var chain []EscalationTarget
+	switch {
+	case len(t.EscalationChain) > 0:
+		chain = t.EscalationChain
+	case strings.TrimSpace(t.FallbackRunner) != "" || strings.TrimSpace(t.FallbackModel) != "":
+		chain = []EscalationTarget{{Runner: t.FallbackRunner, Model: t.FallbackModel}}
+	case len(planChain) > 0:
+		chain = planChain
+	case strings.TrimSpace(planFallbackRunner) != "" || strings.TrimSpace(planFallbackModel) != "":
+		chain = []EscalationTarget{{Runner: planFallbackRunner, Model: planFallbackModel}}
+	default:
+		return baseRunner, ResolveModelForAttempt(planModel, planEscalationModel, t.Model, attempt, repeatedErr)
+	}
+
+	idx := attempt - 2
+	if idx >= len(chain) {
+		idx = len(chain) - 1
+	}
+	target := chain[idx]
+	runner := strings.TrimSpace(target.Runner)
+	if runner == "" {
+		runner = baseRunner
+	}
+	model := strings.TrimSpace(target.Model)
+	if model == "" {
+		model = baseModel
+	}
+	return runner, model
+}
+
 // NeedsNodeModules reports whether a task likely requires node_modules symlinked in its worktree.
 func NeedsNodeModules(t Task) bool {
 	if t.NeedsNodeModules {

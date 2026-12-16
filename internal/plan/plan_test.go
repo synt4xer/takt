@@ -648,3 +648,48 @@ func TestContextIntelligenceAndSynthesizeWaveDependencies(t *testing.T) {
 		t.Fatalf("expected wave 2 to depend on both wave 1 tasks, got %+v", dagTasks[2].DependsOn)
 	}
 }
+
+func TestResolveRunnerAndModelForAttemptAndConfigDefaults(t *testing.T) {
+	p := &Plan{
+		Model:          "fast-model",
+		Runner:         "opencode",
+		FallbackRunner: "copilot",
+		FallbackModel:  "gpt-5-mini",
+		EscalationChain: []EscalationTarget{
+			{Runner: "copilot", Model: "gpt-5-mini"},
+			{Runner: "claude", Model: "sonnet-4"},
+		},
+	}
+	task := Task{ID: "T1"}
+
+	if r, m := ResolveRunnerAndModelForAttempt(p, task, "pi", 1, false); r != "opencode" || m != "fast-model" {
+		t.Fatalf("attempt 1 = (%q, %q), want (opencode, fast-model)", r, m)
+	}
+	if r, m := ResolveRunnerAndModelForAttempt(p, task, "pi", 2, false); r != "copilot" || m != "gpt-5-mini" {
+		t.Fatalf("attempt 2 = (%q, %q), want (copilot, gpt-5-mini)", r, m)
+	}
+	if r, m := ResolveRunnerAndModelForAttempt(p, task, "pi", 3, false); r != "claude" || m != "sonnet-4" {
+		t.Fatalf("attempt 3 = (%q, %q), want (claude, sonnet-4)", r, m)
+	}
+
+	taskOverride := Task{
+		ID:             "T2",
+		Runner:         "kiro",
+		Model:          "kiro-fast",
+		FallbackRunner: "cursor",
+	}
+	if r, m := ResolveRunnerAndModelForAttempt(p, taskOverride, "pi", 2, false); r != "cursor" || m != "kiro-fast" {
+		t.Fatalf("task fallback = (%q, %q), want (cursor, kiro-fast)", r, m)
+	}
+
+	rc := &RepoConfig{
+		FallbackRunner:  "copilot",
+		FallbackModel:   "sonnet-4",
+		EscalationChain: []EscalationTarget{{Runner: "copilot", Model: "sonnet-4"}},
+	}
+	defPlan := &Plan{}
+	ApplyRepoConfigDefaults(defPlan, rc)
+	if defPlan.FallbackRunner != "copilot" || defPlan.FallbackModel != "sonnet-4" || len(defPlan.EscalationChain) != 1 {
+		t.Fatalf("ApplyRepoConfigDefaults did not propagate fallback fields: %+v", defPlan)
+	}
+}

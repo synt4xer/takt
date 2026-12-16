@@ -27,14 +27,23 @@ type UsageMetrics = worker.UsageMetrics
 // RunnerSpec aliases worker.RunnerSpec for declarative runner configs in orchestrator.json.
 type RunnerSpec = worker.RunnerSpec
 
+// EscalationTarget specifies a fallback runner and/or model for retry escalation.
+type EscalationTarget struct {
+	Runner string `json:"runner,omitempty"`
+	Model  string `json:"model,omitempty"`
+}
+
 type Plan struct {
-	Schema           string   `json:"$schema,omitempty"`
-	FeatureBranch    string   `json:"feature_branch"`
-	BaseCommit       string   `json:"base_commit"`
-	Model            string   `json:"model"`
-	Runner           string   `json:"runner,omitempty"`
-	EscalationModel  string   `json:"escalation_model,omitempty"`
-	AuditorModel     string   `json:"auditor_model,omitempty"`
+	Schema           string             `json:"$schema,omitempty"`
+	FeatureBranch    string             `json:"feature_branch"`
+	BaseCommit       string             `json:"base_commit"`
+	Model            string             `json:"model"`
+	Runner           string             `json:"runner,omitempty"`
+	EscalationModel  string             `json:"escalation_model,omitempty"`
+	FallbackRunner   string             `json:"fallback_runner,omitempty"`
+	FallbackModel    string             `json:"fallback_model,omitempty"`
+	EscalationChain  []EscalationTarget `json:"escalation_chain,omitempty"`
+	AuditorModel     string             `json:"auditor_model,omitempty"`
 	AuditorRunner    string   `json:"auditor_runner,omitempty"`
 	SharedContext    []string `json:"shared_context,omitempty"`
 	ExcludeRules     []string `json:"exclude_rules"`
@@ -52,6 +61,9 @@ type RepoConfig struct {
 	Runners          map[string]RunnerSpec `json:"runners,omitempty"`
 	DefaultModel     string                `json:"default_model,omitempty"`
 	EscalationModel  string                `json:"escalation_model,omitempty"`
+	FallbackRunner   string                `json:"fallback_runner,omitempty"`
+	FallbackModel    string                `json:"fallback_model,omitempty"`
+	EscalationChain  []EscalationTarget    `json:"escalation_chain,omitempty"`
 	AuditorModel     string                `json:"auditor_model,omitempty"`
 	AuditorRunner    string                `json:"auditor_runner,omitempty"`
 	SharedContext    []string              `json:"shared_context,omitempty"`
@@ -71,9 +83,12 @@ type Task struct {
 	Status             string        `json:"status"`
 	Attempts           int           `json:"attempts"`
 	Thinking           string        `json:"thinking"`
-	Model              string        `json:"model,omitempty"`
-	Runner             string        `json:"runner,omitempty"`
-	Timeout            string        `json:"timeout,omitempty"`
+	Model              string             `json:"model,omitempty"`
+	Runner             string             `json:"runner,omitempty"`
+	FallbackRunner     string             `json:"fallback_runner,omitempty"`
+	FallbackModel      string             `json:"fallback_model,omitempty"`
+	EscalationChain    []EscalationTarget `json:"escalation_chain,omitempty"`
+	Timeout            string             `json:"timeout,omitempty"`
 	CommitMessage      string        `json:"commit_message"`
 	WritableFiles      []string      `json:"writable_files"`
 	ContextFiles       []string      `json:"context_files"`
@@ -126,6 +141,15 @@ func ApplyRepoConfigDefaults(p *Plan, rc *RepoConfig) {
 	}
 	if strings.TrimSpace(p.EscalationModel) == "" && strings.TrimSpace(rc.EscalationModel) != "" {
 		p.EscalationModel = strings.TrimSpace(rc.EscalationModel)
+	}
+	if strings.TrimSpace(p.FallbackRunner) == "" && strings.TrimSpace(rc.FallbackRunner) != "" {
+		p.FallbackRunner = strings.TrimSpace(rc.FallbackRunner)
+	}
+	if strings.TrimSpace(p.FallbackModel) == "" && strings.TrimSpace(rc.FallbackModel) != "" {
+		p.FallbackModel = strings.TrimSpace(rc.FallbackModel)
+	}
+	if len(p.EscalationChain) == 0 && len(rc.EscalationChain) > 0 {
+		p.EscalationChain = append([]EscalationTarget(nil), rc.EscalationChain...)
 	}
 	if strings.TrimSpace(p.AuditorModel) == "" && strings.TrimSpace(rc.AuditorModel) != "" {
 		p.AuditorModel = strings.TrimSpace(rc.AuditorModel)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -470,5 +471,23 @@ func TestNewRegistryWithSpecsAndUserConfig(t *testing.T) {
 	bp, ok := adapter.(BinaryProvider)
 	if !ok || bp.BinaryName() != "my-cli-bin" {
 		t.Fatalf("expected BinaryName my-cli-bin, got %v", adapter)
+	}
+}
+
+func TestIsNonRetryableError(t *testing.T) {
+	if reason, ok := IsNonRetryableError("", exec.ErrNotFound); !ok || reason != "missing_binary" {
+		t.Fatalf("expected missing_binary for ErrNotFound, got (%q, %v)", reason, ok)
+	}
+	if reason, ok := IsNonRetryableError("Error: 401 Unauthorized - invalid api key", errors.New("exit status 1")); !ok || reason != "auth_failure" {
+		t.Fatalf("expected auth_failure, got (%q, %v)", reason, ok)
+	}
+	if reason, ok := IsNonRetryableError("unknown flag: --bad-opt", errors.New("exit status 2")); !ok || reason != "invalid_config" {
+		t.Fatalf("expected invalid_config, got (%q, %v)", reason, ok)
+	}
+	if reason, ok := IsNonRetryableError("429 Too Many Requests", errors.New("exit status 1")); ok {
+		t.Fatalf("429 should be retryable, got (%q, %v)", reason, ok)
+	}
+	if reason, ok := IsNonRetryableError("undefined: mySymbol", errors.New("exit status 1")); ok {
+		t.Fatalf("compile error should be retryable, got (%q, %v)", reason, ok)
 	}
 }
