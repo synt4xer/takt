@@ -73,7 +73,7 @@ Merged into `PLAN.json` whenever top-level fields in `PLAN.json` are empty:
 
 ```json
 {
-  "default_model": "9router/cmc/deepseek/deepseek-v4.1-flash",
+  "default_model": "deepseek/deepseek-v4.1-flash",
   "runner": "opencode",
   "runners": {
     "my-agent": {
