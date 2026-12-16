@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"sync"
@@ -19,6 +20,7 @@ type prewarmEntry struct {
 }
 
 type worktreePrewarmer struct {
+	ctx      context.Context
 	repoRoot string
 	p        *plan.Plan
 	cfg      RunConfig
@@ -43,12 +45,16 @@ func (w *worktreePrewarmer) worktreeOptions(snap plan.Task) vcs.WorktreeOptions 
 	copies = append(copies, w.p.WorktreeCopies...)
 	copies = append(copies, snap.WorktreeCopies...)
 	return vcs.WorktreeOptions{
+		Context:          w.ctx,
 		TaskID:           snap.ID,
 		TaskStatus:       snap.Status,
 		NeedsNodeModules: plan.NeedsNodeModules(snap),
 		WorktreeCopies:   copies,
 		SetupCmd:         w.p.WorktreeSetupCmd,
 		SkipWorker:       w.cfg.SkipWorker,
+		Sandbox:          w.cfg.Sandbox,
+		ExcludeRules:     w.p.ExcludeRules,
+		ForceInlineRules: w.p.ForceInlineRules,
 		GitLock:          w.wtMu,
 	}
 }

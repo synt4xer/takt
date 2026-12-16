@@ -675,3 +675,17 @@ func TestPreflightNonPiRunnerWithoutPiInPATH(t *testing.T) {
 		t.Fatalf("expected missing opencode binary error, got: %v", err)
 	}
 }
+
+func TestPreflightFailsWhenSandboxWrapperMissing(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	p := &plan.Plan{
+		FeatureBranch: "feat/test",
+		Tasks: []plan.Task{
+			{ID: "T-1", Title: "one", Status: plan.StatusTodo},
+		},
+	}
+	err := preflightWithRegistry(t.TempDir(), Config{Sandbox: true}, p, nil)
+	if err == nil {
+		t.Fatal("expected preflightWithRegistry to fail when -sandbox is enabled without OS sandbox wrapper")
+	}
+}

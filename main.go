@@ -341,6 +341,11 @@ func preflight(repoRoot string, cfg Config, p *plan.Plan) error {
 }
 
 func preflightWithRegistry(repoRoot string, cfg Config, p *plan.Plan, registry *worker.Registry) error {
+	if cfg.Sandbox {
+		if err := worker.CheckSandboxAvailable(); err != nil {
+			return err
+		}
+	}
 	if !cfg.SkipWorker {
 		if registry == nil {
 			registry = defaultWorkerRegistry

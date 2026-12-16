@@ -553,3 +553,13 @@ func TestParseStructuredJSONLineAndCustomParser(t *testing.T) {
 		t.Fatalf("unexpected res: %+v", res)
 	}
 }
+
+func TestWrapSandboxCommandFailsWhenWrapperMissing(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	if err := CheckSandboxAvailable(); err == nil {
+		t.Fatal("expected CheckSandboxAvailable to fail when PATH has no sandbox wrapper")
+	}
+	if _, _, err := WrapSandboxCommand(true, t.TempDir(), "echo", []string{"hi"}); err == nil {
+		t.Fatal("expected WrapSandboxCommand to return error when sandbox wrapper is missing")
+	}
+}

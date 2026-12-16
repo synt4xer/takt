@@ -15,18 +15,24 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/synt4xer/takt/internal/worker"
 )
 
 const maxCopyDepth = 32
 
 // WorktreeOptions configures PrepareWorktree for a task.
 type WorktreeOptions struct {
+	Context          context.Context
 	TaskID           string
 	TaskStatus       string
 	NeedsNodeModules bool
 	WorktreeCopies   []string
 	SetupCmd         string
 	SkipWorker       bool
+	Sandbox          bool
+	ExcludeRules     []string
+	ForceInlineRules []string
 	// GitLock, when non-nil, serializes only git worktree metadata operations
 	// so symlink, asset copies, and SetupCmd can run concurrently across tasks.
 	GitLock *sync.Mutex
@@ -110,8 +116,16 @@ func PrepareWorktree(repoRoot string, opts WorktreeOptions) (string, error) {
 	}
 
 	if !opts.SkipWorker && strings.TrimSpace(opts.SetupCmd) != "" {
-		cmd := exec.CommandContext(context.Background(), "sh", "-c", opts.SetupCmd)
+		ctx := opts.Context
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		cmd, err := worker.WrapSandboxCmd(ctx, wtDir, opts.Sandbox, "sh", "-c", opts.SetupCmd)
+		if err != nil {
+			return "", fmt.Errorf("worktree_setup_cmd sandbox: %w", err)
+		}
 		cmd.Dir = wtDir
+		cmd.Env = worker.SanitizeWorkerEnv(os.Environ(), opts.ExcludeRules, opts.ForceInlineRules)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return "", fmt.Errorf("worktree_setup_cmd %q failed: %w\n%s", opts.SetupCmd, err, strings.TrimSpace(string(out)))
 		}

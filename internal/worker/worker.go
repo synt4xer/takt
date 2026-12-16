@@ -188,8 +188,10 @@ func (p *PiAdapter) Run(ctx context.Context, req RunRequest) (RunResult, error) 
 	}
 	args = append(args, req.Prompt)
 
-	bin, finalArgs := WrapSandboxCommand(req.Sandbox, req.WorkDir, "pi", args)
-	cmd := exec.CommandContext(ctx, bin, finalArgs...)
+	cmd, err := WrapSandboxCmd(ctx, req.WorkDir, req.Sandbox, "pi", args...)
+	if err != nil {
+		return RunResult{}, err
+	}
 	cmd.Dir = req.WorkDir
 	cmd.Env = SanitizeWorkerEnv(os.Environ(), nil, nil)
 
@@ -887,10 +889,31 @@ func SanitizeWorkerEnv(env []string, excludeRules, forceInlineRules []string) []
 	return out
 }
 
+// CheckSandboxAvailable verifies that the OS sandbox wrapper required for -sandbox is present.
+func CheckSandboxAvailable() error {
+	switch runtime.GOOS {
+	case "darwin":
+		if _, err := exec.LookPath("sandbox-exec"); err != nil {
+			return fmt.Errorf("sandbox requested but sandbox-exec not found: %w", err)
+		}
+		return nil
+	case "linux":
+		if _, err := exec.LookPath("bwrap"); err != nil {
+			return fmt.Errorf("sandbox requested but bwrap not found: %w", err)
+		}
+		return nil
+	default:
+		return fmt.Errorf("sandbox mode is not supported on %s", runtime.GOOS)
+	}
+}
+
 // WrapSandboxCmd builds an exec.Cmd optionally wrapped in macOS sandbox-exec or Linux bwrap.
 func WrapSandboxCmd(ctx context.Context, wtDir string, sandbox bool, name string, args ...string) (*exec.Cmd, error) {
 	if !sandbox {
 		return exec.CommandContext(ctx, name, args...), nil
+	}
+	if err := CheckSandboxAvailable(); err != nil {
+		return nil, err
 	}
 	resolvedWT := wtDir
 	if r, err := filepath.EvalSymlinks(wtDir); err == nil {
@@ -967,12 +990,12 @@ func WrapSandboxCmd(ctx context.Context, wtDir string, sandbox bool, name string
 }
 
 // WrapSandboxCommand wraps a worker command in macOS sandbox-exec or Linux bwrap when sandbox is enabled.
-func WrapSandboxCommand(sandbox bool, wtDir, bin string, args []string) (string, []string) {
+func WrapSandboxCommand(sandbox bool, wtDir, bin string, args []string) (string, []string, error) {
 	cmd, err := WrapSandboxCmd(context.Background(), wtDir, sandbox, bin, args...)
 	if err != nil {
-		return bin, args
+		return "", nil, err
 	}
-	return cmd.Path, cmd.Args[1:]
+	return cmd.Path, cmd.Args[1:], nil
 }
 
 // ExtractMilestoneFromEvent extracts a compact milestone string from a pi JSONL event.

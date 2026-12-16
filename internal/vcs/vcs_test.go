@@ -1,6 +1,7 @@
 package vcs
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -393,5 +394,37 @@ func TestCommitAndMergeWorktreeSplit(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(repo, "precommitted.txt")); err != nil {
 		t.Fatalf("expected precommitted.txt merged into repo: %v", err)
+	}
+}
+
+func TestPrepareWorktreeSetupCmdSanitizesEnvAndHonorsContext(t *testing.T) {
+	repo := initTestGitRepo(t)
+	t.Setenv("APP_SECRET", "super-secret-value")
+
+	wtDir, err := PrepareWorktree(repo, WorktreeOptions{
+		Context:  context.Background(),
+		TaskID:   "T-SETUP-ENV",
+		SetupCmd: `printf '%s' "${APP_SECRET:-clean}" > setup-env.txt`,
+	})
+	if err != nil {
+		t.Fatalf("PrepareWorktree: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(wtDir, "setup-env.txt"))
+	if err != nil {
+		t.Fatalf("read setup-env.txt: %v", err)
+	}
+	if string(got) != "clean" {
+		t.Fatalf("expected APP_SECRET stripped from setup_cmd env, got %q", string(got))
+	}
+
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = PrepareWorktree(repo, WorktreeOptions{
+		Context:  cancelCtx,
+		TaskID:   "T-SETUP-CANCEL",
+		SetupCmd: "sleep 10",
+	})
+	if err == nil {
+		t.Fatal("expected canceled context to abort worktree_setup_cmd")
 	}
 }

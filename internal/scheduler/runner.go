@@ -307,6 +307,7 @@ func RunDAG(
 	var cleanWg sync.WaitGroup
 	defer cleanWg.Wait()
 	prewarmer := newWorktreePrewarmer(repoRoot, p, cfg, &wtMu)
+	prewarmer.ctx = ctx
 	defer prewarmer.CleanupUnused(&cleanWg)
 	limiter := worker.NewRateLimiter(cfg.Concurrency)
 
@@ -641,12 +642,16 @@ func RunSingleTask(
 			copies = append(copies, p.WorktreeCopies...)
 			copies = append(copies, t.WorktreeCopies...)
 			wtDir, err := vcs.PrepareWorktree(repoRoot, vcs.WorktreeOptions{
+				Context:          ctx,
 				TaskID:           t.ID,
 				TaskStatus:       t.Status,
 				NeedsNodeModules: plan.NeedsNodeModules(t),
 				WorktreeCopies:   copies,
 				SetupCmd:         p.WorktreeSetupCmd,
 				SkipWorker:       cfg.SkipWorker,
+				Sandbox:          cfg.Sandbox,
+				ExcludeRules:     p.ExcludeRules,
+				ForceInlineRules: p.ForceInlineRules,
 			})
 			if err != nil {
 				return fmt.Errorf("prepare worktree %s: %w", t.ID, err)
