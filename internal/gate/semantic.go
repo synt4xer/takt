@@ -96,7 +96,11 @@ func RunDeterministicGateWithRunner(ctx context.Context, wtDir string, t plan.Ta
 		}
 	}
 
-	if err := VerifyGoDiffSemantics(wtDir, t, changed, deleted); err != nil {
+	if err := RunLanguageFormattersAndSyntax(ctx, wtDir, changed, deleted); err != nil {
+		return nil, err
+	}
+
+	if err := VerifyMultiLangDiffSemantics(wtDir, t, changed, deleted); err != nil {
 		return nil, err
 	}
 

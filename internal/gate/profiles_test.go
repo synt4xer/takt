@@ -1,0 +1,137 @@
+package gate
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/synt4xer/takt/internal/plan"
+)
+
+func TestDetectProjectLanguagesAndInferTargetedChecks(t *testing.T) {
+	dir := t.TempDir()
+	for _, f := range []string{"go.mod", "package.json", "tsconfig.json", "pyproject.toml", "Cargo.toml"} {
+		if err := os.WriteFile(filepath.Join(dir, f), []byte("{}"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	profiles := DetectProjectLanguages(dir, []string{"pkg/foo.go", "src/app.ts", "tests/test_app.py", "src/lib.rs"})
+	for _, expected := range []LanguageProfile{ProfileGo, ProfileTSJS, ProfilePython, ProfileRust} {
+		if !slices.Contains(profiles, expected) {
+			t.Fatalf("expected profile %s in %v", expected, profiles)
+		}
+	}
+
+	checks := InferTargetedChecks(dir, []string{"pkg/foo.go", "src/app.ts", "tests/test_app.py", "src/lib.rs"})
+	joined := strings.Join(checks, " | ")
+	for _, want := range []string{"go test ./pkg", "npx tsc --noEmit", "npm test", "pytest tests/test_app.py", "cargo test"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected inferred check %q in %q", want, joined)
+		}
+	}
+}
+
+func TestVerifyMultiLangDiffSemanticsTSJS(t *testing.T) {
+	dir := initTempGitRepo(t)
+	if err := os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"name":"app"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "src/math.ts"), []byte("export function add(a: number, b: number) {\n  return a + b;\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	task := plan.Task{ID: "T1", WritableFiles: []string{"src/"}}
+	err := VerifyMultiLangDiffSemantics(dir, task, []string{"src/math.ts"}, map[string]bool{})
+	if err == nil || !strings.Contains(err.Error(), "TS/JS") {
+		t.Fatalf("expected TS/JS test requirement error, got %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "src/math.test.ts"), []byte("test('add', () => {})\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyMultiLangDiffSemantics(dir, task, []string{"src/math.ts", "src/math.test.ts"}, map[string]bool{}); err != nil {
+		t.Fatalf("expected pass when TS/JS test file changed, got %v", err)
+	}
+}
+
+func TestVerifyMultiLangDiffSemanticsPython(t *testing.T) {
+	dir := initTempGitRepo(t)
+	if err := os.WriteFile(filepath.Join(dir, "pyproject.toml"), []byte("[project]\nname='x'\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "app.py"), []byte("def greet(name):\n    return f'hi {name}'\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	task := plan.Task{ID: "T2", WritableFiles: []string{"app.py", "test_*.py"}}
+	err := VerifyMultiLangDiffSemantics(dir, task, []string{"app.py"}, map[string]bool{})
+	if err == nil || !strings.Contains(err.Error(), "Python") {
+		t.Fatalf("expected Python test requirement error, got %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "test_app.py"), []byte("def test_greet():\n    assert True\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyMultiLangDiffSemantics(dir, task, []string{"app.py", "test_app.py"}, map[string]bool{}); err != nil {
+		t.Fatalf("expected pass when Python test file changed, got %v", err)
+	}
+}
+
+func TestVerifyMultiLangDiffSemanticsRust(t *testing.T) {
+	dir := initTempGitRepo(t)
+	if err := os.WriteFile(filepath.Join(dir, "Cargo.toml"), []byte("[package]\nname='x'\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "src/lib.rs"), []byte("pub fn sum(a: i32, b: i32) -> i32 {\n    a + b\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	task := plan.Task{ID: "T3", WritableFiles: []string{"src/"}}
+	err := VerifyMultiLangDiffSemantics(dir, task, []string{"src/lib.rs"}, map[string]bool{})
+	if err == nil || !strings.Contains(err.Error(), "Rust") {
+		t.Fatalf("expected Rust test requirement error, got %v", err)
+	}
+
+	withTest := "pub fn sum(a: i32, b: i32) -> i32 {\n    a + b\n}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn it_works() { assert_eq!(super::sum(1, 2), 3); }\n}\n"
+	if err := os.WriteFile(filepath.Join(dir, "src/lib.rs"), []byte(withTest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyMultiLangDiffSemantics(dir, task, []string{"src/lib.rs"}, map[string]bool{}); err != nil {
+		t.Fatalf("expected pass when Rust #[test] is in diff, got %v", err)
+	}
+}
+
+func TestRunLanguageFormattersGracefulSkipAndFakeTool(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.rs"), []byte("fn main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", t.TempDir())
+	if err := RunLanguageFormattersAndSyntax(context.Background(), dir, []string{"a.rs"}, map[string]bool{}); err != nil {
+		t.Fatalf("expected graceful skip when tools absent, got %v", err)
+	}
+
+	binDir := t.TempDir()
+	marker := filepath.Join(dir, "rustfmt.ran")
+	script := "#!/bin/sh\necho \"$@\" > " + marker + "\n"
+	if err := os.WriteFile(filepath.Join(binDir, "rustfmt"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir)
+	if err := RunLanguageFormattersAndSyntax(context.Background(), dir, []string{"a.rs"}, map[string]bool{}); err != nil {
+		t.Fatalf("expected fake rustfmt to succeed, got %v", err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("expected rustfmt marker file to be created: %v", err)
+	}
+}
