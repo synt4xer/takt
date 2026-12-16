@@ -34,6 +34,11 @@ func (c *CommandAdapter) BinaryName() string {
 	return strings.TrimSpace(c.Binary)
 }
 
+// ToolGuidance returns any runner-specific tool usage guidance configured on Spec.
+func (c *CommandAdapter) ToolGuidance() string {
+	return strings.TrimSpace(c.Spec.ToolGuidance)
+}
+
 // Run executes the configured CLI runner with timeout, idle watchdog, sandboxing, and stream parsing.
 func (c *CommandAdapter) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 	start := time.Now()

@@ -46,11 +46,18 @@ type RunnerSpec struct {
 	SandboxWriteDirs []string          `json:"sandbox_write_dirs,omitempty"`
 	StdinFallback    bool              `json:"stdin_fallback,omitempty"`
 	StdinArgs        []string          `json:"stdin_args,omitempty"`
+	ToolGuidance     string            `json:"tool_guidance,omitempty"`
 }
 
 // BinaryProvider is optionally implemented by WorkerAdapters backed by a CLI binary.
 type BinaryProvider interface {
 	BinaryName() string
+}
+
+// ToolGuidanceProvider is optionally implemented by WorkerAdapters to supply
+// runner-specific tool guidance for the static prompt prefix.
+type ToolGuidanceProvider interface {
+	ToolGuidance() string
 }
 
 var (

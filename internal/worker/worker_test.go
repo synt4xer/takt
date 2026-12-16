@@ -949,3 +949,43 @@ func TestLoadUserRunnerSpecs_EdgeCases(t *testing.T) {
 		}
 	})
 }
+
+func TestRunnerToolGuidance(t *testing.T) {
+	reg := NewRegistryWithSpecs(map[string]RunnerSpec{
+		"custom": {
+			Binary:       "custom-cli",
+			ToolGuidance: "  Prefer custom_read and custom_edit over shell commands.  ",
+		},
+	})
+
+	cases := []struct {
+		name         string
+		runner       string
+		wantContains string
+		wantEmpty    bool
+	}{
+		{name: "pi has native tool guidance", runner: "pi", wantContains: "read, edit, write, grep, find, ls"},
+		{name: "opencode defaults to empty", runner: "opencode", wantEmpty: true},
+		{name: "custom trims configured tool_guidance", runner: "custom", wantContains: "Prefer custom_read and custom_edit over shell commands."},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			adapter, err := reg.Get(tc.runner)
+			if err != nil {
+				t.Fatalf("Get(%q) failed: %v", tc.runner, err)
+			}
+			provider, ok := adapter.(ToolGuidanceProvider)
+			if !ok {
+				t.Fatalf("adapter %q does not implement ToolGuidanceProvider", tc.runner)
+			}
+			got := provider.ToolGuidance()
+			if tc.wantEmpty && got != "" {
+				t.Fatalf("expected empty guidance, got %q", got)
+			}
+			if tc.wantContains != "" && !strings.Contains(got, tc.wantContains) {
+				t.Fatalf("ToolGuidance() = %q, want substring %q", got, tc.wantContains)
+			}
+		})
+	}
+}

@@ -98,7 +98,7 @@ Merged into `PLAN.json` whenever top-level fields in `PLAN.json` are empty:
 }
 ```
 
-User-level custom runners can live in `~/.config/takt/runners.json` (or `$TAKT_RUNNERS_CONFIG`), and per-repo `runners` in `.agents/orchestrator.json` override them. Each `RunnerSpec` also supports `output_parser` (`text_paths`, `tool_paths`, `file_paths`, `error_paths`, `usage_path`) for custom `json_lines` dot-path extraction.
+User-level custom runners can live in `~/.config/takt/runners.json` (or `$TAKT_RUNNERS_CONFIG`), and per-repo `runners` in `.agents/orchestrator.json` override them. Each `RunnerSpec` also supports `output_parser` (`text_paths`, `tool_paths`, `file_paths`, `error_paths`, `usage_path`) for custom `json_lines` dot-path extraction, and optional `tool_guidance` to inject invariant per-runner tool instructions into the cached static prompt prefix.
 
 Built-in runners: `pi`, `opencode`, `commandcode` (`cmd`), `kiro` (`kiro-cli`), `kilo` / `kilocode` (`kilo`), `cursor` (`cursor-agent`), `copilot` / `github-copilot` (`copilot`), `claude`, `codex`.
 

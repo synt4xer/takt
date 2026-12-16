@@ -182,7 +182,8 @@ func executeTaskWithRetriesPhases(
 				baselineDir = repoRoot
 			}
 		}
-		prompt, err := plan.BuildWorkerPromptPacked(t, p.SharedContext, baselineDir, wtDir, repoRoot, p.BaseCommit, feedback, retryCtx)
+		toolGuidance := resolveRunnerToolGuidance(registry, runnerName)
+		prompt, err := plan.BuildWorkerPromptPackedWithGuidance(t, p.SharedContext, baselineDir, wtDir, repoRoot, p.BaseCommit, feedback, retryCtx, toolGuidance)
 		if err != nil {
 			lastErr = fmt.Errorf("build prompt: %w", err)
 			t.LastError = gate.TrimTailLines(lastErr.Error(), maxErrorTailLines)
@@ -373,6 +374,20 @@ func runTaskWithAdapter(ctx context.Context, registry *worker.Registry, runnerNa
 		out = res.RawOutput
 	}
 	return out, res.Usage, runErr
+}
+
+func resolveRunnerToolGuidance(registry *worker.Registry, runnerName string) string {
+	if registry == nil {
+		registry = worker.NewRegistry()
+	}
+	adapter, err := registry.Get(runnerName)
+	if err != nil {
+		return ""
+	}
+	if p, ok := adapter.(worker.ToolGuidanceProvider); ok {
+		return strings.TrimSpace(p.ToolGuidance())
+	}
+	return ""
 }
 
 func markPlanDirty(saver *plan.PlanSaver, planPath string, p *plan.Plan) error {

@@ -157,8 +157,9 @@ func (r *Registry) Names() []string {
 // PiAdapter executes the default `pi` CLI via the unified CommandAdapter path with JSONL stream telemetry.
 type PiAdapter struct{}
 
-func (p *PiAdapter) Name() string       { return "pi" }
-func (p *PiAdapter) BinaryName() string { return "pi" }
+func (p *PiAdapter) Name() string         { return "pi" }
+func (p *PiAdapter) BinaryName() string   { return "pi" }
+func (p *PiAdapter) ToolGuidance() string { return strings.TrimSpace(piRunnerSpec().ToolGuidance) }
 
 func (p *PiAdapter) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 	adapter := &CommandAdapter{AdapterName: "pi", Spec: piRunnerSpec()}
@@ -176,5 +177,6 @@ func piRunnerSpec() RunnerSpec {
 		AuditArgs:        []string{"-p", "--no-session", "--no-tools"},
 		SandboxWriteDirs: []string{".pi"},
 		StdinFallback:    true,
+		ToolGuidance:     "Prefer native file tools (read, edit, write, grep, find, ls) with relative paths from . over shell commands when inspecting or editing files.",
 	}
 }

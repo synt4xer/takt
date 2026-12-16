@@ -736,14 +736,68 @@ func TestBuildWorkerPromptWorktreeAndWebSearchRules(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildWorkerPrompt error: %v", err)
 	}
-	if strings.Contains(prompt, "use MCP tools (batch_search, quick_outline, read_slices, apply_edits, run_checks)") {
-		t.Fatalf("prompt must not direct worktree workers to use host-root MCP apply_edits")
+	if strings.Contains(prompt, "apply_edits") || strings.Contains(prompt, "(read, edit, write, grep, find)") {
+		t.Fatalf("default static prompt must remain runner-agnostic, got:\n%s", prompt)
 	}
-	if !strings.Contains(prompt, "native worktree-scoped file tools") {
-		t.Fatalf("prompt missing native worktree-scoped file tools guidance:\n%s", prompt)
+	if !strings.Contains(prompt, "Operate strictly inside the assigned git worktree using relative paths from .") {
+		t.Fatalf("prompt missing worktree relative-path rule:\n%s", prompt)
 	}
 	if !strings.Contains(prompt, "Do NOT perform web searches or web fetches") {
 		t.Fatalf("prompt missing web search/fetch prohibition:\n%s", prompt)
+	}
+}
+
+func TestBuildWorkerPromptPackedWithGuidance(t *testing.T) {
+	wt := t.TempDir()
+	cases := []struct {
+		name         string
+		toolGuidance string
+		wantSection  bool
+	}{
+		{
+			name:         "empty guidance omits section",
+			toolGuidance: "   ",
+			wantSection:  false,
+		},
+		{
+			name:         "non-empty guidance placed before Task Identity",
+			toolGuidance: "Use my-runner native tools with relative paths.",
+			wantSection:  true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t1 := Task{ID: "T1", Title: "First", Wave: 1, WritableFiles: []string{"a.go"}, Requirements: []string{"Req 1"}}
+			t2 := Task{ID: "T2", Title: "Second", Wave: 2, WritableFiles: []string{"b.go"}, Requirements: []string{"Req 2"}}
+
+			p1, err := BuildWorkerPromptPackedWithGuidance(t1, nil, wt, wt, "", "", "", "", tc.toolGuidance)
+			if err != nil {
+				t.Fatalf("t1 error: %v", err)
+			}
+			p2, err := BuildWorkerPromptPackedWithGuidance(t2, nil, wt, wt, "", "", "feedback", "retry", tc.toolGuidance)
+			if err != nil {
+				t.Fatalf("t2 error: %v", err)
+			}
+
+			hasSection := strings.Contains(p1, "## Runner Tool Guidance\n")
+			if hasSection != tc.wantSection {
+				t.Fatalf("hasSection = %v, want %v\n%s", hasSection, tc.wantSection, p1)
+			}
+
+			const marker = "## Task Identity"
+			i1 := strings.Index(p1, marker)
+			i2 := strings.Index(p2, marker)
+			if i1 <= 0 || i2 <= 0 {
+				t.Fatalf("missing %q marker in prompts", marker)
+			}
+			if p1[:i1] != p2[:i2] {
+				t.Fatalf("static prompt prefix differs between tasks when toolGuidance=%q", tc.toolGuidance)
+			}
+			if tc.wantSection && !strings.Contains(p1[:i1], strings.TrimSpace(tc.toolGuidance)) {
+				t.Fatalf("expected toolGuidance inside static prefix before %q", marker)
+			}
+		})
 	}
 }
 

@@ -13,7 +13,7 @@ import (
 const staticPromptPrefix = `You are an isolated implementation worker executing a single scoped task inside a git worktree.
 
 ## Mandatory Execution Rules
-1. Use native worktree-scoped file tools (read, edit, write, grep, find) with relative paths from . (avoid cd <worktree> && ... and avoid host-root MCP file tools such as apply_edits when running inside a worktree).
+1. Operate strictly inside the assigned git worktree using relative paths from . (avoid cd <worktree> && ... and avoid host-root paths outside the worktree).
 2. Do NOT perform web searches or web fetches during scoped code implementation unless explicitly requested in Requirements. Do NOT re-read AGENTS.md, shared rule files, or any file already provided in the Preloaded Context Files section below.
 3. Strictly modify ONLY files matching the Writable Files allowlist. Never create, edit, or delete files outside that allowlist, and never touch anything under .agents/. If a required file is missing from Writable Files, stop immediately and output one exact line: NEED_FILE: <relative/path> — <concise reason> (recognized in plain text or JSON output).
 4. Do NOT run git state-changing commands (git add, git commit, git checkout, git merge, git push, git reset, git worktree).
@@ -96,11 +96,22 @@ func BuildWorkerPromptWithBaseline(t Task, sharedContext []string, baselineDir, 
 // BuildWorkerPromptPacked builds a KV-cache-stable worker prompt and appends bounded
 // neighborhood context prefetched from cacheRoot/baselineDir for commitSHA.
 func BuildWorkerPromptPacked(t Task, sharedContext []string, baselineDir, worktreeDir, cacheRoot, commitSHA, feedback, retryContext string) (string, error) {
+	return BuildWorkerPromptPackedWithGuidance(t, sharedContext, baselineDir, worktreeDir, cacheRoot, commitSHA, feedback, retryContext, "")
+}
+
+// BuildWorkerPromptPackedWithGuidance builds a KV-cache-stable worker prompt with optional
+// invariant runner-specific toolGuidance placed in the static prefix before Task Identity.
+func BuildWorkerPromptPackedWithGuidance(t Task, sharedContext []string, baselineDir, worktreeDir, cacheRoot, commitSHA, feedback, retryContext, toolGuidance string) (string, error) {
 	if strings.TrimSpace(baselineDir) == "" {
 		baselineDir = worktreeDir
 	}
 	var b strings.Builder
 	b.WriteString(staticPromptPrefix)
+	if trimmed := strings.TrimSpace(toolGuidance); trimmed != "" {
+		b.WriteString("\n## Runner Tool Guidance\n")
+		b.WriteString(trimmed)
+		b.WriteString("\n")
+	}
 
 	AppendContextFiles(&b, baselineDir, "Shared Context", sharedContext)
 

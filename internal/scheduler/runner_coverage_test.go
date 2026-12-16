@@ -607,3 +607,34 @@ func TestRunDAGIntegrateFailedResumeWithExistingCommit(t *testing.T) {
 		t.Fatalf("expected worker not to re-run when resuming unintegrated commit, got %d calls", calls)
 	}
 }
+
+func TestResolveRunnerToolGuidance(t *testing.T) {
+	reg := worker.NewRegistryWithSpecs(map[string]worker.RunnerSpec{
+		"custom": {
+			Binary:       "custom-cli",
+			ToolGuidance: "  Use native custom tools.  ",
+		},
+	})
+	cases := []struct {
+		name         string
+		runner       string
+		wantContains string
+		wantEmpty    bool
+	}{
+		{name: "pi built-in", runner: "pi", wantContains: "read, edit, write, grep, find, ls"},
+		{name: "opencode default", runner: "opencode", wantEmpty: true},
+		{name: "custom spec", runner: "custom", wantContains: "Use native custom tools."},
+		{name: "unknown runner", runner: "does-not-exist", wantEmpty: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := resolveRunnerToolGuidance(reg, tc.runner)
+			if tc.wantEmpty && got != "" {
+				t.Fatalf("expected empty guidance, got %q", got)
+			}
+			if tc.wantContains != "" && !strings.Contains(got, tc.wantContains) {
+				t.Fatalf("resolveRunnerToolGuidance(%q) = %q, want substring %q", tc.runner, got, tc.wantContains)
+			}
+		})
+	}
+}
