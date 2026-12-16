@@ -165,7 +165,13 @@ func runTargetedChecks(ctx context.Context, wtDir string, t plan.Task) error {
 	if len(checks) == 0 {
 		return nil
 	}
+	cacheRoot := ResolveCacheRoot(wtDir)
+	fp := ComputeCheckFingerprint(wtDir)
 	return runChecksConcurrent(ctx, checks, func(checkCtx context.Context, checkCmd string) error {
+		if lookupCheckCache(cacheRoot, "targeted", fp, checkCmd, t.NonTestable) {
+			fmt.Printf("  [CACHE] targeted_check %q skipped (inputs unchanged)\n", checkCmd)
+			return nil
+		}
 		out, err := RunShellCommand(checkCtx, wtDir, checkCmd, nil)
 		if err != nil {
 			return fmt.Errorf("targeted_check %q failed: %w\n%s", checkCmd, err, TrimTailLines(out, maxErrorTailLines))
@@ -173,6 +179,7 @@ func runTargetedChecks(ctx context.Context, wtDir string, t plan.Task) error {
 		if !t.NonTestable && IsGoTestCommand(checkCmd) && strings.Contains(out, "[no tests to run]") {
 			return fmt.Errorf("targeted_check %q produced [no tests to run] (dummy or unmatched test pattern)", checkCmd)
 		}
+		storeCheckCache(cacheRoot, "targeted", fp, checkCmd, t.NonTestable)
 		return nil
 	})
 }
@@ -237,11 +244,18 @@ func RunWaveChecks(ctx context.Context, repoRoot string, waveNum int, checks []s
 		return nil
 	}
 	fmt.Printf("==> Running wave_checks (wave %d)\n", waveNum)
+	cacheRoot := ResolveCacheRoot(repoRoot)
+	fp := ComputeCheckFingerprint(repoRoot)
 	return runChecksConcurrent(ctx, filtered, func(checkCtx context.Context, cmdStr string) error {
+		if lookupCheckCache(cacheRoot, "wave", fp, cmdStr, false) {
+			fmt.Printf("  [CACHE] wave_check %q skipped (inputs unchanged)\n", cmdStr)
+			return nil
+		}
 		fmt.Printf("  $ %s\n", cmdStr)
 		if out, err := RunShellCommand(checkCtx, repoRoot, cmdStr, nil); err != nil {
 			return fmt.Errorf("wave_check %q (wave %d) failed: %w\n%s", cmdStr, waveNum, err, TrimTailLines(out, maxErrorTailLines))
 		}
+		storeCheckCache(cacheRoot, "wave", fp, cmdStr, false)
 		return nil
 	})
 }
