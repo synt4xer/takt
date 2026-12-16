@@ -80,6 +80,32 @@ func (d *ToolLoopDetector) Observe(line []byte) error {
 	return d.observeEvent(&ev, target)
 }
 
+// ObserveToolResult tracks consecutive failing tool calls for non-pi structured runners.
+func (d *ToolLoopDetector) ObserveToolResult(toolName, toolTarget string, isError bool) error {
+	if toolName != "" {
+		d.lastToolName = toolName
+		d.lastToolTarget = toolTarget
+	}
+	if !isError {
+		d.consecutiveErrors = 0
+		d.lastFailedKey = ""
+		d.consecutiveSameFails = 0
+		return nil
+	}
+	d.consecutiveErrors++
+	key := d.lastToolName + ":" + d.lastToolTarget
+	if d.lastToolTarget != "" && key == d.lastFailedKey {
+		d.consecutiveSameFails++
+	} else {
+		d.lastFailedKey = key
+		d.consecutiveSameFails = 1
+	}
+	if d.consecutiveErrors >= 4 || d.consecutiveSameFails >= 3 {
+		return fmt.Errorf("loop detected: %d consecutive failing tool calls (%s)", d.consecutiveErrors, key)
+	}
+	return nil
+}
+
 func (d *ToolLoopDetector) observeEvent(ev *piJSONEvent, toolTarget string) error {
 	switch ev.Type {
 	case "tool_execution_start":

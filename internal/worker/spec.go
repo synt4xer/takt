@@ -18,6 +18,15 @@ const (
 	OutputFormatPiJSONL   = "pi_jsonl"
 )
 
+// OutputParserSpec configures structured JSON field extraction (dot-paths) for custom or built-in runners.
+type OutputParserSpec struct {
+	TextPaths  []string `json:"text_paths,omitempty"`
+	ToolPaths  []string `json:"tool_paths,omitempty"`
+	FilePaths  []string `json:"file_paths,omitempty"`
+	ErrorPaths []string `json:"error_paths,omitempty"`
+	UsagePath  string   `json:"usage_path,omitempty"`
+}
+
 // RunnerSpec declaratively describes how takt invokes an arbitrary CLI coding agent.
 type RunnerSpec struct {
 	Binary       string            `json:"binary"`
@@ -26,6 +35,7 @@ type RunnerSpec struct {
 	ThinkingArgs []string          `json:"thinking_args,omitempty"`
 	PromptMode   string            `json:"prompt_mode,omitempty"`
 	OutputFormat string            `json:"output_format,omitempty"`
+	OutputParser *OutputParserSpec `json:"output_parser,omitempty"`
 	Env          map[string]string `json:"env,omitempty"`
 	EnvAllow     []string          `json:"env_allow,omitempty"`
 	AuditArgs    []string          `json:"audit_args,omitempty"`

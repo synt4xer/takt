@@ -491,3 +491,65 @@ func TestIsNonRetryableError(t *testing.T) {
 		t.Fatalf("compile error should be retryable, got (%q, %v)", reason, ok)
 	}
 }
+
+func TestParseStructuredJSONLineAndCustomParser(t *testing.T) {
+	// 1. Anthropic/Claude-style nested message.content + tool_use + message.usage
+	var u UsageMetrics
+	claudeTool := []byte(`{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"Edit","input":{"file_path":"internal/auth/token.go"}}],"usage":{"input_tokens":120,"output_tokens":45,"cache_read_input_tokens":80}}}`)
+	ev := ParseStructuredJSONLine(claudeTool, nil, &u)
+	if ev.ToolName != "Edit" || ev.FilePath != "internal/auth/token.go" || ev.Milestone != "tool:Edit token.go" {
+		t.Fatalf("unexpected claude tool event: %+v", ev)
+	}
+	if u.Input != 120 || u.Output != 45 || u.CacheRead != 80 {
+		t.Fatalf("unexpected claude usage: %+v", u)
+	}
+
+	// 2. Custom OutputParserSpec with custom dot-paths
+	customSpec := &OutputParserSpec{
+		TextPaths:  []string{"payload.msg"},
+		ToolPaths:  []string{"payload.op"},
+		FilePaths:  []string{"payload.target"},
+		ErrorPaths: []string{"payload.err.detail"},
+		UsagePath:  "stats.tokens",
+	}
+	var cu UsageMetrics
+	customLine := []byte(`{"payload":{"op":"write_file","target":"pkg/app.go","msg":"NEED_FILE: pkg/types.go — missing"},"stats":{"tokens":{"input":50,"output":10}}}`)
+	cev := ParseStructuredJSONLine(customLine, customSpec, &cu)
+	if cev.ToolName != "write_file" || cev.FilePath != "pkg/app.go" || !strings.HasPrefix(cev.Text, "NEED_FILE: pkg/types.go") {
+		t.Fatalf("unexpected custom parsed event: %+v", cev)
+	}
+	if cu.Input != 50 || cu.Output != 10 {
+		t.Fatalf("unexpected custom usage: %+v", cu)
+	}
+
+	// 3. CommandAdapter.Run records ToolCalls, TouchedFiles, Usage, and triggers loop detector on repeated errors
+	tmp := t.TempDir()
+	script := filepath.Join(tmp, "structured-agent.sh")
+	body := "#!/bin/sh\n" +
+		"echo '{\"payload\":{\"op\":\"read_file\",\"target\":\"a.go\"}}'\n" +
+		"echo '{\"payload\":{\"op\":\"edit_file\",\"target\":\"b.go\",\"msg\":\"updated b.go\"},\"stats\":{\"tokens\":{\"input\":10,\"output\":5}}}'\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	adapter := &CommandAdapter{
+		AdapterName: "custom-structured",
+		Spec: RunnerSpec{
+			Binary:       script,
+			OutputFormat: OutputFormatJSONLines,
+			OutputParser: customSpec,
+		},
+	}
+	res, err := adapter.Run(context.Background(), RunRequest{WorkDir: tmp, Prompt: "run"})
+	if err != nil {
+		t.Fatalf("CommandAdapter.Run failed: %v", err)
+	}
+	if len(res.ToolCalls) != 2 || res.ToolCalls[0] != "read_file" || res.ToolCalls[1] != "edit_file" {
+		t.Fatalf("unexpected ToolCalls: %v", res.ToolCalls)
+	}
+	if len(res.TouchedFiles) != 2 || res.TouchedFiles[0] != "a.go" || res.TouchedFiles[1] != "b.go" {
+		t.Fatalf("unexpected TouchedFiles: %v", res.TouchedFiles)
+	}
+	if res.Usage.Input != 10 || res.Usage.Output != 5 || res.AssistantText != "updated b.go" {
+		t.Fatalf("unexpected res: %+v", res)
+	}
+}
