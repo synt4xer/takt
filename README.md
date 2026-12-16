@@ -5,7 +5,6 @@
 <p>
   <a href="https://github.com/synt4xer/takt/actions/workflows/ci.yml"><img src="https://github.com/synt4xer/takt/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="go.mod"><img src="https://img.shields.io/github/go-mod/go-version/synt4xer/takt" alt="Go Version" /></a>
-  <a href="https://goreportcard.com/report/github.com/synt4xer/takt"><img src="https://goreportcard.com/badge/github.com/synt4xer/takt" alt="Go Report Card" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/synt4xer/takt" alt="License" /></a>
 </p>
 
