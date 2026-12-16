@@ -188,3 +188,39 @@ func TestTargetedCheckNoTestsAndCrossModelAudit(t *testing.T) {
 		t.Fatalf("expected gate + auditor PASS, got %v", err)
 	}
 }
+
+func TestRunTargetedChecksConcurrentExecution(t *testing.T) {
+	wtDir := t.TempDir()
+	syncDir := t.TempDir()
+
+	barrier := func(self, peer string) string {
+		selfFile := filepath.Join(syncDir, self)
+		peerFile := filepath.Join(syncDir, peer)
+		return "touch '" + selfFile + "' && i=0; while [ ! -f '" + peerFile + "' ] && [ $i -lt 200 ]; do sleep 0.01; i=$((i+1)); done; test -f '" + peerFile + "'"
+	}
+
+	task := plan.Task{
+		ID:             "T-CONC",
+		TargetedChecks: []string{barrier("c1", "c2"), barrier("c2", "c1")},
+	}
+	if err := runTargetedChecks(context.Background(), wtDir, task); err != nil {
+		t.Fatalf("expected concurrent targeted_checks to pass barrier, got %v", err)
+	}
+}
+
+func TestRunTargetedChecksCancelsOnFirstError(t *testing.T) {
+	wtDir := t.TempDir()
+	task := plan.Task{
+		ID:             "T-CANCEL",
+		TargetedChecks: []string{"echo boom && exit 1", "sleep 5"},
+	}
+	start := time.Now()
+	err := runTargetedChecks(context.Background(), wtDir, task)
+	elapsed := time.Since(start)
+	if err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("expected boom failure, got %v", err)
+	}
+	if elapsed >= 2*time.Second {
+		t.Fatalf("expected sibling check to be cancelled quickly, took %s", elapsed)
+	}
+}

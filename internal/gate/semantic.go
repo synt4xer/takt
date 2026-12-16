@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -91,17 +92,8 @@ func RunDeterministicGate(ctx context.Context, wtDir string, t plan.Task, audito
 		return nil, err
 	}
 
-	for _, checkCmd := range t.TargetedChecks {
-		if strings.TrimSpace(checkCmd) == "" {
-			continue
-		}
-		out, err := RunShellCommand(ctx, wtDir, checkCmd, nil)
-		if err != nil {
-			return nil, fmt.Errorf("targeted_check %q failed: %w\n%s", checkCmd, err, TrimTailLines(out, maxErrorTailLines))
-		}
-		if !t.NonTestable && IsGoTestCommand(checkCmd) && strings.Contains(out, "[no tests to run]") {
-			return nil, fmt.Errorf("targeted_check %q produced [no tests to run] (dummy or unmatched test pattern)", checkCmd)
-		}
+	if err := runTargetedChecks(ctx, wtDir, t); err != nil {
+		return nil, err
 	}
 
 	if strings.TrimSpace(auditorModel) != "" {
@@ -111,6 +103,56 @@ func RunDeterministicGate(ctx context.Context, wtDir string, t plan.Task, audito
 	}
 
 	return changed, nil
+}
+
+func runTargetedChecks(ctx context.Context, wtDir string, t plan.Task) error {
+	var checks []string
+	for _, checkCmd := range t.TargetedChecks {
+		if strings.TrimSpace(checkCmd) != "" {
+			checks = append(checks, checkCmd)
+		}
+	}
+	if len(checks) == 0 {
+		return nil
+	}
+
+	runOne := func(checkCtx context.Context, checkCmd string) error {
+		out, err := RunShellCommand(checkCtx, wtDir, checkCmd, nil)
+		if err != nil {
+			return fmt.Errorf("targeted_check %q failed: %w\n%s", checkCmd, err, TrimTailLines(out, maxErrorTailLines))
+		}
+		if !t.NonTestable && IsGoTestCommand(checkCmd) && strings.Contains(out, "[no tests to run]") {
+			return fmt.Errorf("targeted_check %q produced [no tests to run] (dummy or unmatched test pattern)", checkCmd)
+		}
+		return nil
+	}
+
+	if len(checks) == 1 {
+		return runOne(ctx, checks[0])
+	}
+
+	checkCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		wg       sync.WaitGroup
+		errOnce  sync.Once
+		firstErr error
+	)
+	for _, checkCmd := range checks {
+		wg.Add(1)
+		go func(cmd string) {
+			defer wg.Done()
+			if err := runOne(checkCtx, cmd); err != nil {
+				errOnce.Do(func() {
+					firstErr = err
+					cancel()
+				})
+			}
+		}(checkCmd)
+	}
+	wg.Wait()
+	return firstErr
 }
 
 // ShouldSkipWaveChecks reports whether waveChecks can be skipped for waveTasks/waveChangedFiles.
