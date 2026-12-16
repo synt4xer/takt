@@ -1,6 +1,6 @@
 # `takt` Reference Guide
 
-`takt` is a zero-dependency Go CLI that orchestrates multi-task coding plans from `.agents/PLAN.json` using isolated `git worktree` sandboxes, DAG/wave scheduling, deterministic verification gates, and pluggable worker adapters.
+`takt` is a Go CLI that orchestrates multi-task coding plans from `.agents/PLAN.json` using isolated `git worktree` sandboxes, DAG/wave scheduling, deterministic verification gates, and pluggable worker adapters.
 
 ---
 
@@ -8,15 +8,17 @@
 
 ```text
 takt/
-├── main.go                  # Thin CLI entrypoint, flag parsing, preflight, -dry-run, subcommands
-├── main_test.go             # CLI, preflight, dry-run, and end-to-end integration tests
+├── cmd/
+│   ├── main.go              # Thin Cobra CLI entrypoint, flag parsing, preflight, -dry-run, subcommands
+│   ├── doctor.go            # Runner, sandbox, and environment diagnostics (`takt doctor`)
+│   └── main_test.go         # CLI, preflight, dry-run, and end-to-end integration tests
 ├── plan.schema.json         # JSON Schema for .agents/PLAN.json
 ├── docs/REFERENCE.md        # Detailed technical reference
 ├── skills/takt/SKILL.md     # Agent skill definition for authoring and running plans
 └── internal/
     ├── plan/                # Plan/RepoConfig loading, schema validation, DAG checks, AST/context slicing, prompt builder
     ├── vcs/                 # Git helpers, flock lock, worktree lifecycle, asset copy, allowlist inspection, rebase, prune
-    ├── worker/              # WorkerAdapter registry (pi, claude, codex, custom), env sanitization, OS sandbox, rate limiter, loop detector
+    ├── worker/              # WorkerAdapter registry (pi, opencode, commandcode, kiro, kilo, cursor, copilot, claude, codex, custom), env sanitization, OS sandbox, rate limiter, loop detector
     ├── verifier/            # Cross-model read-only diff auditor & structured verdict parser
     ├── gate/                # Deterministic task gate (gofmt, Go diff semantics, targeted_checks, wave_checks, shell syntax)
     ├── scheduler/           # Critical-path DAG priority scoring, retry/escalation loop, RunDAG & RunSingleTask
@@ -37,7 +39,7 @@ vcs (stdlib)          worker (stdlib)          verifier (vcs)
               ├─── telemetry (plan, vcs, worker)
               └─── scheduler (plan, vcs, worker, gate, telemetry, ui)
                      ▲
-                    main
+                    cmd (cobra)
 ```
 
 ---

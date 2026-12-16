@@ -1,13 +1,13 @@
 # takt
 
-`takt` is a zero-dependency Go CLI for orchestrating multi-task coding plans from `.agents/PLAN.json` using isolated `git worktree` sandboxes, DAG/wave scheduling, and deterministic verification gates.
+`takt` is a Go CLI for orchestrating multi-task coding plans from `.agents/PLAN.json` using isolated `git worktree` sandboxes, DAG/wave scheduling, and deterministic verification gates.
 
 ## Highlights
 
 - **Isolated Git Worktrees:** Executes each task in `.worktrees/<id>` on branch `wt/<id>`, verifies changes, and integrates onto `feature_branch`.
 - **Wave & DAG Scheduling:** Schedules ready tasks by critical-path priority up to `-concurrency` while enforcing disjoint `writable_files`.
 - **Deterministic Gate & Retries:** Enforces `writable_files` allowlists, `gofmt`, Go semantic diff checks, `targeted_checks`, optional cross-model diff auditing, rate-limit backoff, and loop/scope-expansion detection.
-- **Pluggable Workers & Sandboxing:** Supports `pi`, `claude`, `codex`, or custom `WorkerAdapter` runners, with sanitized worker environments and optional `-sandbox` (`sandbox-exec` / `bwrap`).
+- **Pluggable Workers & Sandboxing:** Supports `pi`, `opencode`, `commandcode`, `kiro`, `kilo`/`kilocode`, `cursor`, `copilot`/`github-copilot`, `claude`, `codex`, or custom `RunnerSpec`/`WorkerAdapter` runners, with sanitized worker environments and optional `-sandbox` (`sandbox-exec` / `bwrap`).
 - **Observability & Recovery:** Includes `-dry-run`, `-watch` live TUI, `retry` / `approve-scope` / `inspect` / `resume` subcommands, run ledgers, and historical recommendations.
 
 ## Quick Start
