@@ -737,8 +737,8 @@ func TestPiAdapterUnifiedPathParity(t *testing.T) {
 			TaskID:    "T12-term",
 			WorkDir:   t.TempDir(),
 			Prompt:    "go",
-			Timeout:   750 * time.Millisecond,
-			KillGrace: 2 * time.Second,
+			Timeout:   2 * time.Second,
+			KillGrace: 3 * time.Second,
 		})
 		if err == nil || !strings.Contains(err.Error(), "timeout") {
 			t.Fatalf("expected timeout error, got err=%v", err)
