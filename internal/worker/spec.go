@@ -36,9 +36,10 @@ type RunnerSpec struct {
 	PromptMode   string            `json:"prompt_mode,omitempty"`
 	OutputFormat string            `json:"output_format,omitempty"`
 	OutputParser *OutputParserSpec `json:"output_parser,omitempty"`
-	Env          map[string]string `json:"env,omitempty"`
-	EnvAllow     []string          `json:"env_allow,omitempty"`
-	AuditArgs    []string          `json:"audit_args,omitempty"`
+	Env              map[string]string `json:"env,omitempty"`
+	EnvAllow         []string          `json:"env_allow,omitempty"`
+	AuditArgs        []string          `json:"audit_args,omitempty"`
+	SandboxWriteDirs []string          `json:"sandbox_write_dirs,omitempty"`
 }
 
 // BinaryProvider is optionally implemented by WorkerAdapters backed by a CLI binary.
@@ -88,108 +89,118 @@ func newStructuredParser(usagePath string) *OutputParserSpec {
 func DefaultRunnerSpecs() map[string]RunnerSpec {
 	return map[string]RunnerSpec{
 		"opencode": {
-			Binary:       "opencode",
-			Args:         []string{"run", "--auto", "--format", "json"},
-			ModelArgs:    []string{"--model", "{{model}}"},
-			PromptMode:   PromptModeArg,
-			OutputFormat: OutputFormatJSONLines,
-			OutputParser: newStructuredParser("part.tokens"),
+			Binary:           "opencode",
+			Args:             []string{"run", "--auto", "--format", "json"},
+			ModelArgs:        []string{"--model", "{{model}}"},
+			PromptMode:       PromptModeArg,
+			OutputFormat:     OutputFormatJSONLines,
+			OutputParser:     newStructuredParser("part.tokens"),
+			SandboxWriteDirs: []string{".opencode", ".config/opencode", ".local/share/opencode"},
 			// opencode has no dedicated --no-tools flag; the built-in plan agent is read-only
 			// and omits --auto so mutations are never auto-approved during audits.
 			AuditArgs: []string{"run", "--format", "json", "--agent", "plan"},
 		},
 		"commandcode": {
-			Binary:       "cmd",
-			Args:         []string{"-p", "{{prompt}}", "--skip-onboarding", "--verbose", "--output-format", "json"},
-			ModelArgs:    []string{"--model", "{{model}}"},
-			PromptMode:   PromptModeArg,
-			OutputFormat: OutputFormatJSONLines,
-			OutputParser: newStructuredParser("usage"),
+			Binary:           "cmd",
+			Args:             []string{"-p", "{{prompt}}", "--skip-onboarding", "--verbose", "--output-format", "json"},
+			ModelArgs:        []string{"--model", "{{model}}"},
+			PromptMode:       PromptModeArg,
+			OutputFormat:     OutputFormatJSONLines,
+			OutputParser:     newStructuredParser("usage"),
+			SandboxWriteDirs: []string{".commandcode", ".config/commandcode"},
 			// --plan starts Command Code in read-only exploration mode.
 			AuditArgs: []string{"-p", "{{prompt}}", "--skip-onboarding", "--output-format", "json", "--plan"},
 		},
 		"kiro": {
-			Binary:       "kiro-cli",
-			Args:         []string{"chat", "--no-interactive", "--v3", "--output-format", "stream-json"},
-			PromptMode:   PromptModeArg,
-			EnvAllow:     []string{"KIRO_API_KEY"},
-			OutputFormat: OutputFormatJSONLines,
-			OutputParser: newStructuredParser("usage"),
+			Binary:           "kiro-cli",
+			Args:             []string{"chat", "--no-interactive", "--v3", "--output-format", "stream-json"},
+			PromptMode:       PromptModeArg,
+			EnvAllow:         []string{"KIRO_API_KEY"},
+			OutputFormat:     OutputFormatJSONLines,
+			OutputParser:     newStructuredParser("usage"),
+			SandboxWriteDirs: []string{".kiro", ".config/kiro", ".local/share/kiro"},
 			// kiro-cli lacks a dedicated --no-tools flag; an empty --trust-tools list keeps
 			// every tool untrusted so non-interactive audits cannot modify the worktree.
 			AuditArgs: []string{"chat", "--no-interactive", "--v3", "--output-format", "stream-json", "--trust-tools="},
 		},
 		"kilo": {
-			Binary:       "kilo",
-			Args:         []string{"run", "--auto", "--format", "json"},
-			ModelArgs:    []string{"--model", "{{model}}"},
-			PromptMode:   PromptModeArg,
-			OutputFormat: OutputFormatJSONLines,
-			OutputParser: newStructuredParser("part.tokens"),
+			Binary:           "kilo",
+			Args:             []string{"run", "--auto", "--format", "json"},
+			ModelArgs:        []string{"--model", "{{model}}"},
+			PromptMode:       PromptModeArg,
+			OutputFormat:     OutputFormatJSONLines,
+			OutputParser:     newStructuredParser("part.tokens"),
+			SandboxWriteDirs: []string{".kilocode", ".config/kilo", ".local/share/kilo"},
 			// kilo has no dedicated --no-tools flag; its built-in ask agent is read-only and
 			// audit args omit --auto so edits and shell commands are not auto-approved.
 			AuditArgs: []string{"run", "--format", "json", "--agent", "ask"},
 		},
 		"kilocode": {
-			Binary:       "kilo",
-			Args:         []string{"run", "--auto", "--format", "json"},
-			ModelArgs:    []string{"--model", "{{model}}"},
-			PromptMode:   PromptModeArg,
-			OutputFormat: OutputFormatJSONLines,
-			OutputParser: newStructuredParser("part.tokens"),
+			Binary:           "kilo",
+			Args:             []string{"run", "--auto", "--format", "json"},
+			ModelArgs:        []string{"--model", "{{model}}"},
+			PromptMode:       PromptModeArg,
+			OutputFormat:     OutputFormatJSONLines,
+			OutputParser:     newStructuredParser("part.tokens"),
+			SandboxWriteDirs: []string{".kilocode", ".config/kilo", ".local/share/kilo"},
 			// kilo has no dedicated --no-tools flag; its built-in ask agent is read-only and
 			// audit args omit --auto so edits and shell commands are not auto-approved.
 			AuditArgs: []string{"run", "--format", "json", "--agent", "ask"},
 		},
 		"cursor": {
-			Binary:       "cursor-agent",
-			Args:         []string{"-p", "--trust", "--force", "--output-format", "stream-json"},
-			ModelArgs:    []string{"--model", "{{model}}"},
-			PromptMode:   PromptModeArg,
-			OutputFormat: OutputFormatJSONLines,
-			OutputParser: newStructuredParser("usage"),
+			Binary:           "cursor-agent",
+			Args:             []string{"-p", "--trust", "--force", "--output-format", "stream-json"},
+			ModelArgs:        []string{"--model", "{{model}}"},
+			PromptMode:       PromptModeArg,
+			OutputFormat:     OutputFormatJSONLines,
+			OutputParser:     newStructuredParser("usage"),
+			SandboxWriteDirs: []string{".cursor", ".config/Cursor"},
 			// --mode=ask is Cursor's read-only mode and --force is intentionally omitted.
 			AuditArgs: []string{"-p", "--trust", "--mode=ask", "--output-format", "stream-json"},
 		},
 		"claude": {
-			Binary:       "claude",
-			Args:         []string{"-p", "{{prompt}}", "--output-format", "stream-json", "--verbose"},
-			ModelArgs:    []string{"--model", "{{model}}"},
-			PromptMode:   PromptModeArg,
-			OutputFormat: OutputFormatJSONLines,
-			OutputParser: newStructuredParser("message.usage"),
+			Binary:           "claude",
+			Args:             []string{"-p", "{{prompt}}", "--output-format", "stream-json", "--verbose"},
+			ModelArgs:        []string{"--model", "{{model}}"},
+			PromptMode:       PromptModeArg,
+			OutputFormat:     OutputFormatJSONLines,
+			OutputParser:     newStructuredParser("message.usage"),
+			SandboxWriteDirs: []string{".claude", ".claude.json"},
 			// plan permission mode restricts Claude to read-only exploration.
 			AuditArgs: []string{"-p", "{{prompt}}", "--output-format", "stream-json", "--verbose", "--permission-mode", "plan"},
 		},
 		"codex": {
-			Binary:       "codex",
-			Args:         []string{"exec", "--json", "{{prompt}}"},
-			ModelArgs:    []string{"--model", "{{model}}"},
-			PromptMode:   PromptModeArg,
-			OutputFormat: OutputFormatJSONLines,
-			OutputParser: newStructuredParser("usage"),
+			Binary:           "codex",
+			Args:             []string{"exec", "--json", "{{prompt}}"},
+			ModelArgs:        []string{"--model", "{{model}}"},
+			PromptMode:       PromptModeArg,
+			OutputFormat:     OutputFormatJSONLines,
+			OutputParser:     newStructuredParser("usage"),
+			SandboxWriteDirs: []string{".codex"},
 			// Codex read-only sandbox forbids filesystem writes during audits.
 			AuditArgs: []string{"exec", "--json", "--sandbox", "read-only", "{{prompt}}"},
 		},
 		"copilot": {
-			Binary:       "copilot",
-			Args:         []string{"-p", "{{prompt}}", "--allow-all-tools", "--output-format", "json"},
-			ModelArgs:    []string{"--model", "{{model}}"},
-			PromptMode:   PromptModeArg,
-			OutputFormat: OutputFormatJSONLines,
-			OutputParser: newStructuredParser("usage"),
-			EnvAllow:     []string{"COPILOT_GITHUB_TOKEN"},
+			Binary:           "copilot",
+			Args:             []string{"-p", "{{prompt}}", "--allow-all-tools", "--output-format", "json"},
+			ModelArgs:        []string{"--model", "{{model}}"},
+			PromptMode:       PromptModeArg,
+			OutputFormat:     OutputFormatJSONLines,
+			OutputParser:     newStructuredParser("usage"),
+			EnvAllow:         []string{"COPILOT_GITHUB_TOKEN"},
+			SandboxWriteDirs: []string{".copilot", ".config/github-copilot"},
 			// copilot lacks a single --no-tools/read-only flag; allow only read and deny writes/shell.
 			AuditArgs: []string{"-p", "{{prompt}}", "--output-format", "json", "--allow-tool=read", "--deny-tool=write", "--deny-tool=shell"},
 		},
 		"github-copilot": {
-			Binary:       "copilot",
-			Args:         []string{"-p", "{{prompt}}", "--allow-all-tools", "--output-format", "json"},
-			ModelArgs:    []string{"--model", "{{model}}"},
-			PromptMode:   PromptModeArg,
-			OutputFormat: OutputFormatJSONLines,
-			OutputParser: newStructuredParser("usage"),
-			EnvAllow:     []string{"COPILOT_GITHUB_TOKEN"},
+			Binary:           "copilot",
+			Args:             []string{"-p", "{{prompt}}", "--allow-all-tools", "--output-format", "json"},
+			ModelArgs:        []string{"--model", "{{model}}"},
+			PromptMode:       PromptModeArg,
+			OutputFormat:     OutputFormatJSONLines,
+			OutputParser:     newStructuredParser("usage"),
+			EnvAllow:         []string{"COPILOT_GITHUB_TOKEN"},
+			SandboxWriteDirs: []string{".copilot", ".config/github-copilot"},
 			// copilot lacks a single --no-tools/read-only flag; allow only read and deny writes/shell.
 			AuditArgs: []string{"-p", "{{prompt}}", "--output-format", "json", "--allow-tool=read", "--deny-tool=write", "--deny-tool=shell"},
 		},

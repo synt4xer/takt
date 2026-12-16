@@ -763,3 +763,39 @@ func TestPiAdapterUnifiedPathParity(t *testing.T) {
 		}
 	})
 }
+
+func TestWrapSandboxCmdWithWriteDirs(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	wtDir := t.TempDir()
+
+	if err := CheckSandboxAvailable(); err != nil {
+		t.Skipf("sandbox wrapper not available: %v", err)
+	}
+
+	specs := DefaultRunnerSpecs()
+	claudeSpec, ok := specs["claude"]
+	if !ok {
+		t.Fatal("expected claude in DefaultRunnerSpecs")
+	}
+	if len(claudeSpec.SandboxWriteDirs) == 0 {
+		t.Fatal("expected claude SandboxWriteDirs to be populated")
+	}
+
+	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd, err := WrapSandboxCmdWithWriteDirs(context.Background(), wtDir, true, claudeSpec.SandboxWriteDirs, "echo", "ok")
+	if err != nil {
+		t.Fatalf("WrapSandboxCmdWithWriteDirs failed: %v", err)
+	}
+	joined := strings.Join(cmd.Args, " ")
+	wantClaudeDir := filepath.Join(home, ".claude")
+	if !strings.Contains(joined, wantClaudeDir) {
+		t.Fatalf("expected sandbox args to allow %q, got: %s", wantClaudeDir, joined)
+	}
+	if strings.Contains(joined, filepath.Join(home, ".pi")) {
+		t.Fatalf("expected claude sandbox args not to include unrelated ~/.pi, got: %s", joined)
+	}
+}

@@ -177,13 +177,14 @@ func (p *PiAdapter) Run(ctx context.Context, req RunRequest) (RunResult, error) 
 
 func piRunnerSpec() RunnerSpec {
 	return RunnerSpec{
-		Binary:       "pi",
-		Args:         []string{"--mode", "json", "-p", "--no-session", "--tools", "read,bash,edit,write,grep,find,ls"},
-		ModelArgs:    []string{"--model", "{{model}}"},
-		ThinkingArgs: []string{"--thinking", "{{thinking}}"},
-		PromptMode:   PromptModeArg,
-		OutputFormat: OutputFormatPiJSONL,
-		AuditArgs:    []string{"-p", "--no-session", "--no-tools"},
+		Binary:           "pi",
+		Args:             []string{"--mode", "json", "-p", "--no-session", "--tools", "read,bash,edit,write,grep,find,ls"},
+		ModelArgs:        []string{"--model", "{{model}}"},
+		ThinkingArgs:     []string{"--thinking", "{{thinking}}"},
+		PromptMode:       PromptModeArg,
+		OutputFormat:     OutputFormatPiJSONL,
+		AuditArgs:        []string{"-p", "--no-session", "--no-tools"},
+		SandboxWriteDirs: []string{".pi"},
 	}
 }
 
@@ -227,7 +228,7 @@ func (c *CommandAdapter) Run(ctx context.Context, req RunRequest) (RunResult, er
 		args, useStdin = c.Spec.BuildArgs(req, req.AuditMode)
 	}
 
-	cmd, sbErr := WrapSandboxCmd(workerCtx, req.WorkDir, req.Sandbox, binary, args...)
+	cmd, sbErr := WrapSandboxCmdWithWriteDirs(workerCtx, req.WorkDir, req.Sandbox, c.Spec.SandboxWriteDirs, binary, args...)
 	if sbErr != nil {
 		return RunResult{Duration: time.Since(start)}, sbErr
 	}
@@ -861,8 +862,38 @@ func CheckSandboxAvailable() error {
 	}
 }
 
+func resolveSandboxWriteDirs(home string, extraDirs []string) []string {
+	var out []string
+	for _, raw := range extraDirs {
+		d := strings.TrimSpace(raw)
+		if d == "" {
+			continue
+		}
+		if strings.HasPrefix(d, "~/") {
+			if home == "" {
+				continue
+			}
+			d = filepath.Join(home, d[2:])
+		} else if !filepath.IsAbs(d) {
+			if home == "" {
+				continue
+			}
+			d = filepath.Join(home, d)
+		}
+		out = append(out, filepath.Clean(d))
+	}
+	return out
+}
+
 // WrapSandboxCmd builds an exec.Cmd optionally wrapped in macOS sandbox-exec or Linux bwrap.
 func WrapSandboxCmd(ctx context.Context, wtDir string, sandbox bool, name string, args ...string) (*exec.Cmd, error) {
+	return WrapSandboxCmdWithWriteDirs(ctx, wtDir, sandbox, nil, name, args...)
+}
+
+// WrapSandboxCmdWithWriteDirs builds an exec.Cmd optionally wrapped in macOS sandbox-exec
+// or Linux bwrap, granting write access to the worktree, shared caches, and runner-specific
+// SandboxWriteDirs.
+func WrapSandboxCmdWithWriteDirs(ctx context.Context, wtDir string, sandbox bool, extraWriteDirs []string, name string, args ...string) (*exec.Cmd, error) {
 	if !sandbox {
 		return exec.CommandContext(ctx, name, args...), nil
 	}
@@ -873,6 +904,12 @@ func WrapSandboxCmd(ctx context.Context, wtDir string, sandbox bool, name string
 	if r, err := filepath.EvalSymlinks(wtDir); err == nil {
 		resolvedWT = r
 	}
+	home, homeErr := os.UserHomeDir()
+	if homeErr != nil {
+		home = ""
+	}
+	runnerDirs := resolveSandboxWriteDirs(home, extraWriteDirs)
+
 	switch runtime.GOOS {
 	case "darwin":
 		if _, err := exec.LookPath("sandbox-exec"); err != nil {
@@ -886,15 +923,15 @@ func WrapSandboxCmd(ctx context.Context, wtDir string, sandbox bool, name string
 			"/private/tmp",
 			os.TempDir(),
 		}
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
+		if home != "" {
 			writeDirs = append(writeDirs,
-				filepath.Join(home, ".pi"),
 				filepath.Join(home, ".cache"),
 				filepath.Join(home, ".npm"),
 				filepath.Join(home, "Library", "Caches"),
 				filepath.Join(home, "go"),
 			)
 		}
+		writeDirs = append(writeDirs, runnerDirs...)
 		if gopath := os.Getenv("GOPATH"); gopath != "" {
 			writeDirs = append(writeDirs, gopath)
 		}
@@ -927,12 +964,22 @@ func WrapSandboxCmd(ctx context.Context, wtDir string, sandbox bool, name string
 			"--tmpfs", "/tmp",
 			"--bind", resolvedWT, resolvedWT,
 		}
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			for _, sub := range []string{".pi", ".cache", ".npm", "go"} {
-				p := filepath.Join(home, sub)
-				if _, err := os.Stat(p); err == nil {
-					bwrapArgs = append(bwrapArgs, "--bind", p, p)
-				}
+		var bindDirs []string
+		if home != "" {
+			for _, sub := range []string{".cache", ".npm", "go"} {
+				bindDirs = append(bindDirs, filepath.Join(home, sub))
+			}
+		}
+		bindDirs = append(bindDirs, runnerDirs...)
+		seen := make(map[string]bool, len(bindDirs))
+		for _, p := range bindDirs {
+			p = filepath.Clean(p)
+			if p == "" || seen[p] {
+				continue
+			}
+			seen[p] = true
+			if _, err := os.Stat(p); err == nil {
+				bwrapArgs = append(bwrapArgs, "--bind", p, p)
 			}
 		}
 		bwrapArgs = append(bwrapArgs, "--die-with-parent", "--", name)
