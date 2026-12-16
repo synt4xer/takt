@@ -454,3 +454,67 @@ func TestRunDAGWaveChecksFailFastPreventsNextWave(t *testing.T) {
 		t.Fatalf("expected only T1 to run, got %v", called)
 	}
 }
+
+func TestRunDAGIntegrateFailedDoesNotInfiniteLoop(t *testing.T) {
+	repo := initSchedulerTestGitRepo(t)
+	planPath := filepath.Join(repo, "PLAN.json")
+	p := &plan.Plan{
+		Runner: "stub",
+		Tasks: []plan.Task{
+			{
+				ID:             "T1",
+				Title:          "Empty commit message triggers integrate failure",
+				Wave:           1,
+				Status:         plan.StatusTodo,
+				CommitMessage:  "",
+				WritableFiles:  []string{"w1.go"},
+				TargetedChecks: []string{"test -f w1.go"},
+			},
+		},
+	}
+	if err := plan.SavePlan(planPath, p); err != nil {
+		t.Fatalf("SavePlan: %v", err)
+	}
+
+	var calls int
+	var mu sync.Mutex
+	reg := worker.NewRegistry()
+	reg.Register(&stubWorkerAdapter{
+		name: "stub",
+		fn: func(ctx context.Context, req worker.RunRequest) (worker.RunResult, error) {
+			mu.Lock()
+			calls++
+			mu.Unlock()
+			if err := os.WriteFile(filepath.Join(req.WorkDir, "w1.go"), []byte("package main\n"), 0o644); err != nil {
+				return worker.RunResult{}, err
+			}
+			return worker.RunResult{}, nil
+		},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	cfg := RunConfig{
+		PlanPath:    planPath,
+		ReviewPath:  filepath.Join(repo, ".agents", "REVIEW.md"),
+		Concurrency: 1,
+		Runner:      "stub",
+		Timeout:     5 * time.Second,
+	}
+	err := RunDAG(ctx, repo, cfg, p, "", map[string]telemetry.TaskExecStats{}, nil, "run-integrate-fail", reg)
+	if err == nil {
+		t.Fatal("expected RunDAG to fail on integration error")
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("RunDAG timed out (possible infinite loop): %v", ctx.Err())
+	}
+	if p.Tasks[0].Status != plan.StatusIntegrateFailed {
+		t.Fatalf("expected task status %q, got %q", plan.StatusIntegrateFailed, p.Tasks[0].Status)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("expected worker to run once, got %d", calls)
+	}
+}

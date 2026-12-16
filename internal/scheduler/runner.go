@@ -452,6 +452,7 @@ func RunDAG(
 
 	doneCh := make(chan dagResult, len(p.Tasks))
 	running := make(map[int]bool)
+	integrateFailedInRun := make(map[string]bool)
 	checkedWaves := make(map[int]bool)
 	waveCheckCh := make(map[int]chan error)
 	waveCheckDone := make(map[int]bool)
@@ -493,9 +494,12 @@ func RunDAG(
 				schedTasks[i].WritableFiles = p.Tasks[i].WritableFiles
 			}
 			planMu.Unlock()
-			runningByID := make(map[string]bool, len(running))
+			runningByID := make(map[string]bool, len(running)+len(integrateFailedInRun))
 			for idx := range running {
 				runningByID[schedTasks[idx].ID] = true
+			}
+			for id := range integrateFailedInRun {
+				runningByID[id] = true
 			}
 			ready := SelectReadyDAGTasksWithScores(schedTasks, runningByID, cfg.Concurrency, critDepth, fanOut, func(selected []plan.Task, cand plan.Task) bool {
 				return !plan.OverlapsAnyTask(cand, selected)
@@ -649,6 +653,7 @@ func RunDAG(
 		}
 		res.phases.Integrate += time.Since(intStart).Seconds()
 		if intErr != nil {
+			integrateFailedInRun[t.ID] = true
 			planMu.Lock()
 			p.Tasks[res.idx].Status = plan.StatusIntegrateFailed
 			p.Tasks[res.idx].LastError = gate.TrimTailLines(intErr.Error(), maxErrorTailLines)
