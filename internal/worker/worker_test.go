@@ -815,7 +815,7 @@ func TestBuildArgsLargePromptStdinFallback(t *testing.T) {
 	largePrompt := strings.Repeat("x", 128*1024+1)
 	specs := DefaultRunnerSpecs()
 
-	for _, name := range []string{"opencode", "claude", "codex", "kiro", "kilo", "cursor"} {
+	for _, name := range []string{"opencode", "commandcode", "claude", "codex", "kiro", "kilo", "cursor"} {
 		spec := specs[name]
 		args, useStdin := spec.BuildArgs(RunRequest{Prompt: largePrompt, Model: "m1"}, false)
 		if !useStdin {

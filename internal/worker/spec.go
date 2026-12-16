@@ -115,6 +115,7 @@ func DefaultRunnerSpecs() map[string]RunnerSpec {
 			OutputFormat:     OutputFormatJSONLines,
 			OutputParser:     newStructuredParser("usage"),
 			SandboxWriteDirs: []string{".commandcode", ".config/commandcode"},
+			StdinFallback:    true,
 			// --plan starts Command Code in read-only exploration mode.
 			AuditArgs: []string{"-p", "{{prompt}}", "--skip-onboarding", "--output-format", "json", "--plan"},
 		},
@@ -203,6 +204,8 @@ func DefaultRunnerSpecs() map[string]RunnerSpec {
 			OutputParser:     newStructuredParser("usage"),
 			EnvAllow:         []string{"COPILOT_GITHUB_TOKEN"},
 			SandboxWriteDirs: []string{".copilot", ".config/github-copilot"},
+			// copilot -p requires a prompt argument and ignores stdin when -p is present,
+			// so StdinFallback stays disabled.
 			// copilot lacks a single --no-tools/read-only flag; allow only read and deny writes/shell.
 			AuditArgs: []string{"-p", "{{prompt}}", "--output-format", "json", "--allow-tool=read", "--deny-tool=write", "--deny-tool=shell"},
 		},
@@ -215,6 +218,8 @@ func DefaultRunnerSpecs() map[string]RunnerSpec {
 			OutputParser:     newStructuredParser("usage"),
 			EnvAllow:         []string{"COPILOT_GITHUB_TOKEN"},
 			SandboxWriteDirs: []string{".copilot", ".config/github-copilot"},
+			// copilot -p requires a prompt argument and ignores stdin when -p is present,
+			// so StdinFallback stays disabled.
 			// copilot lacks a single --no-tools/read-only flag; allow only read and deny writes/shell.
 			AuditArgs: []string{"-p", "{{prompt}}", "--output-format", "json", "--allow-tool=read", "--deny-tool=write", "--deny-tool=shell"},
 		},
