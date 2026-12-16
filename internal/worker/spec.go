@@ -45,6 +45,7 @@ type RunnerSpec struct {
 	AuditArgs        []string          `json:"audit_args,omitempty"`
 	SandboxWriteDirs []string          `json:"sandbox_write_dirs,omitempty"`
 	StdinFallback    bool              `json:"stdin_fallback,omitempty"`
+	StdinArgs        []string          `json:"stdin_args,omitempty"`
 }
 
 // BinaryProvider is optionally implemented by WorkerAdapters backed by a CLI binary.
@@ -188,6 +189,8 @@ func DefaultRunnerSpecs() map[string]RunnerSpec {
 			OutputFormat:     OutputFormatJSONLines,
 			OutputParser:     newStructuredParser("usage"),
 			SandboxWriteDirs: []string{".codex"},
+			StdinFallback:    true,
+			StdinArgs:        []string{"-"},
 			// Codex read-only sandbox forbids filesystem writes during audits.
 			AuditArgs: []string{"exec", "--json", "--sandbox", "read-only", "{{prompt}}"},
 		},
@@ -297,7 +300,9 @@ func (s RunnerSpec) BuildArgs(req RunRequest, forAudit bool) ([]string, bool) {
 		}
 	}
 
-	if !useStdin && !promptPlaced && req.Prompt != "" {
+	if useStdin && len(s.StdinArgs) > 0 {
+		args = append(args, s.StdinArgs...)
+	} else if !useStdin && !promptPlaced && req.Prompt != "" {
 		args = append(args, req.Prompt)
 	}
 	return args, useStdin

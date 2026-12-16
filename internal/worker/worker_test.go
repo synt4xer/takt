@@ -815,7 +815,7 @@ func TestBuildArgsLargePromptStdinFallback(t *testing.T) {
 	largePrompt := strings.Repeat("x", 128*1024+1)
 	specs := DefaultRunnerSpecs()
 
-	for _, name := range []string{"opencode", "claude", "kiro", "kilo", "cursor"} {
+	for _, name := range []string{"opencode", "claude", "codex", "kiro", "kilo", "cursor"} {
 		spec := specs[name]
 		args, useStdin := spec.BuildArgs(RunRequest{Prompt: largePrompt, Model: "m1"}, false)
 		if !useStdin {
@@ -825,6 +825,22 @@ func TestBuildArgsLargePromptStdinFallback(t *testing.T) {
 			if strings.Contains(a, largePrompt) {
 				t.Fatalf("%s: expected large prompt not to appear in CLI args when using stdin", name)
 			}
+		}
+		if name == "codex" && (len(args) == 0 || args[len(args)-1] != "-") {
+			t.Fatalf("codex: expected trailing '-' stdin arg, got %v", args)
+		}
+	}
+
+	codexSmallArgs, codexSmallStdin := specs["codex"].BuildArgs(RunRequest{Prompt: "hello", Model: "m1"}, false)
+	if codexSmallStdin {
+		t.Fatalf("codex: expected small prompt not to use stdin")
+	}
+	if len(codexSmallArgs) < 3 || codexSmallArgs[2] != "hello" {
+		t.Fatalf("codex: expected small prompt at args[2], got %v", codexSmallArgs)
+	}
+	for _, a := range codexSmallArgs {
+		if a == "-" {
+			t.Fatalf("codex: unexpected '-' arg for small prompt: %v", codexSmallArgs)
 		}
 	}
 
