@@ -46,81 +46,152 @@ type BinaryProvider interface {
 	BinaryName() string
 }
 
+var (
+	structuredTextPaths = []string{
+		"text", "content", "result", "delta", "message.content", "part.text",
+		"data.text", "delta.text", "data.content", "item.text",
+	}
+	structuredToolPaths = []string{
+		"tool", "toolName", "tool_name", "name", "part.tool", "part.name",
+		"part.tool_name", "tool_use.name", "call.tool", "item.name", "item.tool",
+		"item.tool_name", "data.tool", "data.toolName", "data.tool_name",
+		"data.name", "message.tool",
+	}
+	structuredFilePaths = []string{
+		"file", "path", "file_path", "filePath", "target_file", "input.file_path", "input.filePath", "input.path",
+		"args.path", "args.filePath", "arguments.path", "arguments.filePath", "part.state.input.file_path",
+		"part.state.input.filePath", "part.state.input.path", "part.input.file_path", "part.input.filePath",
+		"part.input.path", "item.path", "item.file_path", "item.filePath", "data.path", "data.file_path",
+		"data.filePath", "data.arguments.path", "data.arguments.file_path", "data.arguments.filePath",
+	}
+	structuredErrorPaths = []string{
+		"error.message", "error", "err", "message.error", "part.error",
+		"item.error", "data.error",
+	}
+)
+
+// newStructuredParser builds a fresh OutputParserSpec shared by built-in JSONL presets.
+func newStructuredParser(usagePath string) *OutputParserSpec {
+	if strings.TrimSpace(usagePath) == "" {
+		usagePath = "usage"
+	}
+	return &OutputParserSpec{
+		TextPaths:  append([]string(nil), structuredTextPaths...),
+		ToolPaths:  append([]string(nil), structuredToolPaths...),
+		FilePaths:  append([]string(nil), structuredFilePaths...),
+		ErrorPaths: append([]string(nil), structuredErrorPaths...),
+		UsagePath:  usagePath,
+	}
+}
+
 // DefaultRunnerSpecs returns built-in declarative CLI runner presets.
 func DefaultRunnerSpecs() map[string]RunnerSpec {
 	return map[string]RunnerSpec{
 		"opencode": {
 			Binary:       "opencode",
-			Args:         []string{"run", "--auto"},
+			Args:         []string{"run", "--auto", "--format", "json"},
 			ModelArgs:    []string{"--model", "{{model}}"},
 			PromptMode:   PromptModeArg,
-			OutputFormat: OutputFormatText,
+			OutputFormat: OutputFormatJSONLines,
+			OutputParser: newStructuredParser("part.tokens"),
+			// opencode has no dedicated --no-tools flag; the built-in plan agent is read-only
+			// and omits --auto so mutations are never auto-approved during audits.
+			AuditArgs: []string{"run", "--format", "json", "--agent", "plan"},
 		},
 		"commandcode": {
 			Binary:       "cmd",
-			Args:         []string{"-p", "{{prompt}}", "--skip-onboarding", "--verbose"},
+			Args:         []string{"-p", "{{prompt}}", "--skip-onboarding", "--verbose", "--output-format", "json"},
 			ModelArgs:    []string{"--model", "{{model}}"},
 			PromptMode:   PromptModeArg,
-			OutputFormat: OutputFormatText,
+			OutputFormat: OutputFormatJSONLines,
+			OutputParser: newStructuredParser("usage"),
+			// --plan starts Command Code in read-only exploration mode.
+			AuditArgs: []string{"-p", "{{prompt}}", "--skip-onboarding", "--output-format", "json", "--plan"},
 		},
 		"kiro": {
 			Binary:       "kiro-cli",
-			Args:         []string{"chat", "--no-interactive"},
+			Args:         []string{"chat", "--no-interactive", "--v3", "--output-format", "stream-json"},
 			PromptMode:   PromptModeArg,
 			EnvAllow:     []string{"KIRO_API_KEY"},
-			OutputFormat: OutputFormatText,
+			OutputFormat: OutputFormatJSONLines,
+			OutputParser: newStructuredParser("usage"),
+			// kiro-cli lacks a dedicated --no-tools flag; an empty --trust-tools list keeps
+			// every tool untrusted so non-interactive audits cannot modify the worktree.
+			AuditArgs: []string{"chat", "--no-interactive", "--v3", "--output-format", "stream-json", "--trust-tools="},
 		},
 		"kilo": {
 			Binary:       "kilo",
-			Args:         []string{"run", "--auto"},
+			Args:         []string{"run", "--auto", "--format", "json"},
 			ModelArgs:    []string{"--model", "{{model}}"},
 			PromptMode:   PromptModeArg,
-			OutputFormat: OutputFormatText,
+			OutputFormat: OutputFormatJSONLines,
+			OutputParser: newStructuredParser("part.tokens"),
+			// kilo has no dedicated --no-tools flag; its built-in ask agent is read-only and
+			// audit args omit --auto so edits and shell commands are not auto-approved.
+			AuditArgs: []string{"run", "--format", "json", "--agent", "ask"},
 		},
 		"kilocode": {
 			Binary:       "kilo",
-			Args:         []string{"run", "--auto"},
+			Args:         []string{"run", "--auto", "--format", "json"},
 			ModelArgs:    []string{"--model", "{{model}}"},
 			PromptMode:   PromptModeArg,
-			OutputFormat: OutputFormatText,
+			OutputFormat: OutputFormatJSONLines,
+			OutputParser: newStructuredParser("part.tokens"),
+			// kilo has no dedicated --no-tools flag; its built-in ask agent is read-only and
+			// audit args omit --auto so edits and shell commands are not auto-approved.
+			AuditArgs: []string{"run", "--format", "json", "--agent", "ask"},
 		},
 		"cursor": {
 			Binary:       "cursor-agent",
-			Args:         []string{"-p", "--trust", "--force"},
+			Args:         []string{"-p", "--trust", "--force", "--output-format", "stream-json"},
 			ModelArgs:    []string{"--model", "{{model}}"},
 			PromptMode:   PromptModeArg,
-			OutputFormat: OutputFormatText,
-			AuditArgs:    []string{"-p", "--trust", "--mode=ask"},
+			OutputFormat: OutputFormatJSONLines,
+			OutputParser: newStructuredParser("usage"),
+			// --mode=ask is Cursor's read-only mode and --force is intentionally omitted.
+			AuditArgs: []string{"-p", "--trust", "--mode=ask", "--output-format", "stream-json"},
 		},
 		"claude": {
 			Binary:       "claude",
-			Args:         []string{"-p", "{{prompt}}"},
+			Args:         []string{"-p", "{{prompt}}", "--output-format", "stream-json", "--verbose"},
 			ModelArgs:    []string{"--model", "{{model}}"},
 			PromptMode:   PromptModeArg,
-			OutputFormat: OutputFormatText,
+			OutputFormat: OutputFormatJSONLines,
+			OutputParser: newStructuredParser("message.usage"),
+			// plan permission mode restricts Claude to read-only exploration.
+			AuditArgs: []string{"-p", "{{prompt}}", "--output-format", "stream-json", "--verbose", "--permission-mode", "plan"},
 		},
 		"codex": {
 			Binary:       "codex",
-			Args:         []string{"exec", "{{prompt}}"},
+			Args:         []string{"exec", "--json", "{{prompt}}"},
 			ModelArgs:    []string{"--model", "{{model}}"},
 			PromptMode:   PromptModeArg,
-			OutputFormat: OutputFormatText,
+			OutputFormat: OutputFormatJSONLines,
+			OutputParser: newStructuredParser("usage"),
+			// Codex read-only sandbox forbids filesystem writes during audits.
+			AuditArgs: []string{"exec", "--json", "--sandbox", "read-only", "{{prompt}}"},
 		},
 		"copilot": {
 			Binary:       "copilot",
-			Args:         []string{"-p", "{{prompt}}", "--allow-all-tools"},
+			Args:         []string{"-p", "{{prompt}}", "--allow-all-tools", "--output-format", "json"},
 			ModelArgs:    []string{"--model", "{{model}}"},
 			PromptMode:   PromptModeArg,
-			OutputFormat: OutputFormatText,
+			OutputFormat: OutputFormatJSONLines,
+			OutputParser: newStructuredParser("usage"),
 			EnvAllow:     []string{"COPILOT_GITHUB_TOKEN"},
+			// copilot lacks a single --no-tools/read-only flag; allow only read and deny writes/shell.
+			AuditArgs: []string{"-p", "{{prompt}}", "--output-format", "json", "--allow-tool=read", "--deny-tool=write", "--deny-tool=shell"},
 		},
 		"github-copilot": {
 			Binary:       "copilot",
-			Args:         []string{"-p", "{{prompt}}", "--allow-all-tools"},
+			Args:         []string{"-p", "{{prompt}}", "--allow-all-tools", "--output-format", "json"},
 			ModelArgs:    []string{"--model", "{{model}}"},
 			PromptMode:   PromptModeArg,
-			OutputFormat: OutputFormatText,
+			OutputFormat: OutputFormatJSONLines,
+			OutputParser: newStructuredParser("usage"),
 			EnvAllow:     []string{"COPILOT_GITHUB_TOKEN"},
+			// copilot lacks a single --no-tools/read-only flag; allow only read and deny writes/shell.
+			AuditArgs: []string{"-p", "{{prompt}}", "--output-format", "json", "--allow-tool=read", "--deny-tool=write", "--deny-tool=shell"},
 		},
 	}
 }

@@ -587,6 +587,10 @@ func ParseStructuredJSONLine(line []byte, spec *OutputParserSpec, usage *UsageMe
 			usage.Output += int64FromAny(usageObj["output_tokens"]) + int64FromAny(usageObj["output"])
 			usage.CacheRead += int64FromAny(usageObj["cache_read_input_tokens"]) + int64FromAny(usageObj["cacheRead"]) + int64FromAny(usageObj["cache_read"])
 			usage.CacheWrite += int64FromAny(usageObj["cache_creation_input_tokens"]) + int64FromAny(usageObj["cacheWrite"]) + int64FromAny(usageObj["cache_write"])
+			if cache, ok := usageObj["cache"].(map[string]any); ok {
+				usage.CacheRead += int64FromAny(cache["read"])
+				usage.CacheWrite += int64FromAny(cache["write"])
+			}
 		}
 	}
 

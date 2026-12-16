@@ -338,19 +338,19 @@ func TestDefaultRunnerSpecsAndBuildArgs(t *testing.T) {
 	if useStdin {
 		t.Fatalf("expected arg prompt mode for opencode")
 	}
-	want := []string{"run", "--auto", "--model", "openai/gpt-4o", "fix bug"}
+	want := []string{"run", "--auto", "--format", "json", "--model", "openai/gpt-4o", "fix bug"}
 	if strings.Join(args, "|") != strings.Join(want, "|") {
 		t.Fatalf("unexpected opencode args: got %v want %v", args, want)
 	}
 
 	argsNoModel, _ := specs["opencode"].BuildArgs(RunRequest{Prompt: "fix bug"}, false)
-	wantNoModel := []string{"run", "--auto", "fix bug"}
+	wantNoModel := []string{"run", "--auto", "--format", "json", "fix bug"}
 	if strings.Join(argsNoModel, "|") != strings.Join(wantNoModel, "|") {
 		t.Fatalf("unexpected opencode args without model: got %v want %v", argsNoModel, wantNoModel)
 	}
 
 	cmdArgs, _ := specs["commandcode"].BuildArgs(RunRequest{Prompt: "lint", Model: "gpt-5"}, false)
-	wantCmd := []string{"-p", "lint", "--skip-onboarding", "--verbose", "--model", "gpt-5"}
+	wantCmd := []string{"-p", "lint", "--skip-onboarding", "--verbose", "--output-format", "json", "--model", "gpt-5"}
 	if strings.Join(cmdArgs, "|") != strings.Join(wantCmd, "|") {
 		t.Fatalf("unexpected commandcode args: got %v want %v", cmdArgs, wantCmd)
 	}
@@ -551,6 +551,25 @@ func TestParseStructuredJSONLineAndCustomParser(t *testing.T) {
 	}
 	if res.Usage.Input != 10 || res.Usage.Output != 5 || res.AssistantText != "updated b.go" {
 		t.Fatalf("unexpected res: %+v", res)
+	}
+}
+
+func TestCommandAdapterStructuredPresetTriggersLoopDetector(t *testing.T) {
+	tmp := t.TempDir()
+	script := filepath.Join(tmp, "claude-structured-mock.sh")
+	body := "#!/bin/sh\n" +
+		"for i in 1 2 3; do\n" +
+		"  echo '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Edit\",\"input\":{\"file_path\":\"main.go\"}}]},\"error\":{\"message\":\"edit failed\"}}'\n" +
+		"done\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	spec := DefaultRunnerSpecs()["claude"]
+	spec.Binary = script
+	adapter := &CommandAdapter{AdapterName: "claude-structured", Spec: spec}
+	_, err := adapter.Run(context.Background(), RunRequest{WorkDir: tmp, Prompt: "audit"})
+	if err == nil || !strings.Contains(err.Error(), "loop detected") {
+		t.Fatalf("expected loop detected from structured preset adapter, got %v", err)
 	}
 }
 
