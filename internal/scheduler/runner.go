@@ -400,10 +400,10 @@ func markTasksInProgressWithSaver(planPath string, p *plan.Plan, mu *sync.Mutex,
 	snapshots := make([]plan.Task, len(indices))
 	mu.Lock()
 	for i, idx := range indices {
-		snap := p.Tasks[idx]
-		snap.Status = plan.StatusInProgress
-		p.Tasks[idx] = snap
-		snapshots[i] = snap
+		// Preserve pre-start status (e.g., GATE_PASSED, INTEGRATE_FAILED) in the returned snapshot
+		// so PrepareWorktree and executeTaskWithRetriesPhases can resume existing worktree commits.
+		snapshots[i] = p.Tasks[idx]
+		p.Tasks[idx].Status = plan.StatusInProgress
 	}
 	_ = markPlanDirty(saver, planPath, p)
 	mu.Unlock()
@@ -878,8 +878,7 @@ func RunSingleTask(
 
 				planMu.Lock()
 				taskSnapshot := p.Tasks[taskIdx]
-				taskSnapshot.Status = plan.StatusInProgress
-				p.Tasks[taskIdx] = taskSnapshot
+				p.Tasks[taskIdx].Status = plan.StatusInProgress
 				_ = markPlanDirty(saver, cfg.PlanPath, p)
 				planMu.Unlock()
 

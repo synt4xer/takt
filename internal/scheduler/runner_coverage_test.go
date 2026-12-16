@@ -14,6 +14,7 @@ import (
 	"github.com/synt4xer/takt/internal/plan"
 	"github.com/synt4xer/takt/internal/telemetry"
 	"github.com/synt4xer/takt/internal/ui"
+	"github.com/synt4xer/takt/internal/vcs"
 	"github.com/synt4xer/takt/internal/worker"
 )
 
@@ -516,5 +517,93 @@ func TestRunDAGIntegrateFailedDoesNotInfiniteLoop(t *testing.T) {
 	defer mu.Unlock()
 	if calls != 1 {
 		t.Fatalf("expected worker to run once, got %d", calls)
+	}
+}
+
+func TestRunDAGIntegrateFailedResumeWithExistingCommit(t *testing.T) {
+	repo := initSchedulerTestGitRepo(t)
+
+	// Create an unintegrated commit on wt/T1 and remove the worktree directory to verify
+	// PrepareWorktree + executeTaskWithRetriesPhases preserve and resume wt/T1.
+	wtDir := filepath.Join(repo, ".worktrees", "T1")
+	mustGit := func(dir string, args ...string) {
+		t.Helper()
+		if err := vcs.GitRun(dir, args...); err != nil {
+			t.Fatalf("git %v in %s failed: %v", args, dir, err)
+		}
+	}
+	mustGit(repo, "worktree", "add", "-B", "wt/T1", wtDir, "HEAD")
+	if err := os.WriteFile(filepath.Join(wtDir, "resumed.txt"), []byte("from wt/T1\n"), 0o644); err != nil {
+		t.Fatalf("write resumed.txt: %v", err)
+	}
+	mustGit(wtDir, "add", "resumed.txt")
+	mustGit(wtDir, "commit", "-m", "feat: unintegrated worktree commit")
+	mustGit(repo, "worktree", "remove", wtDir)
+
+	// Advance main on a disjoint file so MergeWorktreeWithResolver uses the cherry-pick path.
+	if err := os.WriteFile(filepath.Join(repo, "main.txt"), []byte("main\n"), 0o644); err != nil {
+		t.Fatalf("write main.txt: %v", err)
+	}
+	mustGit(repo, "add", "main.txt")
+	mustGit(repo, "commit", "-m", "chore: advance main")
+
+	planPath := filepath.Join(repo, "PLAN.json")
+	p := &plan.Plan{
+		Runner: "stub",
+		Tasks: []plan.Task{
+			{
+				ID:             "T1",
+				Title:          "Resume unintegrated commit",
+				Wave:           1,
+				Status:         plan.StatusIntegrateFailed,
+				CommitMessage:  "feat: resume T1",
+				WritableFiles:  []string{"resumed.txt"},
+				TargetedChecks: []string{"test -f resumed.txt"},
+			},
+		},
+	}
+	if err := plan.SavePlan(planPath, p); err != nil {
+		t.Fatalf("SavePlan: %v", err)
+	}
+
+	var calls int
+	var mu sync.Mutex
+	reg := worker.NewRegistry()
+	reg.Register(&stubWorkerAdapter{
+		name: "stub",
+		fn: func(ctx context.Context, req worker.RunRequest) (worker.RunResult, error) {
+			mu.Lock()
+			calls++
+			mu.Unlock()
+			return worker.RunResult{}, nil
+		},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	cfg := RunConfig{
+		PlanPath:    planPath,
+		ReviewPath:  filepath.Join(repo, ".agents", "REVIEW.md"),
+		Concurrency: 1,
+		Runner:      "stub",
+		Timeout:     5 * time.Second,
+	}
+	if err := RunDAG(ctx, repo, cfg, p, "", map[string]telemetry.TaskExecStats{}, nil, "run-resume-int-failed", reg); err != nil {
+		t.Fatalf("RunDAG resume failed: %v", err)
+	}
+	if p.Tasks[0].Status != plan.StatusDone {
+		t.Fatalf("expected task status %q, got %q", plan.StatusDone, p.Tasks[0].Status)
+	}
+	if p.Tasks[0].CommitHash == "" {
+		t.Fatal("expected CommitHash to be populated after resume integration")
+	}
+	if _, err := os.Stat(filepath.Join(repo, "resumed.txt")); err != nil {
+		t.Fatalf("expected resumed.txt to be integrated into repo: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if calls != 0 {
+		t.Fatalf("expected worker not to re-run when resuming unintegrated commit, got %d calls", calls)
 	}
 }
