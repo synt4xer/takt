@@ -614,3 +614,64 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
 		t.Fatalf("expected 1 DONE history record, got %+v err=%v", hist, err)
 	}
 }
+
+func TestPreflightNonPiRunnerWithoutPiInPATH(t *testing.T) {
+	repo := initTestGitRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, ".gitignore"), []byte(".worktrees/\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, repo, "add", ".gitignore")
+	runTestGit(t, repo, "commit", "-m", "gitignore")
+	runTestGit(t, repo, "checkout", "-b", "feat/non-pi")
+
+	agentsDir := filepath.Join(repo, ".agents")
+	if err := os.MkdirAll(agentsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agentsDir, "orchestrator.json"), []byte(`{
+  "runner": "myagent",
+  "runners": {
+    "myagent": {
+      "binary": "myagent-cli",
+      "args": ["run", "{{prompt}}"]
+    }
+  }
+}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	binDir := t.TempDir()
+	mockBin := filepath.Join(binDir, "myagent-cli")
+	if err := os.WriteFile(mockBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Restrict PATH to binDir + /usr/bin:/bin so `pi` is NOT in PATH.
+	t.Setenv("PATH", binDir+":/usr/bin:/bin")
+
+	p := &plan.Plan{
+		FeatureBranch: "feat/non-pi",
+		Tasks: []plan.Task{
+			{ID: "T1", Wave: 1, Status: plan.StatusTodo},
+		},
+	}
+	rc, err := plan.LoadRepoConfig(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan.ApplyRepoConfigDefaults(p, rc)
+
+	reg, err := buildWorkerRegistry(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := preflightWithRegistry(repo, Config{}, p, reg); err != nil {
+		t.Fatalf("expected preflightWithRegistry to succeed without pi in PATH, got: %v", err)
+	}
+
+	// Missing binary for a task-level runner should fail clearly with runner & binary name.
+	p.Tasks[0].Runner = "opencode"
+	err = preflightWithRegistry(repo, Config{}, p, reg)
+	if err == nil || !strings.Contains(err.Error(), `runner "opencode" binary "opencode" not found in PATH`) {
+		t.Fatalf("expected missing opencode binary error, got: %v", err)
+	}
+}

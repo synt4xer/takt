@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/synt4xer/takt/internal/vcs"
+	"github.com/synt4xer/takt/internal/worker"
 )
 
 // RunAuditCommand executes the cross-model audit CLI. Exposed as a var for testing.
@@ -22,6 +23,12 @@ func DefaultRunAuditCommand(ctx context.Context, wtDir, model, prompt string) (s
 
 // RunCrossModelAudit runs a read-only cross-model diff audit against requirements and acceptance criteria.
 func RunCrossModelAudit(ctx context.Context, wtDir, auditorModel string, requirements, acceptanceCriteria []string) error {
+	return RunCrossModelAuditWithRunner(ctx, nil, "pi", wtDir, auditorModel, requirements, acceptanceCriteria)
+}
+
+// RunCrossModelAuditWithRunner runs a read-only cross-model diff audit using the specified runner
+// from registry (falling back to RunAuditCommand for "pi" or when registry is nil).
+func RunCrossModelAuditWithRunner(ctx context.Context, registry *worker.Registry, runnerName, wtDir, auditorModel string, requirements, acceptanceCriteria []string) error {
 	diffOut, _ := vcs.GitOutput(wtDir, "diff", "HEAD")
 	if len(diffOut) > 24*1024 {
 		diffOut = diffOut[:24*1024] + "\n... [truncated]"
@@ -39,7 +46,30 @@ func RunCrossModelAudit(ctx context.Context, wtDir, auditorModel string, require
 	}
 	b.WriteString("\n## Diff\n```diff\n" + diffOut + "\n```\n")
 
-	out, err := RunAuditCommand(ctx, wtDir, auditorModel, b.String())
+	var (
+		out string
+		err error
+	)
+	runner := strings.TrimSpace(runnerName)
+	if runner == "" || strings.EqualFold(runner, "pi") || registry == nil {
+		out, err = RunAuditCommand(ctx, wtDir, auditorModel, b.String())
+	} else {
+		adapter, getErr := registry.Get(runner)
+		if getErr != nil {
+			return fmt.Errorf("cross-model auditor (%s/%s): %w", runner, auditorModel, getErr)
+		}
+		res, runErr := adapter.Run(ctx, worker.RunRequest{
+			WorkDir:   wtDir,
+			Model:     auditorModel,
+			Prompt:    b.String(),
+			AuditMode: true,
+		})
+		out = res.AssistantText
+		if out == "" {
+			out = res.RawOutput
+		}
+		err = runErr
+	}
 	if err != nil {
 		return fmt.Errorf("cross-model auditor (%s) failed: %w\n%s", auditorModel, err, trimTailLines(out, 20))
 	}

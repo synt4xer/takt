@@ -93,7 +93,7 @@ func parseFlagsFromArgs(fs *flag.FlagSet, args []string) Config {
 	fs.StringVar(&cfg.StatusPath, "status", ".agents/status.json", "Path to write live atomic JSON progress status (empty disables)")
 	fs.BoolVar(&cfg.Watch, "watch", false, "Watch live progress from status JSON file and exit when all tasks finish")
 	fs.BoolVar(&cfg.Sandbox, "sandbox", false, "Run workers inside OS sandbox (sandbox-exec on macOS, bwrap on Linux)")
-	fs.StringVar(&cfg.Runner, "runner", "pi", "Worker adapter name (pi, claude, codex, or registered custom adapter)")
+	fs.StringVar(&cfg.Runner, "runner", "pi", "Worker adapter name (pi, opencode, commandcode, kiro, kilo, cursor, claude, codex, or custom runner in orchestrator.json)")
 	fs.StringVar(&cfg.Events, "events", ui.EventFormatText, "Stdout progress event format: text (human-readable) or json (NDJSON)")
 	_ = fs.Parse(args)
 	return cfg
@@ -143,6 +143,11 @@ func runCtx(ctx context.Context, cfg Config) (retErr error) {
 	}
 	plan.PromoteSharedContext(p)
 
+	registry, err := buildWorkerRegistry(repoRoot)
+	if err != nil {
+		return err
+	}
+
 	if cfg.DryRun {
 		return runDryRun(repoRoot, cfg, p)
 	}
@@ -153,7 +158,7 @@ func runCtx(ctx context.Context, cfg Config) (retErr error) {
 	}
 	defer unlock()
 
-	if err := preflight(repoRoot, cfg, p); err != nil {
+	if err := preflightWithRegistry(repoRoot, cfg, p, registry); err != nil {
 		return err
 	}
 	if err := plan.SavePlan(cfg.PlanPath, p); err != nil {
@@ -205,11 +210,11 @@ func runCtx(ctx context.Context, cfg Config) (retErr error) {
 	}
 
 	if cfg.TaskID == "" {
-		if err := scheduler.RunDAG(ctx, repoRoot, runCfg, p, feedbackText, statsByID, tracker, runID, defaultWorkerRegistry); err != nil {
+		if err := scheduler.RunDAG(ctx, repoRoot, runCfg, p, feedbackText, statsByID, tracker, runID, registry); err != nil {
 			return err
 		}
 	} else {
-		if err := scheduler.RunSingleTask(ctx, repoRoot, runCfg, p, feedbackText, statsByID, tracker, runID, defaultWorkerRegistry); err != nil {
+		if err := scheduler.RunSingleTask(ctx, repoRoot, runCfg, p, feedbackText, statsByID, tracker, runID, registry); err != nil {
 			return err
 		}
 	}
@@ -277,10 +282,84 @@ func shouldRunFinalChecks(cfg Config, p *plan.Plan) bool {
 	return plan.AllTasksDone(p.Tasks)
 }
 
+func buildWorkerRegistry(repoRoot string) (*worker.Registry, error) {
+	merged := make(map[string]worker.RunnerSpec)
+	userSpecs, err := worker.LoadUserRunnerSpecs()
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range userSpecs {
+		merged[k] = v
+	}
+	rc, err := plan.LoadRepoConfig(repoRoot)
+	if err != nil {
+		return nil, err
+	}
+	if rc != nil {
+		for k, v := range rc.Runners {
+			merged[k] = v
+		}
+	}
+	return worker.NewRegistryWithSpecs(merged), nil
+}
+
+func collectNeededRunners(cfg Config, p *plan.Plan) []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(name string) {
+		key := strings.ToLower(strings.TrimSpace(name))
+		if key == "" || seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, key)
+	}
+
+	if p != nil {
+		for _, t := range p.Tasks {
+			if cfg.TaskID != "" && t.ID != cfg.TaskID {
+				continue
+			}
+			if cfg.TaskID == "" && (t.Status == plan.StatusDone || t.Status == plan.StatusBlocked) {
+				continue
+			}
+			add(plan.ResolveTaskRunner(t, p, cfg.Runner))
+		}
+		if strings.TrimSpace(p.AuditorModel) != "" {
+			add(plan.ResolveAuditorRunner(p, cfg.Runner))
+		}
+	}
+	if len(out) == 0 {
+		add(plan.ResolveTaskRunner(plan.Task{}, p, cfg.Runner))
+	}
+	return out
+}
+
 func preflight(repoRoot string, cfg Config, p *plan.Plan) error {
+	return preflightWithRegistry(repoRoot, cfg, p, defaultWorkerRegistry)
+}
+
+func preflightWithRegistry(repoRoot string, cfg Config, p *plan.Plan, registry *worker.Registry) error {
 	if !cfg.SkipWorker {
-		if _, err := exec.LookPath("pi"); err != nil {
-			return errors.New("pi binary not found in PATH")
+		if registry == nil {
+			registry = defaultWorkerRegistry
+		}
+		neededRunners := collectNeededRunners(cfg, p)
+		checkedBins := make(map[string]bool)
+		for _, runnerName := range neededRunners {
+			adapter, err := registry.Get(runnerName)
+			if err != nil {
+				return err
+			}
+			if bp, ok := adapter.(worker.BinaryProvider); ok {
+				bin := strings.TrimSpace(bp.BinaryName())
+				if bin != "" && !checkedBins[bin] {
+					checkedBins[bin] = true
+					if _, err := exec.LookPath(bin); err != nil {
+						return fmt.Errorf("runner %q binary %q not found in PATH", runnerName, bin)
+					}
+				}
+			}
 		}
 	}
 

@@ -76,7 +76,8 @@ func ExecuteTaskWithRetries(
 		if !vcs.HasUncommittedWorktreeChanges(wtDir) && vcs.HasUnintegratedWorktreeCommit(repoRoot, t.ID) {
 			return nil, t, totalUsage, nil
 		}
-		changed, err := gate.RunDeterministicGate(parentCtx, wtDir, t, p.AuditorModel)
+		auditorRunner := plan.ResolveAuditorRunner(p, cfg.Runner)
+		changed, err := gate.RunDeterministicGateWithRunner(parentCtx, wtDir, t, p.AuditorModel, registry, auditorRunner)
 		if err != nil {
 			t.LastError = gate.TrimTailLines(err.Error(), maxErrorTailLines)
 		}
@@ -136,16 +137,7 @@ func ExecuteTaskWithRetries(
 			t.LastError = gate.TrimTailLines(lastErr.Error(), maxErrorTailLines)
 			break
 		}
-		runnerName := strings.TrimSpace(t.Runner)
-		if runnerName == "" {
-			runnerName = strings.TrimSpace(p.Runner)
-		}
-		if runnerName == "" {
-			runnerName = strings.TrimSpace(cfg.Runner)
-		}
-		if runnerName == "" {
-			runnerName = "pi"
-		}
+		runnerName := plan.ResolveTaskRunner(t, p, cfg.Runner)
 		fmt.Printf("[%s] attempt %d/%d (runner=%s, model=%s, thinking=%s)\n", t.ID, attempt, plan.MaxAttempts, runnerName, model, thinking)
 		tracker.MarkRunning(t.ID, attempt, thinking)
 		ctx, cancel := context.WithTimeout(parentCtx, taskTimeout)
@@ -161,14 +153,18 @@ func ExecuteTaskWithRetries(
 		} else {
 			var lastMilestone string
 			workerOut, attemptUsage, runErr = runTaskWithAdapter(ctx, registry, runnerName, worker.RunRequest{
-				TaskID:   t.ID,
-				WorkDir:  wtDir,
-				Model:    model,
-				Thinking: thinking,
-				Prompt:   prompt,
-				LogPath:  filepath.Join(repoRoot, ".agents", "logs", fmt.Sprintf("%s.log", t.ID)),
-				Timeout:  taskTimeout,
-				Sandbox:  cfg.Sandbox,
+				TaskID:      t.ID,
+				WorkDir:     wtDir,
+				Model:       model,
+				Thinking:    thinking,
+				Prompt:      prompt,
+				LogPath:     filepath.Join(repoRoot, ".agents", "logs", fmt.Sprintf("%s.log", t.ID)),
+				Timeout:     taskTimeout,
+				IdleTimeout: cfg.IdleTimeout,
+				Sandbox:     cfg.Sandbox,
+				Env:         env,
+				Attempt:     attempt,
+				MaxAttempts: plan.MaxAttempts,
 				OnProgress: func(milestone string) {
 					if !strings.EqualFold(cfg.Events, ui.EventFormatJSON) && milestone != "" && milestone != lastMilestone {
 						lastMilestone = milestone
@@ -212,7 +208,7 @@ func ExecuteTaskWithRetries(
 				t.LastError = gate.TrimTailLines(lastErr.Error(), maxErrorTailLines)
 				break
 			}
-			lastErr = fmt.Errorf("pi invocation failed: %w\n%s", runErr, gate.TrimTailLines(workerOut, maxErrorTailLines))
+			lastErr = fmt.Errorf("%s invocation failed: %w\n%s", runnerName, runErr, gate.TrimTailLines(workerOut, maxErrorTailLines))
 			t.LastError = gate.TrimTailLines(lastErr.Error(), maxErrorTailLines)
 			continue
 		}
@@ -220,7 +216,8 @@ func ExecuteTaskWithRetries(
 			limiter.RecordSuccess()
 		}
 
-		changed, gateErr := gate.RunDeterministicGate(parentCtx, wtDir, t, p.AuditorModel)
+		auditorRunner := plan.ResolveAuditorRunner(p, cfg.Runner)
+		changed, gateErr := gate.RunDeterministicGateWithRunner(parentCtx, wtDir, t, p.AuditorModel, registry, auditorRunner)
 		if gateErr != nil {
 			if parentCtx.Err() != nil {
 				return nil, t, totalUsage, parentCtx.Err()

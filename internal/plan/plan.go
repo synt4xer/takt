@@ -24,6 +24,9 @@ const (
 // UsageMetrics aliases worker.UsageMetrics so plan, worker, and UI share one type.
 type UsageMetrics = worker.UsageMetrics
 
+// RunnerSpec aliases worker.RunnerSpec for declarative runner configs in orchestrator.json.
+type RunnerSpec = worker.RunnerSpec
+
 type Plan struct {
 	Schema           string   `json:"$schema,omitempty"`
 	FeatureBranch    string   `json:"feature_branch"`
@@ -32,6 +35,7 @@ type Plan struct {
 	Runner           string   `json:"runner,omitempty"`
 	EscalationModel  string   `json:"escalation_model,omitempty"`
 	AuditorModel     string   `json:"auditor_model,omitempty"`
+	AuditorRunner    string   `json:"auditor_runner,omitempty"`
 	SharedContext    []string `json:"shared_context,omitempty"`
 	ExcludeRules     []string `json:"exclude_rules"`
 	ForceInlineRules []string `json:"force_inline_rules"`
@@ -43,12 +47,14 @@ type Plan struct {
 }
 
 type RepoConfig struct {
-	Model            string   `json:"model,omitempty"`
-	Runner           string   `json:"runner,omitempty"`
-	DefaultModel     string   `json:"default_model,omitempty"`
-	EscalationModel  string   `json:"escalation_model,omitempty"`
-	AuditorModel     string   `json:"auditor_model,omitempty"`
-	SharedContext    []string `json:"shared_context,omitempty"`
+	Model            string                `json:"model,omitempty"`
+	Runner           string                `json:"runner,omitempty"`
+	Runners          map[string]RunnerSpec `json:"runners,omitempty"`
+	DefaultModel     string                `json:"default_model,omitempty"`
+	EscalationModel  string                `json:"escalation_model,omitempty"`
+	AuditorModel     string                `json:"auditor_model,omitempty"`
+	AuditorRunner    string                `json:"auditor_runner,omitempty"`
+	SharedContext    []string              `json:"shared_context,omitempty"`
 	ExcludeRules     []string `json:"exclude_rules,omitempty"`
 	ForceInlineRules []string `json:"force_inline_rules,omitempty"`
 	WaveChecks       []string `json:"wave_checks,omitempty"`
@@ -123,6 +129,9 @@ func ApplyRepoConfigDefaults(p *Plan, rc *RepoConfig) {
 	}
 	if strings.TrimSpace(p.AuditorModel) == "" && strings.TrimSpace(rc.AuditorModel) != "" {
 		p.AuditorModel = strings.TrimSpace(rc.AuditorModel)
+	}
+	if strings.TrimSpace(p.AuditorRunner) == "" && strings.TrimSpace(rc.AuditorRunner) != "" {
+		p.AuditorRunner = strings.TrimSpace(rc.AuditorRunner)
 	}
 	if len(p.SharedContext) == 0 && len(rc.SharedContext) > 0 {
 		p.SharedContext = append([]string(nil), rc.SharedContext...)
@@ -239,4 +248,38 @@ func ValidateDAG(tasks []Task) error {
 		}
 	}
 	return nil
+}
+
+// ResolveTaskRunner returns the effective runner name for a task
+// (task.Runner -> plan.Runner -> defaultRunner -> "pi").
+func ResolveTaskRunner(t Task, p *Plan, defaultRunner string) string {
+	if r := strings.TrimSpace(t.Runner); r != "" {
+		return r
+	}
+	if p != nil {
+		if r := strings.TrimSpace(p.Runner); r != "" {
+			return r
+		}
+	}
+	if r := strings.TrimSpace(defaultRunner); r != "" {
+		return r
+	}
+	return "pi"
+}
+
+// ResolveAuditorRunner returns the effective runner name for cross-model auditing
+// (plan.AuditorRunner -> plan.Runner -> defaultRunner -> "pi").
+func ResolveAuditorRunner(p *Plan, defaultRunner string) string {
+	if p != nil {
+		if r := strings.TrimSpace(p.AuditorRunner); r != "" {
+			return r
+		}
+		if r := strings.TrimSpace(p.Runner); r != "" {
+			return r
+		}
+	}
+	if r := strings.TrimSpace(defaultRunner); r != "" {
+		return r
+	}
+	return "pi"
 }

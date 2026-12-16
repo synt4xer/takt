@@ -17,6 +17,7 @@ import (
 	"github.com/synt4xer/takt/internal/plan"
 	"github.com/synt4xer/takt/internal/vcs"
 	"github.com/synt4xer/takt/internal/verifier"
+	"github.com/synt4xer/takt/internal/worker"
 )
 
 const maxErrorTailLines = 45
@@ -66,6 +67,12 @@ func TrimTailLines(s string, maxLines int) string {
 // RunDeterministicGate inspects worktree changes, runs gofmt, semantic diff checks,
 // targeted_checks, and optional cross-model audit.
 func RunDeterministicGate(ctx context.Context, wtDir string, t plan.Task, auditorModel string) ([]string, error) {
+	return RunDeterministicGateWithRunner(ctx, wtDir, t, auditorModel, nil, "")
+}
+
+// RunDeterministicGateWithRunner runs the deterministic gate with an explicit
+// runner registry and auditor runner name for cross-model audit.
+func RunDeterministicGateWithRunner(ctx context.Context, wtDir string, t plan.Task, auditorModel string, registry *worker.Registry, auditorRunner string) ([]string, error) {
 	changed, deleted, err := vcs.InspectWorktreeChanges(wtDir, t.WritableFiles)
 	if err != nil {
 		return nil, err
@@ -98,7 +105,7 @@ func RunDeterministicGate(ctx context.Context, wtDir string, t plan.Task, audito
 	}
 
 	if strings.TrimSpace(auditorModel) != "" {
-		if err := verifier.RunCrossModelAudit(ctx, wtDir, auditorModel, t.Requirements, t.AcceptanceCriteria); err != nil {
+		if err := verifier.RunCrossModelAuditWithRunner(ctx, registry, auditorRunner, wtDir, auditorModel, t.Requirements, t.AcceptanceCriteria); err != nil {
 			return nil, err
 		}
 	}
