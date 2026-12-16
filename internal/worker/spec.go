@@ -33,13 +33,13 @@ type OutputParserSpec struct {
 
 // RunnerSpec declaratively describes how takt invokes an arbitrary CLI coding agent.
 type RunnerSpec struct {
-	Binary       string            `json:"binary"`
-	Args         []string          `json:"args,omitempty"`
-	ModelArgs    []string          `json:"model_args,omitempty"`
-	ThinkingArgs []string          `json:"thinking_args,omitempty"`
-	PromptMode   string            `json:"prompt_mode,omitempty"`
-	OutputFormat string            `json:"output_format,omitempty"`
-	OutputParser *OutputParserSpec `json:"output_parser,omitempty"`
+	Binary           string            `json:"binary"`
+	Args             []string          `json:"args,omitempty"`
+	ModelArgs        []string          `json:"model_args,omitempty"`
+	ThinkingArgs     []string          `json:"thinking_args,omitempty"`
+	PromptMode       string            `json:"prompt_mode,omitempty"`
+	OutputFormat     string            `json:"output_format,omitempty"`
+	OutputParser     *OutputParserSpec `json:"output_parser,omitempty"`
 	Env              map[string]string `json:"env,omitempty"`
 	EnvAllow         []string          `json:"env_allow,omitempty"`
 	AuditArgs        []string          `json:"audit_args,omitempty"`

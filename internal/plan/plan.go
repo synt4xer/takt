@@ -44,15 +44,15 @@ type Plan struct {
 	FallbackModel    string             `json:"fallback_model,omitempty"`
 	EscalationChain  []EscalationTarget `json:"escalation_chain,omitempty"`
 	AuditorModel     string             `json:"auditor_model,omitempty"`
-	AuditorRunner    string   `json:"auditor_runner,omitempty"`
-	SharedContext    []string `json:"shared_context,omitempty"`
-	ExcludeRules     []string `json:"exclude_rules"`
-	ForceInlineRules []string `json:"force_inline_rules"`
-	WaveChecks       []string `json:"wave_checks,omitempty"`
-	FinalChecks      []string `json:"final_checks"`
-	WorktreeCopies   []string `json:"worktree_copies,omitempty"`
-	WorktreeSetupCmd string   `json:"worktree_setup_cmd,omitempty"`
-	Tasks            []Task   `json:"tasks"`
+	AuditorRunner    string             `json:"auditor_runner,omitempty"`
+	SharedContext    []string           `json:"shared_context,omitempty"`
+	ExcludeRules     []string           `json:"exclude_rules"`
+	ForceInlineRules []string           `json:"force_inline_rules"`
+	WaveChecks       []string           `json:"wave_checks,omitempty"`
+	FinalChecks      []string           `json:"final_checks"`
+	WorktreeCopies   []string           `json:"worktree_copies,omitempty"`
+	WorktreeSetupCmd string             `json:"worktree_setup_cmd,omitempty"`
+	Tasks            []Task             `json:"tasks"`
 }
 
 type RepoConfig struct {
@@ -67,41 +67,41 @@ type RepoConfig struct {
 	AuditorModel     string                `json:"auditor_model,omitempty"`
 	AuditorRunner    string                `json:"auditor_runner,omitempty"`
 	SharedContext    []string              `json:"shared_context,omitempty"`
-	ExcludeRules     []string `json:"exclude_rules,omitempty"`
-	ForceInlineRules []string `json:"force_inline_rules,omitempty"`
-	WaveChecks       []string `json:"wave_checks,omitempty"`
-	FinalChecks      []string `json:"final_checks,omitempty"`
-	WorktreeCopies   []string `json:"worktree_copies,omitempty"`
-	WorktreeSetupCmd string   `json:"worktree_setup_cmd,omitempty"`
+	ExcludeRules     []string              `json:"exclude_rules,omitempty"`
+	ForceInlineRules []string              `json:"force_inline_rules,omitempty"`
+	WaveChecks       []string              `json:"wave_checks,omitempty"`
+	FinalChecks      []string              `json:"final_checks,omitempty"`
+	WorktreeCopies   []string              `json:"worktree_copies,omitempty"`
+	WorktreeSetupCmd string                `json:"worktree_setup_cmd,omitempty"`
 }
 
 type Task struct {
-	ID                 string        `json:"id"`
-	Wave               int           `json:"wave"`
-	DependsOn          []string      `json:"depends_on,omitempty"`
-	Title              string        `json:"title"`
-	Status             string        `json:"status"`
-	Attempts           int           `json:"attempts"`
-	Thinking           string        `json:"thinking"`
+	ID                 string             `json:"id"`
+	Wave               int                `json:"wave"`
+	DependsOn          []string           `json:"depends_on,omitempty"`
+	Title              string             `json:"title"`
+	Status             string             `json:"status"`
+	Attempts           int                `json:"attempts"`
+	Thinking           string             `json:"thinking"`
 	Model              string             `json:"model,omitempty"`
 	Runner             string             `json:"runner,omitempty"`
 	FallbackRunner     string             `json:"fallback_runner,omitempty"`
 	FallbackModel      string             `json:"fallback_model,omitempty"`
 	EscalationChain    []EscalationTarget `json:"escalation_chain,omitempty"`
 	Timeout            string             `json:"timeout,omitempty"`
-	CommitMessage      string        `json:"commit_message"`
-	WritableFiles      []string      `json:"writable_files"`
-	ContextFiles       []string      `json:"context_files"`
-	Requirements       []string      `json:"requirements"`
-	AcceptanceCriteria []string      `json:"acceptance_criteria"`
-	TargetedChecks     []string      `json:"targeted_checks"`
-	NeedsNodeModules   bool          `json:"needs_node_modules"`
-	NonTestable        bool          `json:"non_testable,omitempty"`
-	WorktreeCopies     []string      `json:"worktree_copies,omitempty"`
-	CommitHash         string        `json:"commit_hash"`
-	LastError          string        `json:"last_error"`
-	DurationSec        float64       `json:"duration_sec,omitempty"`
-	Usage              *UsageMetrics `json:"usage,omitempty"`
+	CommitMessage      string             `json:"commit_message"`
+	WritableFiles      []string           `json:"writable_files"`
+	ContextFiles       []string           `json:"context_files"`
+	Requirements       []string           `json:"requirements"`
+	AcceptanceCriteria []string           `json:"acceptance_criteria"`
+	TargetedChecks     []string           `json:"targeted_checks"`
+	NeedsNodeModules   bool               `json:"needs_node_modules"`
+	NonTestable        bool               `json:"non_testable,omitempty"`
+	WorktreeCopies     []string           `json:"worktree_copies,omitempty"`
+	CommitHash         string             `json:"commit_hash"`
+	LastError          string             `json:"last_error"`
+	DurationSec        float64            `json:"duration_sec,omitempty"`
+	Usage              *UsageMetrics      `json:"usage,omitempty"`
 }
 
 // LoadRepoConfig reads .agents/orchestrator.json if it exists.

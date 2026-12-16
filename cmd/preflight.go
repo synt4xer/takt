@@ -434,4 +434,3 @@ func probePreflightWarnings(repoRoot string, p *plan.Plan, taskID string) []stri
 
 	return warnings
 }
-

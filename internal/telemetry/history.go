@@ -15,18 +15,18 @@ import (
 
 // HistoryRecord captures a single historical task execution outcome in .agents/history.jsonl.
 type HistoryRecord struct {
-	Timestamp       string   `json:"timestamp"`
-	RunID           string   `json:"run_id,omitempty"`
-	TaskID          string   `json:"task_id"`
-	Packages        []string `json:"packages,omitempty"`
+	Timestamp       string          `json:"timestamp"`
+	RunID           string          `json:"run_id,omitempty"`
+	TaskID          string          `json:"task_id"`
+	Packages        []string        `json:"packages,omitempty"`
 	Status          string          `json:"status"`
 	Attempts        int             `json:"attempts"`
 	DurationSec     float64         `json:"duration_sec"`
 	Phases          *PhaseDurations `json:"phases,omitempty"`
 	FailureCategory string          `json:"failure_category"` // none, hook, compile, test, timeout, scope, verifier, other
-	Model           string   `json:"model,omitempty"`
-	Thinking        string   `json:"thinking,omitempty"`
-	CacheHitRate    float64  `json:"cache_hit_rate,omitempty"`
+	Model           string          `json:"model,omitempty"`
+	Thinking        string          `json:"thinking,omitempty"`
+	CacheHitRate    float64         `json:"cache_hit_rate,omitempty"`
 }
 
 // TaskRecommendation summarizes adaptive heuristics for a planned task.

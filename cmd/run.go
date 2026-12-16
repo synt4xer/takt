@@ -36,19 +36,19 @@ type runDeps struct {
 
 func defaultRunDeps() runDeps {
 	return runDeps{
-		getwd:         os.Getwd,
-		cleanWorktree: vcs.CleanWorktree,
-		pruneStale:    pruneStale,
-		watchStatus:   ui.WatchStatus,
-		readFile:      os.ReadFile,
-		loadPlan:      plan.LoadPlanForRepo,
-		savePlan:      plan.SavePlan,
-		buildRegistry: buildWorkerRegistry,
-		runDryRun:     runDryRun,
-		acquireLock:   vcs.AcquireOrchestratorLock,
-		preflight:     preflightWithRegistry,
-		runDAG:        scheduler.RunDAG,
-		runSingleTask: scheduler.RunSingleTask,
+		getwd:           os.Getwd,
+		cleanWorktree:   vcs.CleanWorktree,
+		pruneStale:      pruneStale,
+		watchStatus:     ui.WatchStatus,
+		readFile:        os.ReadFile,
+		loadPlan:        plan.LoadPlanForRepo,
+		savePlan:        plan.SavePlan,
+		buildRegistry:   buildWorkerRegistry,
+		runDryRun:       runDryRun,
+		acquireLock:     vcs.AcquireOrchestratorLock,
+		preflight:       preflightWithRegistry,
+		runDAG:          scheduler.RunDAG,
+		runSingleTask:   scheduler.RunSingleTask,
 		runShellCommand: gate.RunShellCommand,
 	}
 }
