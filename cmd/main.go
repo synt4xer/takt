@@ -142,10 +142,6 @@ func normalizeLegacyFlags(args []string) []string {
 	return out
 }
 
-func run(cfg Config) error {
-	return runCtx(context.Background(), cfg)
-}
-
 func runCtx(ctx context.Context, cfg Config) error {
 	return runWithDeps(ctx, cfg, defaultRunDeps())
 }
