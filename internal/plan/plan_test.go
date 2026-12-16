@@ -716,3 +716,33 @@ func TestBuildWorkerPromptWorktreeAndWebSearchRules(t *testing.T) {
 		t.Fatalf("prompt missing web search/fetch prohibition:\n%s", prompt)
 	}
 }
+
+func TestCheckRequirementsReferencesIgnoresDirectories(t *testing.T) {
+	repoRoot := t.TempDir()
+	schedDir := filepath.Join(repoRoot, "internal", "scheduler")
+	if err := os.MkdirAll(schedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"runner.go", "other.go"} {
+		if err := os.WriteFile(filepath.Join(schedDir, name), []byte("package scheduler\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	task := Task{
+		ID:            "T13",
+		WritableFiles: []string{"internal/scheduler/runner.go"},
+		Requirements: []string{
+			"Update internal/scheduler package logic",
+		},
+	}
+	if warnings := CheckRequirementsReferences(repoRoot, task, nil); len(warnings) != 0 {
+		t.Fatalf("expected no warnings for directory reference, got %v", warnings)
+	}
+
+	task.Requirements = append(task.Requirements, "Also inspect internal/scheduler/other.go")
+	warnings := CheckRequirementsReferences(repoRoot, task, nil)
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "internal/scheduler/other.go") {
+		t.Fatalf("expected 1 warning for uncovered file, got %v", warnings)
+	}
+}

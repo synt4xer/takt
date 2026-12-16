@@ -419,7 +419,7 @@ func CheckRequirementsReferences(repoRoot string, t Task, sharedContext []string
 			if covered {
 				continue
 			}
-			if _, statErr := os.Stat(filepath.Join(repoRoot, filepath.FromSlash(norm))); statErr == nil {
+			if info, statErr := os.Stat(filepath.Join(repoRoot, filepath.FromSlash(norm))); statErr == nil && !info.IsDir() {
 				seen[norm] = true
 				warnings = append(warnings, fmt.Sprintf("[WARN] %s: requirement references %q which is not in writable_files or context_files", t.ID, norm))
 			}
