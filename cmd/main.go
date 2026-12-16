@@ -2,9 +2,7 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"os"
 	"os/exec"
@@ -14,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/spf13/cobra"
 	"github.com/synt4xer/takt/internal/gate"
 	"github.com/synt4xer/takt/internal/plan"
 	"github.com/synt4xer/takt/internal/scheduler"
@@ -54,50 +53,102 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if len(os.Args) > 1 && !strings.HasPrefix(os.Args[1], "-") {
-		if err := runSubcommand(ctx, os.Args[1], os.Args[2:]); err != nil {
-			fmt.Fprintf(os.Stderr, "error: %v\n", err)
-			os.Exit(1)
-		}
-		return
-	}
-
-	cfg := parseFlags()
-	if err := runCtx(ctx, cfg); err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+	if err := Execute(ctx, os.Args[1:]); err != nil {
 		os.Exit(1)
 	}
 }
 
-func parseFlags() Config {
-	return parseFlagsFromArgs(flag.CommandLine, os.Args[1:])
+// Execute runs the root Cobra command with normalized CLI arguments.
+func Execute(ctx context.Context, args []string) error {
+	cmd := NewRootCmd(ctx)
+	cmd.SetArgs(normalizeLegacyFlags(args))
+	return cmd.Execute()
 }
 
-func parseFlagsFromArgs(fs *flag.FlagSet, args []string) Config {
+// NewRootCmd constructs the root Cobra command and registers all subcommands.
+func NewRootCmd(ctx context.Context) *cobra.Command {
+	return newRootCmdWithRunner(ctx, runCtx)
+}
+
+func newRootCmdWithRunner(ctx context.Context, runFn func(context.Context, Config) error) *cobra.Command {
 	var cfg Config
-	fs.StringVar(&cfg.PlanPath, "plan", ".agents/PLAN.json", "Path to plan JSON file")
-	fs.StringVar(&cfg.ReviewPath, "review", ".agents/REVIEW.md", "Path to review log markdown file")
-	fs.IntVar(&cfg.Concurrency, "concurrency", 3, "Max parallel workers per wave")
-	fs.DurationVar(&cfg.Timeout, "timeout", 6*time.Minute, "Timeout per worker invocation")
-	fs.DurationVar(&cfg.IdleTimeout, "idle-timeout", 2*time.Minute, "Kill worker if no stdout JSON events arrive within duration (0 disables)")
-	fs.StringVar(&cfg.TaskID, "task", "", "Optional single task ID to execute")
-	fs.BoolVar(&cfg.SkipWorker, "skip-worker", false, "Skip invoking worker; verify and integrate existing worktree")
-	fs.BoolVar(&cfg.SkipFinal, "skip-final", false, "Skip repository-wide final_checks")
-	fs.BoolVar(&cfg.NoFinalChecks, "no-final-checks", false, "Skip repository-wide final_checks")
-	fs.StringVar(&cfg.Feedback, "feedback", "", "Optional file path with audit findings for -task fix runs")
-	fs.StringVar(&cfg.CommitMsg, "commit-msg", "", "Optional commit message override for -task fix runs")
-	fs.StringVar(&cfg.CleanID, "clean", "", "Clean worktree and wt/<id> branch for task ID and exit")
-	fs.BoolVar(&cfg.AutoClean, "auto-clean", false, "Automatically clean DONE task worktrees and wt/<id> branches after all tasks finish")
-	fs.BoolVar(&cfg.PruneStale, "prune-stale", false, "Clean DONE task worktrees and orphan .worktrees/* directories, then run git worktree prune")
-	fs.BoolVar(&cfg.DryRun, "dry-run", false, "Validate PLAN.json, DAG, writable_files, context_files, and context budgets without executing workers or modifying git state")
-	fs.StringVar(&cfg.ReportPath, "report", ".agents/last-run.json", "Path to write structured JSON run report (empty disables)")
-	fs.StringVar(&cfg.StatusPath, "status", ".agents/status.json", "Path to write live atomic JSON progress status (empty disables)")
-	fs.BoolVar(&cfg.Watch, "watch", false, "Watch live progress from status JSON file and exit when all tasks finish")
-	fs.BoolVar(&cfg.Sandbox, "sandbox", false, "Run workers inside OS sandbox (sandbox-exec on macOS, bwrap on Linux)")
-	fs.StringVar(&cfg.Runner, "runner", "pi", "Worker adapter name (pi, opencode, commandcode, kiro, kilo, cursor, copilot, claude, codex, or custom runner in orchestrator.json)")
-	fs.StringVar(&cfg.Events, "events", ui.EventFormatText, "Stdout progress event format: text (human-readable) or json (NDJSON)")
-	_ = fs.Parse(args)
-	return cfg
+
+	cmd := &cobra.Command{
+		Use:          "takt",
+		Short:        "Orchestrate multi-task coding plans in isolated git worktrees",
+		SilenceUsage: true,
+		Args:         cobra.NoArgs,
+		RunE: func(_ *cobra.Command, _ []string) error {
+			return runFn(ctx, cfg)
+		},
+	}
+	bindRunFlags(cmd, &cfg)
+
+	cmd.AddCommand(
+		newRetryCmd(),
+		newApproveScopeCmd(),
+		newInspectCmd(),
+		newResumeCmd(ctx),
+		newLintCmd(),
+		newPlanOptimizeCmd(),
+		newDoctorCmd(ctx),
+	)
+	return cmd
+}
+
+func bindRunFlags(cmd *cobra.Command, cfg *Config) {
+	f := cmd.Flags()
+	f.StringVar(&cfg.PlanPath, "plan", ".agents/PLAN.json", "Path to plan JSON file")
+	f.StringVar(&cfg.ReviewPath, "review", ".agents/REVIEW.md", "Path to review log markdown file")
+	f.IntVar(&cfg.Concurrency, "concurrency", 3, "Max parallel workers per wave")
+	f.DurationVar(&cfg.Timeout, "timeout", 6*time.Minute, "Timeout per worker invocation")
+	f.DurationVar(&cfg.IdleTimeout, "idle-timeout", 2*time.Minute, "Kill worker if no stdout JSON events arrive within duration (0 disables)")
+	f.StringVar(&cfg.TaskID, "task", "", "Optional single task ID to execute")
+	f.BoolVar(&cfg.SkipWorker, "skip-worker", false, "Skip invoking worker; verify and integrate existing worktree")
+	f.BoolVar(&cfg.SkipFinal, "skip-final", false, "Skip repository-wide final_checks")
+	f.BoolVar(&cfg.NoFinalChecks, "no-final-checks", false, "Skip repository-wide final_checks")
+	f.StringVar(&cfg.Feedback, "feedback", "", "Optional file path with audit findings for --task fix runs")
+	f.StringVar(&cfg.CommitMsg, "commit-msg", "", "Optional commit message override for --task fix runs")
+	f.StringVar(&cfg.CleanID, "clean", "", "Clean worktree and wt/<id> branch for task ID and exit")
+	f.BoolVar(&cfg.AutoClean, "auto-clean", false, "Automatically clean DONE task worktrees and wt/<id> branches after all tasks finish")
+	f.BoolVar(&cfg.PruneStale, "prune-stale", false, "Clean DONE task worktrees and orphan .worktrees/* directories, then run git worktree prune")
+	f.BoolVar(&cfg.DryRun, "dry-run", false, "Validate PLAN.json, DAG, writable_files, context_files, and context budgets without executing workers or modifying git state")
+	f.StringVar(&cfg.ReportPath, "report", ".agents/last-run.json", "Path to write structured JSON run report (empty disables)")
+	f.StringVar(&cfg.StatusPath, "status", ".agents/status.json", "Path to write live atomic JSON progress status (empty disables)")
+	f.BoolVar(&cfg.Watch, "watch", false, "Watch live progress from status JSON file and exit when all tasks finish")
+	f.BoolVar(&cfg.Sandbox, "sandbox", false, "Run workers inside OS sandbox (sandbox-exec on macOS, bwrap on Linux)")
+	f.StringVar(&cfg.Runner, "runner", "pi", "Worker adapter name (pi, opencode, commandcode, kiro, kilo, cursor, copilot, claude, codex, or custom runner in orchestrator.json)")
+	f.StringVar(&cfg.Events, "events", ui.EventFormatText, "Stdout progress event format: text (human-readable) or json (NDJSON)")
+}
+
+// normalizeLegacyFlags converts Go flag-style multi-character single-dash flags
+// (e.g., -plan, -dry-run) into Cobra/pflag double-dash flags (--plan, --dry-run).
+func normalizeLegacyFlags(args []string) []string {
+	out := make([]string, 0, len(args))
+	stop := false
+	for _, arg := range args {
+		if stop {
+			out = append(out, arg)
+			continue
+		}
+		if arg == "--" {
+			stop = true
+			out = append(out, arg)
+			continue
+		}
+		if strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") {
+			name := strings.TrimPrefix(arg, "-")
+			if eq := strings.IndexByte(name, '='); eq >= 0 {
+				name = name[:eq]
+			}
+			if len(name) > 1 && ((name[0] >= 'a' && name[0] <= 'z') || (name[0] >= 'A' && name[0] <= 'Z')) {
+				out = append(out, "-"+arg)
+				continue
+			}
+		}
+		out = append(out, arg)
+	}
+	return out
 }
 
 func run(cfg Config) error {
@@ -685,290 +736,3 @@ func probePreflightWarnings(repoRoot string, p *plan.Plan, taskID string) []stri
 	return warnings
 }
 
-func runSubcommand(ctx context.Context, subcmd string, args []string) error {
-	switch strings.ToLower(strings.TrimSpace(subcmd)) {
-	case "retry":
-		return runRetrySubcommand(args)
-	case "approve-scope":
-		return runApproveScopeSubcommand(args)
-	case "inspect":
-		return runInspectSubcommand(args)
-	case "resume":
-		return runResumeSubcommand(ctx, args)
-	case "lint":
-		return runLintSubcommand(args)
-	case "plan-optimize":
-		return runPlanOptimizeSubcommand(args)
-	case "doctor":
-		return runDoctorSubcommand(ctx, args)
-	case "help":
-		fmt.Println("Subcommands:")
-		fmt.Println("  retry <id> [--reset] [-plan path]      Reset failed/blocked task to TODO")
-		fmt.Println("  approve-scope <id> <file> [-plan path] Add file to writable_files and unblock task")
-		fmt.Println("  inspect <id> [-plan path]              Print task status, errors, telemetry, and log tail")
-		fmt.Println("  resume [flags...]                      Reset IN_PROGRESS tasks to TODO and resume run")
-		fmt.Println("  lint [-plan path] [-json]              Lint plan for overlaps, weak checks, and critical path")
-		fmt.Println("  plan-optimize [-plan path] [-write] [-json]  Compact waves and serialize writable_files overlaps")
-		fmt.Println("  doctor [-runner name] [-all-runners] [-sandbox] [-json]  Run preflight & runner diagnostics")
-		return nil
-	default:
-		return fmt.Errorf("unknown subcommand %q (expected retry, approve-scope, inspect, resume, lint, plan-optimize, doctor, or help)", subcmd)
-	}
-}
-
-func parseSubcommandPlanFlag(name string, args []string) (planPath string, reset bool, positional []string, err error) {
-	fs := flag.NewFlagSet(name, flag.ContinueOnError)
-	fs.StringVar(&planPath, "plan", ".agents/PLAN.json", "Path to plan JSON file")
-	if name == "retry" {
-		fs.BoolVar(&reset, "reset", false, "Reset attempts count and commit_hash to zero/empty")
-	}
-	if err = fs.Parse(args); err != nil {
-		return "", false, nil, err
-	}
-	return planPath, reset, fs.Args(), nil
-}
-
-func runRetrySubcommand(args []string) error {
-	planPath, reset, pos, err := parseSubcommandPlanFlag("retry", args)
-	if err != nil {
-		return err
-	}
-	if len(pos) < 1 {
-		return errors.New("usage: takt retry <task-id> [--reset] [-plan path]")
-	}
-	taskID := strings.TrimSpace(pos[0])
-	repoRoot, _ := os.Getwd()
-	p, err := plan.LoadPlanForRepo(repoRoot, planPath)
-	if err != nil {
-		return err
-	}
-	found := false
-	for i := range p.Tasks {
-		if p.Tasks[i].ID == taskID {
-			p.Tasks[i].Status = plan.StatusTodo
-			p.Tasks[i].LastError = ""
-			if reset {
-				p.Tasks[i].Attempts = 0
-				p.Tasks[i].CommitHash = ""
-			}
-			found = true
-			break
-		}
-	}
-	if !found {
-		return fmt.Errorf("task %q not found in %s", taskID, planPath)
-	}
-	if err := plan.SavePlan(planPath, p); err != nil {
-		return err
-	}
-	fmt.Printf("[RETRY] %s reset to TODO in %s (reset=%v)\n", taskID, planPath, reset)
-	return nil
-}
-
-func runApproveScopeSubcommand(args []string) error {
-	planPath, _, pos, err := parseSubcommandPlanFlag("approve-scope", args)
-	if err != nil {
-		return err
-	}
-	if len(pos) < 2 {
-		return errors.New("usage: takt approve-scope <task-id> <file> [-plan path]")
-	}
-	taskID := strings.TrimSpace(pos[0])
-	newFile := vcs.NormalizeRelPath(pos[1])
-	if newFile == "" {
-		return errors.New("approved file path must not be empty")
-	}
-	repoRoot, _ := os.Getwd()
-	p, err := plan.LoadPlanForRepo(repoRoot, planPath)
-	if err != nil {
-		return err
-	}
-	found := false
-	for i := range p.Tasks {
-		if p.Tasks[i].ID == taskID {
-			exists := false
-			for _, wf := range p.Tasks[i].WritableFiles {
-				if vcs.NormalizeRelPath(wf) == newFile {
-					exists = true
-					break
-				}
-			}
-			if !exists {
-				p.Tasks[i].WritableFiles = append(p.Tasks[i].WritableFiles, newFile)
-			}
-			if p.Tasks[i].Status == plan.StatusBlocked {
-				p.Tasks[i].Status = plan.StatusTodo
-				p.Tasks[i].LastError = ""
-			}
-			found = true
-			break
-		}
-	}
-	if !found {
-		return fmt.Errorf("task %q not found in %s", taskID, planPath)
-	}
-	if err := plan.SavePlan(planPath, p); err != nil {
-		return err
-	}
-	fmt.Printf("[APPROVE-SCOPE] %s: added %q and set status TODO in %s\n", taskID, newFile, planPath)
-	return nil
-}
-
-func runInspectSubcommand(args []string) error {
-	planPath, _, pos, err := parseSubcommandPlanFlag("inspect", args)
-	if err != nil {
-		return err
-	}
-	if len(pos) < 1 {
-		return errors.New("usage: takt inspect <task-id> [-plan path]")
-	}
-	taskID := strings.TrimSpace(pos[0])
-	repoRoot, _ := os.Getwd()
-	p, err := plan.LoadPlanForRepo(repoRoot, planPath)
-	if err != nil {
-		return err
-	}
-	for _, t := range p.Tasks {
-		if t.ID != taskID {
-			continue
-		}
-		fmt.Printf("Task: %s (%s)\n", t.ID, t.Title)
-		fmt.Printf("Status: %s | Wave: %d | Attempts: %d | Thinking: %s | Model: %s\n",
-			t.Status, t.Wave, t.Attempts, t.Thinking, t.Model)
-		fmt.Printf("WritableFiles: %s\n", strings.Join(t.WritableFiles, ", "))
-		fmt.Printf("ContextFiles:  %s\n", strings.Join(t.ContextFiles, ", "))
-		if t.Usage != nil {
-			fmt.Printf("Usage: %s\n", t.Usage.Summary())
-		}
-		if t.LastError != "" {
-			fmt.Printf("LastError:\n%s\n", t.LastError)
-		}
-		logPath := filepath.Join(filepath.Dir(planPath), "logs", fmt.Sprintf("%s.log", t.ID))
-		if data, readErr := os.ReadFile(logPath); readErr == nil {
-			fmt.Printf("LogTail (%s):\n%s\n", logPath, gate.TrimTailLines(string(data), 15))
-		}
-		return nil
-	}
-	return fmt.Errorf("task %q not found in %s", taskID, planPath)
-}
-
-func runResumeSubcommand(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("resume", flag.ContinueOnError)
-	cfg := parseFlagsFromArgs(fs, args)
-	repoRoot, _ := os.Getwd()
-	p, err := plan.LoadPlanForRepo(repoRoot, cfg.PlanPath)
-	if err != nil {
-		return err
-	}
-	resetCount := 0
-	for i := range p.Tasks {
-		if p.Tasks[i].Status == plan.StatusInProgress {
-			p.Tasks[i].Status = plan.StatusTodo
-			resetCount++
-		}
-	}
-	if resetCount > 0 {
-		if err := plan.SavePlan(cfg.PlanPath, p); err != nil {
-			return err
-		}
-		fmt.Printf("[RESUME] reset %d IN_PROGRESS task(s) to TODO in %s\n", resetCount, cfg.PlanPath)
-	}
-	return runCtx(ctx, cfg)
-}
-
-func runLintSubcommand(args []string) error {
-	fs := flag.NewFlagSet("lint", flag.ContinueOnError)
-	var planPath string
-	var asJSON bool
-	fs.StringVar(&planPath, "plan", ".agents/PLAN.json", "Path to plan JSON file")
-	fs.BoolVar(&asJSON, "json", false, "Emit lint report as JSON")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	repoRoot, _ := os.Getwd()
-	p, err := plan.LoadPlanForRepo(repoRoot, planPath)
-	if err != nil {
-		return err
-	}
-	report := plan.LintPlan(p)
-	if asJSON {
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		if err := enc.Encode(report); err != nil {
-			return err
-		}
-	} else {
-		m := report.Metrics
-		fmt.Printf("Plan Lint (%s): mode=%s tasks=%d pending=%d waves=%d max_parallel=%d critical_path=%d (%s)\n",
-			planPath, m.SchedulingMode, m.TotalTasks, m.PendingTasks, m.WaveCount, m.MaxWaveParallelism, m.CriticalPathDepth, strings.Join(m.CriticalPath, " -> "))
-		if len(m.BottleneckTasks) > 0 {
-			fmt.Printf("Bottlenecks: %s\n", strings.Join(m.BottleneckTasks, ", "))
-		}
-		for _, iss := range report.Issues {
-			tag := strings.ToUpper(iss.Severity)
-			if iss.TaskID != "" {
-				fmt.Printf("  [%s] (%s) %s: %s\n", tag, iss.Code, iss.TaskID, iss.Message)
-			} else {
-				fmt.Printf("  [%s] (%s) %s\n", tag, iss.Code, iss.Message)
-			}
-			if iss.Suggestion != "" {
-				fmt.Printf("         suggestion: %s\n", iss.Suggestion)
-			}
-		}
-		if len(report.Issues) == 0 {
-			fmt.Println("  [OK] no issues found")
-		}
-	}
-	if !report.Valid {
-		return fmt.Errorf("plan lint failed with errors")
-	}
-	return nil
-}
-
-func runPlanOptimizeSubcommand(args []string) error {
-	fs := flag.NewFlagSet("plan-optimize", flag.ContinueOnError)
-	var planPath string
-	var writeOut bool
-	var asJSON bool
-	fs.StringVar(&planPath, "plan", ".agents/PLAN.json", "Path to plan JSON file")
-	fs.BoolVar(&writeOut, "write", false, "Write optimized plan back to -plan path")
-	fs.BoolVar(&asJSON, "json", false, "Emit optimization summary as JSON")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	repoRoot, _ := os.Getwd()
-	p, err := plan.LoadPlanForRepo(repoRoot, planPath)
-	if err != nil {
-		return err
-	}
-	res, optPlan, err := plan.OptimizePlan(p)
-	if err != nil {
-		return err
-	}
-	if writeOut && res.Modified {
-		if err := plan.SavePlan(planPath, optPlan); err != nil {
-			return err
-		}
-	}
-	if asJSON {
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		return enc.Encode(res)
-	}
-	fmt.Printf("Plan Optimize (%s): modified=%t waves=%d->%d max_parallel=%d->%d critical_path=%d\n",
-		planPath, res.Modified, res.BeforeMetrics.WaveCount, res.AfterMetrics.WaveCount,
-		res.BeforeMetrics.MaxWaveParallelism, res.AfterMetrics.MaxWaveParallelism, res.AfterMetrics.CriticalPathDepth)
-	for _, ch := range res.Changes {
-		fmt.Printf("  - %s\n", ch)
-	}
-	if res.Modified {
-		if writeOut {
-			fmt.Printf("Wrote optimized plan to %s\n", planPath)
-		} else {
-			fmt.Println("Dry-run only; re-run with -write to persist changes.")
-		}
-	} else {
-		fmt.Println("  [OK] plan is already optimal")
-	}
-	return nil
-}

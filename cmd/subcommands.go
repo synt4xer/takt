@@ -1,0 +1,319 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/spf13/cobra"
+	"github.com/synt4xer/takt/internal/gate"
+	"github.com/synt4xer/takt/internal/plan"
+	"github.com/synt4xer/takt/internal/vcs"
+)
+
+func newRetryCmd() *cobra.Command {
+	var planPath string
+	var reset bool
+
+	cmd := &cobra.Command{
+		Use:   "retry <task-id>",
+		Short: "Reset a failed or blocked task back to TODO",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runRetry(cmd.OutOrStdout(), planPath, reset, args[0])
+		},
+	}
+	cmd.Flags().StringVar(&planPath, "plan", ".agents/PLAN.json", "Path to plan JSON file")
+	cmd.Flags().BoolVar(&reset, "reset", false, "Reset attempts count and commit_hash to zero/empty")
+	return cmd
+}
+
+func runRetry(out io.Writer, planPath string, reset bool, rawTaskID string) error {
+	taskID := strings.TrimSpace(rawTaskID)
+	repoRoot, _ := os.Getwd()
+	p, err := plan.LoadPlanForRepo(repoRoot, planPath)
+	if err != nil {
+		return err
+	}
+	found := false
+	for i := range p.Tasks {
+		if p.Tasks[i].ID == taskID {
+			p.Tasks[i].Status = plan.StatusTodo
+			p.Tasks[i].LastError = ""
+			if reset {
+				p.Tasks[i].Attempts = 0
+				p.Tasks[i].CommitHash = ""
+			}
+			found = true
+			break
+		}
+	}
+	if !found {
+		return fmt.Errorf("task %q not found in %s", taskID, planPath)
+	}
+	if err := plan.SavePlan(planPath, p); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "[RETRY] %s reset to TODO in %s (reset=%v)\n", taskID, planPath, reset)
+	return nil
+}
+
+func newApproveScopeCmd() *cobra.Command {
+	var planPath string
+
+	cmd := &cobra.Command{
+		Use:   "approve-scope <task-id> <file>",
+		Short: "Add an approved writable file to a task and reset BLOCKED status to TODO",
+		Args:  cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runApproveScope(cmd.OutOrStdout(), planPath, args[0], args[1])
+		},
+	}
+	cmd.Flags().StringVar(&planPath, "plan", ".agents/PLAN.json", "Path to plan JSON file")
+	return cmd
+}
+
+func runApproveScope(out io.Writer, planPath, rawTaskID, rawFile string) error {
+	taskID := strings.TrimSpace(rawTaskID)
+	newFile := vcs.NormalizeRelPath(rawFile)
+	if newFile == "" {
+		return errors.New("approved file path must not be empty")
+	}
+	repoRoot, _ := os.Getwd()
+	p, err := plan.LoadPlanForRepo(repoRoot, planPath)
+	if err != nil {
+		return err
+	}
+	found := false
+	for i := range p.Tasks {
+		if p.Tasks[i].ID == taskID {
+			exists := false
+			for _, wf := range p.Tasks[i].WritableFiles {
+				if vcs.NormalizeRelPath(wf) == newFile {
+					exists = true
+					break
+				}
+			}
+			if !exists {
+				p.Tasks[i].WritableFiles = append(p.Tasks[i].WritableFiles, newFile)
+			}
+			if p.Tasks[i].Status == plan.StatusBlocked {
+				p.Tasks[i].Status = plan.StatusTodo
+				p.Tasks[i].LastError = ""
+			}
+			found = true
+			break
+		}
+	}
+	if !found {
+		return fmt.Errorf("task %q not found in %s", taskID, planPath)
+	}
+	if err := plan.SavePlan(planPath, p); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "[APPROVE-SCOPE] %s: added %q and set status TODO in %s\n", taskID, newFile, planPath)
+	return nil
+}
+
+func newInspectCmd() *cobra.Command {
+	var planPath string
+
+	cmd := &cobra.Command{
+		Use:   "inspect <task-id>",
+		Short: "Print task status, files, usage, last error, and log tail",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runInspect(cmd.OutOrStdout(), planPath, args[0])
+		},
+	}
+	cmd.Flags().StringVar(&planPath, "plan", ".agents/PLAN.json", "Path to plan JSON file")
+	return cmd
+}
+
+func runInspect(out io.Writer, planPath, rawTaskID string) error {
+	taskID := strings.TrimSpace(rawTaskID)
+	repoRoot, _ := os.Getwd()
+	p, err := plan.LoadPlanForRepo(repoRoot, planPath)
+	if err != nil {
+		return err
+	}
+	for _, t := range p.Tasks {
+		if t.ID != taskID {
+			continue
+		}
+		fmt.Fprintf(out, "Task: %s (%s)\n", t.ID, t.Title)
+		fmt.Fprintf(out, "Status: %s | Wave: %d | Attempts: %d | Thinking: %s | Model: %s\n",
+			t.Status, t.Wave, t.Attempts, t.Thinking, t.Model)
+		fmt.Fprintf(out, "WritableFiles: %s\n", strings.Join(t.WritableFiles, ", "))
+		fmt.Fprintf(out, "ContextFiles:  %s\n", strings.Join(t.ContextFiles, ", "))
+		if t.Usage != nil {
+			fmt.Fprintf(out, "Usage: %s\n", t.Usage.Summary())
+		}
+		if t.LastError != "" {
+			fmt.Fprintf(out, "LastError:\n%s\n", t.LastError)
+		}
+		logPath := filepath.Join(filepath.Dir(planPath), "logs", fmt.Sprintf("%s.log", t.ID))
+		if data, readErr := os.ReadFile(logPath); readErr == nil {
+			fmt.Fprintf(out, "LogTail (%s):\n%s\n", logPath, gate.TrimTailLines(string(data), 15))
+		}
+		return nil
+	}
+	return fmt.Errorf("task %q not found in %s", taskID, planPath)
+}
+
+func newResumeCmd(ctx context.Context) *cobra.Command {
+	var cfg Config
+
+	cmd := &cobra.Command{
+		Use:   "resume",
+		Short: "Reset IN_PROGRESS tasks back to TODO and resume orchestration",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runResume(ctx, cmd.OutOrStdout(), cfg)
+		},
+	}
+	bindRunFlags(cmd, &cfg)
+	return cmd
+}
+
+func runResume(ctx context.Context, out io.Writer, cfg Config) error {
+	repoRoot, _ := os.Getwd()
+	p, err := plan.LoadPlanForRepo(repoRoot, cfg.PlanPath)
+	if err != nil {
+		return err
+	}
+	resetCount := 0
+	for i := range p.Tasks {
+		if p.Tasks[i].Status == plan.StatusInProgress {
+			p.Tasks[i].Status = plan.StatusTodo
+			resetCount++
+		}
+	}
+	if resetCount > 0 {
+		if err := plan.SavePlan(cfg.PlanPath, p); err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "[RESUME] reset %d IN_PROGRESS task(s) to TODO in %s\n", resetCount, cfg.PlanPath)
+	}
+	return runCtx(ctx, cfg)
+}
+
+func newLintCmd() *cobra.Command {
+	var planPath string
+	var asJSON bool
+
+	cmd := &cobra.Command{
+		Use:   "lint",
+		Short: "Lint plan for overlaps, weak checks, and critical path",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runLint(cmd.OutOrStdout(), planPath, asJSON)
+		},
+	}
+	cmd.Flags().StringVar(&planPath, "plan", ".agents/PLAN.json", "Path to plan JSON file")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit lint report as JSON")
+	return cmd
+}
+
+func runLint(out io.Writer, planPath string, asJSON bool) error {
+	repoRoot, _ := os.Getwd()
+	p, err := plan.LoadPlanForRepo(repoRoot, planPath)
+	if err != nil {
+		return err
+	}
+	report := plan.LintPlan(p)
+	if asJSON {
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(report); err != nil {
+			return err
+		}
+	} else {
+		m := report.Metrics
+		fmt.Fprintf(out, "Plan Lint (%s): mode=%s tasks=%d pending=%d waves=%d max_parallel=%d critical_path=%d (%s)\n",
+			planPath, m.SchedulingMode, m.TotalTasks, m.PendingTasks, m.WaveCount, m.MaxWaveParallelism, m.CriticalPathDepth, strings.Join(m.CriticalPath, " -> "))
+		if len(m.BottleneckTasks) > 0 {
+			fmt.Fprintf(out, "Bottlenecks: %s\n", strings.Join(m.BottleneckTasks, ", "))
+		}
+		for _, iss := range report.Issues {
+			tag := strings.ToUpper(iss.Severity)
+			if iss.TaskID != "" {
+				fmt.Fprintf(out, "  [%s] (%s) %s: %s\n", tag, iss.Code, iss.TaskID, iss.Message)
+			} else {
+				fmt.Fprintf(out, "  [%s] (%s) %s\n", tag, iss.Code, iss.Message)
+			}
+			if iss.Suggestion != "" {
+				fmt.Fprintf(out, "         suggestion: %s\n", iss.Suggestion)
+			}
+		}
+		if len(report.Issues) == 0 {
+			fmt.Fprintln(out, "  [OK] no issues found")
+		}
+	}
+	if !report.Valid {
+		return fmt.Errorf("plan lint failed with errors")
+	}
+	return nil
+}
+
+func newPlanOptimizeCmd() *cobra.Command {
+	var planPath string
+	var writeOut bool
+	var asJSON bool
+
+	cmd := &cobra.Command{
+		Use:   "plan-optimize",
+		Short: "Compact waves and serialize writable_files overlaps",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runPlanOptimize(cmd.OutOrStdout(), planPath, writeOut, asJSON)
+		},
+	}
+	cmd.Flags().StringVar(&planPath, "plan", ".agents/PLAN.json", "Path to plan JSON file")
+	cmd.Flags().BoolVar(&writeOut, "write", false, "Write optimized plan back to --plan path")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit optimization summary as JSON")
+	return cmd
+}
+
+func runPlanOptimize(out io.Writer, planPath string, writeOut, asJSON bool) error {
+	repoRoot, _ := os.Getwd()
+	p, err := plan.LoadPlanForRepo(repoRoot, planPath)
+	if err != nil {
+		return err
+	}
+	res, optPlan, err := plan.OptimizePlan(p)
+	if err != nil {
+		return err
+	}
+	if writeOut && res.Modified {
+		if err := plan.SavePlan(planPath, optPlan); err != nil {
+			return err
+		}
+	}
+	if asJSON {
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		return enc.Encode(res)
+	}
+	fmt.Fprintf(out, "Plan Optimize (%s): modified=%t waves=%d->%d max_parallel=%d->%d critical_path=%d\n",
+		planPath, res.Modified, res.BeforeMetrics.WaveCount, res.AfterMetrics.WaveCount,
+		res.BeforeMetrics.MaxWaveParallelism, res.AfterMetrics.MaxWaveParallelism, res.AfterMetrics.CriticalPathDepth)
+	for _, ch := range res.Changes {
+		fmt.Fprintf(out, "  - %s\n", ch)
+	}
+	if res.Modified {
+		if writeOut {
+			fmt.Fprintf(out, "Wrote optimized plan to %s\n", planPath)
+		} else {
+			fmt.Fprintln(out, "Dry-run only; re-run with --write to persist changes.")
+		}
+	} else {
+		fmt.Fprintln(out, "  [OK] plan is already optimal")
+	}
+	return nil
+}

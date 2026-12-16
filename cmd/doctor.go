@@ -5,14 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/spf13/cobra"
 	"github.com/synt4xer/takt/internal/plan"
 	"github.com/synt4xer/takt/internal/vcs"
 	"github.com/synt4xer/takt/internal/worker"
@@ -76,20 +77,29 @@ type DoctorOptions struct {
 	ProbeTimeout time.Duration
 }
 
-func runDoctorSubcommand(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+func newDoctorCmd(ctx context.Context) *cobra.Command {
 	var opts DoctorOptions
 	var asJSON bool
-	fs.StringVar(&opts.PlanPath, "plan", ".agents/PLAN.json", "Path to plan JSON file")
-	fs.StringVar(&opts.Runner, "runner", "", "Specific runner adapter to check (defaults to plan/pi)")
-	fs.BoolVar(&opts.Sandbox, "sandbox", false, "Require OS sandbox wrapper (sandbox-exec/bwrap)")
-	fs.BoolVar(&opts.AllRunners, "all-runners", false, "Check all registered built-in and custom runners")
-	fs.BoolVar(&opts.ProbeVersion, "probe-version", true, "Probe runner binaries with --version")
-	fs.BoolVar(&asJSON, "json", false, "Emit doctor report as JSON")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
 
+	cmd := &cobra.Command{
+		Use:   "doctor",
+		Short: "Run preflight, git, sandbox, plan, and runner diagnostics",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runDoctor(ctx, cmd.OutOrStdout(), opts, asJSON)
+		},
+	}
+	f := cmd.Flags()
+	f.StringVar(&opts.PlanPath, "plan", ".agents/PLAN.json", "Path to plan JSON file")
+	f.StringVar(&opts.Runner, "runner", "", "Specific runner adapter to check (defaults to plan/pi)")
+	f.BoolVar(&opts.Sandbox, "sandbox", false, "Require OS sandbox wrapper (sandbox-exec/bwrap)")
+	f.BoolVar(&opts.AllRunners, "all-runners", false, "Check all registered built-in and custom runners")
+	f.BoolVar(&opts.ProbeVersion, "probe-version", true, "Probe runner binaries with --version")
+	f.BoolVar(&asJSON, "json", false, "Emit doctor report as JSON")
+	return cmd
+}
+
+func runDoctor(ctx context.Context, out io.Writer, opts DoctorOptions, asJSON bool) error {
 	repoRoot, err := os.Getwd()
 	if err != nil {
 		return err
@@ -99,13 +109,13 @@ func runDoctorSubcommand(ctx context.Context, args []string) error {
 
 	report := RunDoctor(ctx, opts)
 	if asJSON {
-		enc := json.NewEncoder(os.Stdout)
+		enc := json.NewEncoder(out)
 		enc.SetIndent("", "  ")
 		if err := enc.Encode(report); err != nil {
 			return err
 		}
 	} else {
-		printDoctorReport(report)
+		printDoctorReport(out, report)
 	}
 
 	if !report.Healthy {
@@ -445,19 +455,19 @@ func firstLineSummary(s string, maxLen int) string {
 	return ""
 }
 
-func printDoctorReport(r DoctorReport) {
-	fmt.Printf("Takt Doctor (%s): healthy=%t ok=%d warn=%d error=%d info=%d\n",
+func printDoctorReport(out io.Writer, r DoctorReport) {
+	fmt.Fprintf(out, "Takt Doctor (%s): healthy=%t ok=%d warn=%d error=%d info=%d\n",
 		r.RepoRoot, r.Healthy, r.Summary.OK, r.Summary.Warn, r.Summary.Error, r.Summary.Info)
 	for _, c := range r.Checks {
-		fmt.Printf("  [%s] %s/%s: %s\n", strings.ToUpper(string(c.Status)), c.Category, c.Name, c.Message)
+		fmt.Fprintf(out, "  [%s] %s/%s: %s\n", strings.ToUpper(string(c.Status)), c.Category, c.Name, c.Message)
 		if c.Suggestion != "" {
-			fmt.Printf("         suggestion: %s\n", c.Suggestion)
+			fmt.Fprintf(out, "         suggestion: %s\n", c.Suggestion)
 		}
 	}
 	if len(r.Runners) > 0 {
-		fmt.Println("Runners:")
+		fmt.Fprintln(out, "Runners:")
 		for _, rd := range r.Runners {
-			fmt.Printf("  [%s] %s: %s\n", strings.ToUpper(string(rd.Status)), rd.Name, rd.Message)
+			fmt.Fprintf(out, "  [%s] %s: %s\n", strings.ToUpper(string(rd.Status)), rd.Name, rd.Message)
 		}
 	}
 }

@@ -13,7 +13,7 @@
 ## Quick Start
 
 ```bash
-go install github.com/synt4xer/takt@latest
+go install github.com/synt4xer/takt/cmd@latest
 ```
 
 Or build from source:
@@ -21,15 +21,16 @@ Or build from source:
 ```bash
 go vet ./...
 go test -race ./...
-go build -o ~/.local/bin/takt .
+go build -o ~/.local/bin/takt ./cmd
 ```
 
 Basic usage:
 
 ```bash
-takt -dry-run
-takt -concurrency 3
-takt -watch
+takt --dry-run
+takt --concurrency 3
+takt --watch
+takt doctor
 ```
 
 ## Documentation

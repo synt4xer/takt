@@ -476,10 +476,10 @@ func TestControlPlaneSubcommands(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := runApproveScopeSubcommand([]string{"-plan", planPath, "t1", "./b.go"}); err != nil {
+	if err := Execute(context.Background(), []string{"approve-scope", "--plan", planPath, "t1", "./b.go"}); err != nil {
 		t.Fatalf("approve-scope failed: %v", err)
 	}
-	if err := runApproveScopeSubcommand([]string{"-plan", planPath, "t1", "b.go"}); err != nil {
+	if err := Execute(context.Background(), []string{"approve-scope", "--plan", planPath, "t1", "b.go"}); err != nil {
 		t.Fatalf("approve-scope duplicate failed: %v", err)
 	}
 	loaded, err := plan.LoadPlanForRepo(dir, planPath)
@@ -498,7 +498,7 @@ func TestControlPlaneSubcommands(t *testing.T) {
 	if err := plan.SavePlan(planPath, loaded); err != nil {
 		t.Fatal(err)
 	}
-	if err := runRetrySubcommand([]string{"-plan", planPath, "--reset", "t1"}); err != nil {
+	if err := Execute(context.Background(), []string{"retry", "--plan", planPath, "--reset", "t1"}); err != nil {
 		t.Fatalf("retry --reset failed: %v", err)
 	}
 	loaded2, err := plan.LoadPlanForRepo(dir, planPath)
@@ -509,7 +509,7 @@ func TestControlPlaneSubcommands(t *testing.T) {
 		t.Fatalf("expected reset task, got %+v", loaded2.Tasks[0])
 	}
 
-	if err := runInspectSubcommand([]string{"-plan", planPath, "t1"}); err != nil {
+	if err := Execute(context.Background(), []string{"inspect", "--plan", planPath, "t1"}); err != nil {
 		t.Fatalf("inspect failed: %v", err)
 	}
 }
