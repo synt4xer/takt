@@ -11,8 +11,8 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
-	"github.com/synt4xer/takt/internal/gate"
 	"github.com/synt4xer/takt/internal/plan"
+	"github.com/synt4xer/takt/internal/ui"
 	"github.com/synt4xer/takt/internal/vcs"
 )
 
@@ -164,18 +164,30 @@ func runApproveScopeWithDeps(out io.Writer, planPath, rawTaskID, rawFile string,
 	return nil
 }
 
+type inspectOptions struct {
+	lines    int
+	showDiff bool
+}
+
 func newInspectCmd() *cobra.Command {
 	var planPath string
+	var lines int
+	var showDiff bool
 
 	cmd := &cobra.Command{
 		Use:   "inspect <task-id>",
-		Short: "Print task status, files, usage, last error, and log tail",
+		Short: "Print task status, files, usage, last error, diff, and log tail",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runInspect(cmd.OutOrStdout(), planPath, args[0])
+			return runInspectWithOptions(cmd.OutOrStdout(), planPath, args[0], inspectOptions{
+				lines:    lines,
+				showDiff: showDiff,
+			}, defaultSubcommandDeps())
 		},
 	}
 	cmd.Flags().StringVar(&planPath, "plan", ".agents/PLAN.json", "Path to plan JSON file")
+	cmd.Flags().IntVar(&lines, "lines", 20, "Number of tail lines to show from the task log")
+	cmd.Flags().BoolVar(&showDiff, "diff", false, "Show commit diff or active worktree diff for the task")
 	return cmd
 }
 
@@ -184,6 +196,13 @@ func runInspect(out io.Writer, planPath, rawTaskID string) error {
 }
 
 func runInspectWithDeps(out io.Writer, planPath, rawTaskID string, deps subcommandDeps) error {
+	return runInspectWithOptions(out, planPath, rawTaskID, inspectOptions{lines: 20}, deps)
+}
+
+func runInspectWithOptions(out io.Writer, planPath, rawTaskID string, opts inspectOptions, deps subcommandDeps) error {
+	if opts.lines <= 0 {
+		return fmt.Errorf("--lines must be greater than 0")
+	}
 	taskID := strings.TrimSpace(rawTaskID)
 	repoRoot, err := deps.getwd()
 	if err != nil {
@@ -208,13 +227,92 @@ func runInspectWithDeps(out io.Writer, planPath, rawTaskID string, deps subcomma
 		if t.LastError != "" {
 			fmt.Fprintf(out, "LastError:\n%s\n", t.LastError)
 		}
-		logPath := filepath.Join(filepath.Dir(planPath), "logs", fmt.Sprintf("%s.log", t.ID))
-		if data, readErr := deps.readFile(logPath); readErr == nil {
-			fmt.Fprintf(out, "LogTail (%s):\n%s\n", logPath, gate.TrimTailLines(string(data), 15))
+		logPath := resolveInspectLogPath(repoRoot, planPath, t.ID)
+		if logPath != "" {
+			tail := ui.ReadLastLogLines(logPath, opts.lines)
+			fmt.Fprintf(out, "LogTail (%s):\n%s\n", logPath, strings.Join(tail, "\n"))
+		}
+		if opts.showDiff {
+			if err := writeInspectDiff(out, repoRoot, t); err != nil {
+				return err
+			}
 		}
 		return nil
 	}
 	return fmt.Errorf("task %q not found in %s", taskID, planPath)
+}
+
+func resolveInspectLogPath(repoRoot, planPath, taskID string) string {
+	planDir := filepath.Dir(planPath)
+	if !filepath.IsAbs(planDir) {
+		planDir = filepath.Join(repoRoot, planDir)
+	}
+	active := filepath.Join(planDir, "logs", fmt.Sprintf("%s.log", taskID))
+	if info, err := os.Stat(active); err == nil && !info.IsDir() {
+		return active
+	}
+
+	runsDirs := []string{filepath.Join(repoRoot, ".agents", "runs")}
+	if alt := filepath.Join(planDir, "runs"); alt != runsDirs[0] {
+		runsDirs = append(runsDirs, alt)
+	}
+	bestPath := ""
+	bestMod := int64(-1)
+	bestName := ""
+	for _, runsDir := range runsDirs {
+		entries, err := os.ReadDir(runsDir)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				continue
+			}
+			candidate := filepath.Join(runsDir, entry.Name(), "logs", fmt.Sprintf("%s.log", taskID))
+			info, err := os.Stat(candidate)
+			if err != nil || info.IsDir() {
+				continue
+			}
+			mod := info.ModTime().UnixNano()
+			if bestPath == "" || mod > bestMod || (mod == bestMod && entry.Name() > bestName) {
+				bestPath = candidate
+				bestMod = mod
+				bestName = entry.Name()
+			}
+		}
+	}
+	return bestPath
+}
+
+func writeInspectDiff(out io.Writer, repoRoot string, t plan.Task) error {
+	if commit := strings.TrimSpace(t.CommitHash); commit != "" {
+		fmt.Fprintf(out, "Diff (commit %s):\n", commit)
+		diff, err := vcs.GitOutput(repoRoot, "show", commit)
+		if err != nil {
+			return fmt.Errorf("git show %s: %w", commit, err)
+		}
+		fmt.Fprint(out, diff)
+		if diff != "" && !strings.HasSuffix(diff, "\n") {
+			fmt.Fprintln(out)
+		}
+		return nil
+	}
+
+	worktree := filepath.Join(repoRoot, ".worktrees", t.ID)
+	if info, err := os.Stat(worktree); err != nil || !info.IsDir() {
+		fmt.Fprintf(out, "Diff: no commit hash or worktree found for %s\n", t.ID)
+		return nil
+	}
+	fmt.Fprintf(out, "Diff (worktree %s):\n", worktree)
+	diff, err := vcs.GitOutput(repoRoot, "-C", worktree, "diff")
+	if err != nil {
+		return fmt.Errorf("git -C %s diff: %w", worktree, err)
+	}
+	fmt.Fprint(out, diff)
+	if diff != "" && !strings.HasSuffix(diff, "\n") {
+		fmt.Fprintln(out)
+	}
+	return nil
 }
 
 func newResumeCmd(ctx context.Context) *cobra.Command {
