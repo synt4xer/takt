@@ -4,7 +4,10 @@
   "title": "Takt Execution Plan",
   "type": "object",
   "additionalProperties": false,
-  "required": ["feature_branch", "tasks"],
+  "required": [
+    "feature_branch",
+    "tasks"
+  ],
   "properties": {
     "$schema": {
       "type": "string",
@@ -12,11 +15,8 @@
     },
     "feature_branch": {
       "type": "string",
-      "pattern": "^(feat|fix|refactor|docs|test|chore)/[a-z0-9-]+$",
-      "not": {
-        "pattern": "(^|[-/])(plan|phase|p0|p1|p2|batch|sprint|wave|step)($|[-/])"
-      },
-      "description": "Target feature branch name compliant with git-workflow.md."
+      "minLength": 1,
+      "description": "Target feature branch name valid per git check-ref-format --branch; direct main/master disallowed unless orchestrator policy.allow_main=true."
     },
     "base_commit": {
       "type": "string",
@@ -25,8 +25,8 @@
     },
     "model": {
       "type": "string",
-      "minLength": 1,
-      "description": "Optional default model identifier passed to the active runner. Omit to use the runner's configured default model."
+      "default": "",
+      "description": "Optional default model identifier passed to the active runner. Omit/empty to use runner default."
     },
     "runner": {
       "type": "string",
@@ -50,7 +50,9 @@
     },
     "escalation_chain": {
       "type": "array",
-      "items": { "$ref": "#/$defs/escalation_target" },
+      "items": {
+        "$ref": "#/$defs/escalation_target"
+      },
       "description": "Optional ordered list of runner/model pairs tried on retry attempts (attempt 2 uses index 0, attempt 3 uses index 1, etc.)."
     },
     "auditor_model": {
@@ -66,41 +68,53 @@
     "shared_context": {
       "type": "array",
       "uniqueItems": true,
-      "items": { "type": "string", "minLength": 1 },
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
       "description": "Read-only reference files shared across all workers at the top of the prompt to maximize KV prompt-cache hits (supports path:start-end)."
     },
     "exclude_rules": {
       "type": "array",
       "uniqueItems": true,
-      "items": { "type": "string", "minLength": 1 },
-      "default": ["communication-protocol.md", "git-workflow.md"],
-      "description": "Rule filenames passed via AGY_RULES_EXCLUDE to worker processes."
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Optional; defaults to empty unless .agents/orchestrator.json configures it."
     },
     "force_inline_rules": {
       "type": "array",
       "uniqueItems": true,
-      "items": { "type": "string", "minLength": 1 },
-      "default": [
-        "debugging-protocol.md",
-        "engineering-preferences.md",
-        "security-hygiene.md"
-      ],
-      "description": "Rule filenames promoted to inline via AGY_RULES_FORCE_INLINE."
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Optional; defaults to empty unless .agents/orchestrator.json configures it."
     },
     "wave_checks": {
       "type": "array",
-      "items": { "type": "string", "minLength": 1 },
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
       "description": "Language-agnostic verification commands run on the main repo after each wave finishes integrating."
     },
     "final_checks": {
       "type": "array",
-      "items": { "type": "string", "minLength": 1 },
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
       "description": "Repository-wide verification commands run once after all tasks reach DONE."
     },
     "worktree_copies": {
       "type": "array",
       "uniqueItems": true,
-      "items": { "type": "string", "minLength": 1 },
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
       "description": "Relative paths (files or directories) copied from main repo into each isolated worktree (e.g., gitignored build assets for //go:embed)."
     },
     "worktree_setup_cmd": {
@@ -110,7 +124,9 @@
     "tasks": {
       "type": "array",
       "minItems": 1,
-      "items": { "$ref": "#/$defs/task" }
+      "items": {
+        "$ref": "#/$defs/task"
+      }
     }
   },
   "$defs": {
@@ -118,8 +134,14 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "runner": { "type": "string", "minLength": 1 },
-        "model": { "type": "string", "minLength": 1 }
+        "runner": {
+          "type": "string",
+          "minLength": 1
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1
+        }
       }
     },
     "task": {
@@ -127,14 +149,10 @@
       "additionalProperties": false,
       "required": [
         "id",
-        "wave",
         "title",
-        "status",
-        "commit_message",
         "writable_files",
         "requirements",
-        "acceptance_criteria",
-        "targeted_checks"
+        "acceptance_criteria"
       ],
       "properties": {
         "id": {
@@ -145,12 +163,15 @@
         "wave": {
           "type": "integer",
           "minimum": 1,
-          "description": "Execution wave order; tasks sharing a wave run concurrently and must have disjoint writable_files unless ordered via depends_on."
+          "description": "Optional; auto-inferred topologically from depends_on when omitted/zero (default 1)."
         },
         "depends_on": {
           "type": "array",
           "uniqueItems": true,
-          "items": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$" },
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$"
+          },
           "description": "Optional task IDs that must reach DONE before this task starts (enables DAG scheduling)."
         },
         "title": {
@@ -160,8 +181,16 @@
         },
         "status": {
           "type": "string",
-          "enum": ["TODO", "IN_PROGRESS", "GATE_PASSED", "INTEGRATE_FAILED", "DONE", "BLOCKED"],
-          "default": "TODO"
+          "enum": [
+            "TODO",
+            "IN_PROGRESS",
+            "GATE_PASSED",
+            "INTEGRATE_FAILED",
+            "DONE",
+            "BLOCKED"
+          ],
+          "default": "TODO",
+          "description": "Optional; defaults to TODO when omitted."
         },
         "attempts": {
           "type": "integer",
@@ -171,7 +200,11 @@
         },
         "thinking": {
           "type": "string",
-          "enum": ["low", "medium", "high"],
+          "enum": [
+            "low",
+            "medium",
+            "high"
+          ],
           "default": "low",
           "description": "Initial thinking budget passed to the active runner; auto-escalates low to medium on attempt >= 2 and any level to high on attempt >= 3."
         },
@@ -197,7 +230,9 @@
         },
         "escalation_chain": {
           "type": "array",
-          "items": { "$ref": "#/$defs/escalation_target" },
+          "items": {
+            "$ref": "#/$defs/escalation_target"
+          },
           "description": "Optional per-task ordered escalation chain tried on retry attempts."
         },
         "timeout": {
@@ -207,40 +242,51 @@
         },
         "commit_message": {
           "type": "string",
-          "pattern": "^(feat|fix|refactor|perf|test|docs|style|build|ci|chore|revert|ref)(\\([a-z0-9._/-]+\\))?!?: [A-Za-z0-9].*[^.]$",
-          "not": {
-            "pattern": "(^|[^A-Za-z0-9_])([Pp][Ll][Aa][Nn]|[Pp][Hh][Aa][Ss][Ee]|[Pp][0-2]|[Bb][Aa][Tt][Cc][Hh]|[Ss][Pp][Rr][Ii][Nn][Tt]|[Ww][Aa][Vv][Ee]|[Ss][Tt][Ee][Pp])([^A-Za-z0-9_]|$)"
-          },
-          "description": "Conventional Commit subject in English without trailing period or forbidden work-order terms (plan, phase, p0-p2, batch, sprint, wave, step)."
+          "minLength": 1,
+          "description": "Optional conventional commit subject; derived as 'chore: '+title when omitted in non-strict mode. Validated against policy.commit_pattern only if configured."
         },
         "writable_files": {
           "type": "array",
           "minItems": 1,
           "uniqueItems": true,
-          "items": { "type": "string", "minLength": 1 },
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
           "description": "Strict relative-path allowlist the worker is permitted to create or modify."
         },
         "context_files": {
           "type": "array",
           "uniqueItems": true,
-          "items": { "type": "string", "minLength": 1 },
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
           "description": "Read-only reference files preloaded into the worker prompt (supports optional path:start-end 1-based inclusive line range; up to 24KB each)."
         },
         "requirements": {
           "type": "array",
           "minItems": 1,
-          "items": { "type": "string", "minLength": 1 }
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
         },
         "acceptance_criteria": {
           "type": "array",
           "minItems": 1,
-          "items": { "type": "string", "minLength": 1 }
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
         },
         "targeted_checks": {
           "type": "array",
-          "minItems": 1,
-          "items": { "type": "string", "minLength": 1 },
-          "description": "Fast package-scoped verification commands (use pnpm for Node projects)."
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Optional fast verification commands; may be omitted when all writable_files are non-code (.md,.txt,.json,.yaml,.yml,.toml)."
         },
         "needs_node_modules": {
           "type": "boolean",
@@ -255,7 +301,10 @@
         "worktree_copies": {
           "type": "array",
           "uniqueItems": true,
-          "items": { "type": "string", "minLength": 1 },
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
           "description": "Task-specific relative paths (files or directories) copied from main repo into this task's isolated worktree."
         },
         "commit_hash": {
@@ -276,10 +325,22 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "input": { "type": "integer", "minimum": 0 },
-            "output": { "type": "integer", "minimum": 0 },
-            "cache_read": { "type": "integer", "minimum": 0 },
-            "cache_write": { "type": "integer", "minimum": 0 }
+            "input": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "output": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "cache_read": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "cache_write": {
+              "type": "integer",
+              "minimum": 0
+            }
           }
         }
       }

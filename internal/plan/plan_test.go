@@ -12,71 +12,59 @@ import (
 )
 
 func TestValidateBranchName(t *testing.T) {
-	valid := []string{
-		"feat/user-auth",
-		"fix/cache-race",
-		"refactor/router-cleanup",
-		"docs/api-overview",
-		"test/worker-gate",
-		"chore/lint-config",
-	}
+	valid := []string{"feat/user-auth", "fix/cache-race", "refactor/router-cleanup", "docs/api-overview", "test/worker-gate", "chore/lint-config", "feat/PROJ-123", "feat/auth/oauth", "main2feature", "anything-goes", "feat/User_Auth", "feat/auth-plan", "feat/phase-one", "fix/p0-crash", "feat/step-two", "feature/user-auth"}
 	for _, b := range valid {
 		if err := ValidateBranchName(b); err != nil {
 			t.Errorf("ValidateBranchName(%q) unexpected error: %v", b, err)
 		}
 	}
-
-	invalid := []string{
-		"",
-		"main",
-		"feature/user-auth",
-		"feat/User_Auth",
-		"feat/auth-plan",
-		"feat/phase-one",
-		"fix/p0-crash",
-		"fix/p1-bug",
-		"fix/p2-cleanup",
-		"refactor/batch-job",
-		"feat/sprint-two",
-		"feat/wave-1",
-		"feat/step-two",
-	}
+	invalid := []string{"", "main", "master", "-bad", "feat//x", "feat/x.", "feat/.x", "feat/x.lock", "feat/x y", "feat/x..y", "feat/x@{y", "/feat/x", "feat/x/"}
 	for _, b := range invalid {
 		if err := ValidateBranchName(b); err == nil {
 			t.Errorf("ValidateBranchName(%q) expected error, got nil", b)
 		}
 	}
+	if err := ValidateBranchNameWithPolicy("main", nil, true); err != nil {
+		t.Errorf("allowMain main should pass: %v", err)
+	}
+	pol := &BranchPolicy{BranchPattern: "feat/.+", ForbiddenTerms: []string{"phase"}}
+	if err := ValidateBranchNameWithPolicy("fix/foo", pol, false); err == nil {
+		t.Error("branch_pattern should reject fix/foo")
+	}
+	if err := ValidateBranchNameWithPolicy("feat/phase-one", pol, false); err == nil {
+		t.Error("forbidden_terms should reject phase")
+	}
+	if err := ValidateBranchNameWithPolicy("feat/foo", pol, false); err != nil {
+		t.Errorf("configured policy valid branch failed: %v", err)
+	}
+	bad := &BranchPolicy{BranchPattern: "["}
+	if err := ValidateBranchNameWithPolicy("feat/foo", bad, false); err == nil {
+		t.Error("invalid branch_pattern should error")
+	}
 }
 
 func TestValidateCommitMessage(t *testing.T) {
-	valid := []string{
-		"feat(auth): add jwt token parser",
-		"fix: handle empty payload safely",
-		"refactor(core): extract worker runner",
-	}
+	valid := []string{"feat(auth): add jwt token parser", "fix: handle empty payload safely", "refactor(core): extract worker runner", "feat: implement plan parser", "fix: phase 2 cleanup", "chore: p2 polish"}
 	for _, m := range valid {
 		if err := ValidateCommitMessage(m); err != nil {
 			t.Errorf("ValidateCommitMessage(%q) unexpected error: %v", m, err)
 		}
 	}
-
-	invalid := []string{
-		"",
-		"   ",
-		"feat: implement plan parser",
-		"fix: phase 2 cleanup",
-		"fix: resolve p0 issue",
-		"fix: p1 regression",
-		"chore: p2 polish",
-		"feat: batch processing",
-		"chore: sprint cleanup",
-		"feat: wave execution",
-		"fix: step handler",
-	}
+	invalid := []string{"", "   "}
 	for _, m := range invalid {
 		if err := ValidateCommitMessage(m); err == nil {
 			t.Errorf("ValidateCommitMessage(%q) expected error, got nil", m)
 		}
+	}
+	pol := &BranchPolicy{CommitPattern: "feat: .*", ForbiddenTerms: []string{"phase"}}
+	if err := ValidateCommitMessageWithPolicy("fix: phase one", pol); err == nil {
+		t.Error("commit_pattern/forbidden should reject")
+	}
+	if err := ValidateCommitMessageWithPolicy("feat: add thing", pol); err != nil {
+		t.Errorf("valid configured commit rejected: %v", err)
+	}
+	if err := ValidateCommitMessageWithPolicy("feat: add thing", &BranchPolicy{CommitPattern: "["}); err == nil {
+		t.Error("invalid commit_pattern should error")
 	}
 }
 
@@ -1147,8 +1135,11 @@ func TestPlanSchemaAndValidationAlignment(t *testing.T) {
 		t.Fatalf("unexpected parsed usage: %+v", p.Tasks[0].Usage)
 	}
 
-	if err := ValidateCommitMessage("feat: add phase one"); err == nil {
-		t.Fatal("expected ValidateCommitMessage to reject forbidden term 'phase'")
+	if err := ValidateCommitMessage("feat: add phase one"); err != nil {
+		t.Fatalf("decoupled ValidateCommitMessage should allow phase without policy: %v", err)
+	}
+	if err := ValidateCommitMessageWithPolicy("feat: add phase one", &BranchPolicy{ForbiddenTerms: []string{"phase"}}); err == nil {
+		t.Fatal("expected policy forbidden term to reject")
 	}
 
 	schemaData, err := os.ReadFile(filepath.Join("..", "..", "plan.schema.json"))
@@ -1167,9 +1158,9 @@ func TestPlanSchemaAndValidationAlignment(t *testing.T) {
 				Required   []string `json:"required"`
 				Properties struct {
 					CommitMessage struct {
-						Not struct {
+						Not *struct {
 							Pattern string `json:"pattern"`
-						} `json:"not"`
+						} `json:"not,omitempty"`
 					} `json:"commit_message"`
 					Usage struct {
 						Properties map[string]any `json:"properties"`
@@ -1192,9 +1183,7 @@ func TestPlanSchemaAndValidationAlignment(t *testing.T) {
 			t.Fatal("schema task.required should not include 'attempts'")
 		}
 	}
-	if schema.Defs.Task.Properties.CommitMessage.Not.Pattern == "" {
-		t.Fatal("schema task.commit_message.not.pattern should be set")
-	}
+	// commit_message pattern is policy-driven; schema no longer hardcodes forbidden terms
 	for _, key := range []string{"input", "output", "cache_read", "cache_write"} {
 		if _, ok := schema.Defs.Task.Properties.Usage.Properties[key]; !ok {
 			t.Fatalf("schema task.usage.properties missing %q", key)
@@ -1284,5 +1273,129 @@ func TestBuildWorkerPromptSnapshotStableAcrossBaselineChanges(t *testing.T) {
 		if strings.Contains(p, "MUTATED_BASELINE") || strings.Contains(p, "MUTATED_WORKTREE") {
 			t.Fatalf("prompt leaked mutated context:\n%s", p)
 		}
+	}
+}
+
+func TestApplyPlanDefaultsWaveStatusInference(t *testing.T) {
+	p := &Plan{FeatureBranch: "feat/x", Tasks: []Task{
+		{ID: "T1", Title: "First task", WritableFiles: []string{"a.txt"}, Requirements: []string{"r"}, AcceptanceCriteria: []string{"ac"}},
+		{ID: "T2", Title: "Second task", DependsOn: []string{"T1"}, WritableFiles: []string{"b.go"}, Requirements: []string{"r"}, AcceptanceCriteria: []string{"ac"}, TargetedChecks: []string{"go test ./..."}},
+		{ID: "T3", Title: "Third task", DependsOn: []string{"T2"}, WritableFiles: []string{"c.md"}, Requirements: []string{"r"}, AcceptanceCriteria: []string{"ac"}},
+		{ID: "T4", Title: "Explicit task", Wave: 5, Status: StatusInProgress, WritableFiles: []string{"d.go"}, Requirements: []string{"r"}, AcceptanceCriteria: []string{"ac"}, TargetedChecks: []string{"go test ./..."}},
+	}}
+	ApplyPlanDefaults(p)
+	if p.Tasks[0].Wave != 1 || p.Tasks[0].Status != StatusTodo || p.Tasks[0].CommitMessage != "chore: First task" {
+		t.Fatalf("T1 inferred wrong: %+v", p.Tasks[0])
+	}
+	if p.Tasks[1].Wave != 2 || p.Tasks[2].Wave != 3 {
+		t.Fatalf("topological waves wrong: %+v", p.Tasks)
+	}
+	if p.Tasks[3].Wave != 5 || p.Tasks[3].Status != StatusInProgress {
+		t.Fatalf("explicit preserved wrong: %+v", p.Tasks[3])
+	}
+	if DeriveCommitMessage(Task{Title: "Add thing."}) != "chore: Add thing" {
+		t.Fatal("derive should trim trailing period")
+	}
+	if err := ValidatePlan(p); err != nil {
+		t.Fatalf("ValidatePlan after defaults (non-code omission allowed): %v", err)
+	}
+}
+func TestNonCodeTargetedChecksOmissionAndCodeRequires(t *testing.T) {
+	mk := func(files []string) *Plan {
+		return &Plan{FeatureBranch: "feat/x", Tasks: []Task{{ID: "T1", Wave: 1, Title: "Docs task", Status: StatusTodo, WritableFiles: files, Requirements: []string{"r"}, AcceptanceCriteria: []string{"ac"}}}}
+	}
+	for _, f := range []string{"README.md", "a.txt", "a.json", "a.yaml", "a.yml", "a.toml"} {
+		if err := ValidatePlan(mk([]string{f})); err != nil {
+			t.Errorf("non-code %s should allow omission: %v", f, err)
+		}
+		if !IsNonCodeWritableFile(f) || !AllWritableFilesNonCode([]string{f}) {
+			t.Errorf("IsNonCode %s failed", f)
+		}
+	}
+	if err := ValidatePlan(mk([]string{"a.go"})); err == nil {
+		t.Error("code task without targeted_checks should fail")
+	}
+	if err := ValidatePlan(mk([]string{"a.md", "a.go"})); err == nil {
+		t.Error("mixed task without checks should fail")
+	}
+	if AllWritableFilesNonCode(nil) {
+		t.Error("empty should be false")
+	}
+}
+func TestLoadPlanOmittingStatusWaveCommitChecks(t *testing.T) {
+	tmp := t.TempDir()
+	path := filepath.Join(tmp, "PLAN.json")
+	body := `{"feature_branch":"feat/auth/oauth","tasks":[{"id":"T1","title":"Docs only task","writable_files":["README.md"],"requirements":["r"],"acceptance_criteria":["ac"]},{"id":"T2","title":"Next docs","depends_on":["T1"],"writable_files":["docs/guide.md"],"requirements":["r"],"acceptance_criteria":["ac"]}]}`
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p, err := LoadPlan(path)
+	if err != nil {
+		t.Fatalf("LoadPlan omitted fields: %v", err)
+	}
+	if p.Tasks[0].Status != StatusTodo || p.Tasks[0].Wave != 1 || p.Tasks[0].CommitMessage != "chore: Docs only task" {
+		t.Fatalf("T1 defaults: %+v", p.Tasks[0])
+	}
+	if p.Tasks[1].Wave != 2 {
+		t.Fatalf("T2 wave=%d want 2", p.Tasks[1].Wave)
+	}
+	if len(p.ExcludeRules) != 0 || len(DefaultExcludeRules) != 0 {
+		t.Fatal("default exclude rules should be nil/empty")
+	}
+	if err := ValidatePlanSchema(path); err != nil {
+		t.Fatalf("ValidatePlanSchema omitted fields: %v", err)
+	}
+}
+func TestOrchestratorPolicyOverridesBranchCommitAndRules(t *testing.T) {
+	repo := t.TempDir()
+	agents := filepath.Join(repo, ".agents")
+	if err := os.MkdirAll(agents, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := `{"policy":{"branch_pattern":"feat/.+","forbidden_terms":["phase"],"commit_pattern":"feat: .*"},"exclude_rules":["local.md"],"force_inline_rules":["inline.md"],"context_pack":{"budget_bytes":4096,"enabled":true}}`
+	if err := os.WriteFile(filepath.Join(agents, "orchestrator.json"), []byte(cfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rc, err := LoadOrchestratorConfig(repo)
+	if err != nil || rc.Policy == nil || rc.Policy.BranchPattern != "feat/.+" || rc.ContextPack == nil || rc.ContextPack.BudgetBytes != 4096 {
+		t.Fatalf("orchestrator load: %+v %v", rc, err)
+	}
+	if err := ValidateBranchNameWithPolicy("fix/foo", rc.Policy, false); err == nil {
+		t.Error("strict branch_pattern should reject fix/foo")
+	}
+	if err := ValidateBranchNameWithPolicy("feat/phase-one", rc.Policy, false); err == nil {
+		t.Error("forbidden term should reject")
+	}
+	planPath := filepath.Join(agents, "PLAN.json")
+	body := `{"feature_branch":"fix/foo","tasks":[{"id":"T1","wave":1,"title":"Task one","status":"TODO","commit_message":"fix: something","writable_files":["a.go"],"requirements":["r"],"acceptance_criteria":["ac"],"targeted_checks":["go test ./..."]}]}`
+	if err := os.WriteFile(planPath, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p, err := LoadPlanForRepo(repo, planPath)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if len(p.ExcludeRules) != 1 || p.ExcludeRules[0] != "local.md" || len(p.ForceInlineRules) != 1 || p.ContextPack == nil || p.ContextPack.BudgetBytes != 4096 {
+		t.Fatalf("policy applied wrong: %+v cp=%+v", p, p.ContextPack)
+	}
+	if err := ValidatePlan(p); err == nil {
+		t.Error("ValidatePlan should enforce orchestrator policy patterns")
+	}
+	// valid under policy passes
+	p.FeatureBranch = "feat/foo"
+	p.Tasks[0].CommitMessage = "feat: something"
+	if err := ValidatePlan(p); err != nil {
+		t.Fatalf("valid under policy: %v", err)
+	}
+	// allow_main via top-level
+	cfg2 := `{"allow_main":true}`
+	if err := os.WriteFile(filepath.Join(agents, "orchestrator.json"), []byte(cfg2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rc2, _ := LoadOrchestratorConfig(repo)
+	pp := &Plan{}
+	ApplyRepoConfigDefaults(pp, rc2)
+	if err := ValidateBranchNameWithPolicy("main", pp.Policy, pp.Policy != nil && pp.Policy.AllowMain); err != nil {
+		t.Fatalf("allow_main should pass: %v", err)
 	}
 }
