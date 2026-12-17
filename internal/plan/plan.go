@@ -39,6 +39,7 @@ type Plan struct {
 	BaseCommit       string             `json:"base_commit"`
 	Model            string             `json:"model"`
 	Runner           string             `json:"runner,omitempty"`
+	RunnerOverride   string             `json:"-"`
 	EscalationModel  string             `json:"escalation_model,omitempty"`
 	FallbackRunner   string             `json:"fallback_runner,omitempty"`
 	FallbackModel    string             `json:"fallback_model,omitempty"`
@@ -275,8 +276,13 @@ func ValidateDAG(tasks []Task) error {
 }
 
 // ResolveTaskRunner returns the effective runner name for a task
-// (task.Runner -> plan.Runner -> defaultRunner -> "pi").
+// (plan override -> task.Runner -> plan.Runner -> defaultRunner -> "pi").
 func ResolveTaskRunner(t Task, p *Plan, defaultRunner string) string {
+	if p != nil {
+		if r := strings.TrimSpace(p.RunnerOverride); r != "" {
+			return r
+		}
+	}
 	if r := strings.TrimSpace(t.Runner); r != "" {
 		return r
 	}
@@ -292,10 +298,13 @@ func ResolveTaskRunner(t Task, p *Plan, defaultRunner string) string {
 }
 
 // ResolveAuditorRunner returns the effective runner name for cross-model auditing
-// (plan.AuditorRunner -> plan.Runner -> defaultRunner -> "pi").
+// (plan.AuditorRunner -> plan override -> plan.Runner -> defaultRunner -> "pi").
 func ResolveAuditorRunner(p *Plan, defaultRunner string) string {
 	if p != nil {
 		if r := strings.TrimSpace(p.AuditorRunner); r != "" {
+			return r
+		}
+		if r := strings.TrimSpace(p.RunnerOverride); r != "" {
 			return r
 		}
 		if r := strings.TrimSpace(p.Runner); r != "" {

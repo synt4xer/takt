@@ -1190,6 +1190,87 @@ func TestPreflightNonPiRunnerWithoutPiInPATH(t *testing.T) {
 	}
 }
 
+func TestRootCmdRunnerExplicitFlagTracking(t *testing.T) {
+	tests := []struct {
+		name       string
+		args       []string
+		wantRunner string
+		wantSet    bool
+	}{
+		{name: "default runner is not explicit", args: nil, wantRunner: "pi", wantSet: false},
+		{name: "explicit runner flag", args: []string{"--runner", "opencode"}, wantRunner: "opencode", wantSet: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var got Config
+			cmd := newRootCmdWithRunner(context.Background(), func(_ context.Context, cfg Config) error {
+				got = cfg
+				return nil
+			})
+			var out strings.Builder
+			cmd.SetOut(&out)
+			cmd.SetErr(&out)
+			cmd.SetArgs(tc.args)
+			if err := cmd.Execute(); err != nil {
+				t.Fatalf("Execute() error: %v", err)
+			}
+			if got.Runner != tc.wantRunner || got.RunnerExplicit != tc.wantSet {
+				t.Fatalf("Runner = %q explicit=%t, want %q explicit=%t", got.Runner, got.RunnerExplicit, tc.wantRunner, tc.wantSet)
+			}
+		})
+	}
+}
+
+func TestCollectNeededRunnersRunnerPrecedence(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  Config
+		plan *plan.Plan
+		want []string
+	}{
+		{
+			name: "explicit CLI runner overrides task and plan runners",
+			cfg:  Config{Runner: "cli-runner", RunnerExplicit: true},
+			plan: &plan.Plan{
+				Runner: "plan-runner",
+				Tasks:  []plan.Task{{ID: "T1", Runner: "task-runner"}},
+			},
+			want: []string{"cli-runner"},
+		},
+		{
+			name: "implicit runner preserves task runner precedence",
+			cfg:  Config{Runner: "pi"},
+			plan: &plan.Plan{
+				Runner: "plan-runner",
+				Tasks:  []plan.Task{{ID: "T1", Runner: "task-runner"}},
+			},
+			want: []string{"task-runner"},
+		},
+		{
+			name: "implicit runner preserves plan runner when task has none",
+			cfg:  Config{Runner: "pi"},
+			plan: &plan.Plan{
+				Runner: "plan-runner",
+				Tasks:  []plan.Task{{ID: "T1"}},
+			},
+			want: []string{"plan-runner"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := collectNeededRunners(tc.cfg, tc.plan)
+			if len(got) != len(tc.want) {
+				t.Fatalf("collectNeededRunners() = %v, want %v", got, tc.want)
+			}
+			for i := range tc.want {
+				if got[i] != tc.want[i] {
+					t.Fatalf("collectNeededRunners() = %v, want %v", got, tc.want)
+				}
+			}
+		})
+	}
+}
+
 func TestPreflightFailsWhenSandboxWrapperMissing(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	p := &plan.Plan{
