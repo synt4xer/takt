@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -95,6 +96,27 @@ func TestMergeWorktreeWithSemanticConflictResolver(t *testing.T) {
 	}
 }
 
+func setupConflictRepo(t *testing.T) (repo, conflictPath string, original []byte) {
+	t.Helper()
+	repo = initTempGitRepo(t)
+	shared := filepath.Join(repo, "shared.txt")
+	if err := os.WriteFile(shared, []byte("base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "-C", repo, "add", "shared.txt").CombinedOutput(); err != nil {
+		t.Fatalf("git add: %v\n%s", err, out)
+	}
+	if out, err := exec.Command("git", "-C", repo, "commit", "-m", "feat: shared").CombinedOutput(); err != nil {
+		t.Fatalf("git commit: %v\n%s", err, out)
+	}
+	conflictPath = filepath.Join(repo, "conflict.txt")
+	original = []byte("<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> feat\n")
+	if err := os.WriteFile(conflictPath, original, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return repo, conflictPath, original
+}
+
 func TestResolveMergeConflictsRoutesPiOverrideThroughRegistry(t *testing.T) {
 	repo := t.TempDir()
 	conflictPath := filepath.Join(repo, "conflict.txt")
@@ -129,5 +151,110 @@ func TestResolveMergeConflictsRoutesPiOverrideThroughRegistry(t *testing.T) {
 	}
 	if !resolverCalled {
 		t.Fatal("expected registry pi override to handle conflict resolution")
+	}
+}
+
+func TestResolveMergeConflicts_OutOfScopeModificationRejected(t *testing.T) {
+	repo, conflictPath, _ := setupConflictRepo(t)
+	reg := worker.NewRegistry()
+	reg.Register(&stubWorkerAdapter{
+		name: "stub",
+		fn: func(ctx context.Context, req worker.RunRequest) (worker.RunResult, error) {
+			if err := os.WriteFile(conflictPath, []byte("resolved\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(repo, "evil.txt"), []byte("evil\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(repo, "shared.txt"), []byte("tampered\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return worker.RunResult{RawOutput: "ok"}, nil
+		},
+	})
+	task := plan.Task{ID: "T1", Runner: "stub", TargetedChecks: []string{"true"}}
+	err := ResolveMergeConflicts(context.Background(), repo, &plan.Plan{Runner: "stub"}, task, RunConfig{}, reg, []string{"conflict.txt"})
+	if err == nil || !strings.Contains(err.Error(), "out-of-scope") || !strings.Contains(err.Error(), "evil.txt") {
+		t.Fatalf("expected out-of-scope error mentioning evil.txt, got: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(repo, "evil.txt")); !os.IsNotExist(statErr) {
+		t.Fatalf("evil.txt should be removed, stat err=%v", statErr)
+	}
+	if data, readErr := os.ReadFile(filepath.Join(repo, "shared.txt")); readErr != nil || string(data) != "base\n" {
+		t.Fatalf("shared.txt should be restored to base, got %q err=%v", data, readErr)
+	}
+}
+
+func TestResolveMergeConflicts_RemainingMarkersRejected(t *testing.T) {
+	repo, conflictPath, original := setupConflictRepo(t)
+	reg := worker.NewRegistry()
+	reg.Register(&stubWorkerAdapter{
+		name: "stub",
+		fn: func(ctx context.Context, req worker.RunRequest) (worker.RunResult, error) {
+			if err := os.WriteFile(conflictPath, []byte("partial\n<<<<<<< HEAD\nstill conflict\n=======\ntheirs\n>>>>>>> feat\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return worker.RunResult{RawOutput: "ok"}, nil
+		},
+	})
+	task := plan.Task{ID: "T1", Runner: "stub", TargetedChecks: []string{"true"}}
+	err := ResolveMergeConflicts(context.Background(), repo, &plan.Plan{Runner: "stub"}, task, RunConfig{}, reg, []string{"conflict.txt"})
+	if err == nil || !strings.Contains(err.Error(), "conflict markers remain") {
+		t.Fatalf("expected markers-remain error, got: %v", err)
+	}
+	if data, readErr := os.ReadFile(conflictPath); readErr != nil || string(data) != string(original) {
+		t.Fatalf("conflict file should roll back to original, got %q err=%v", data, readErr)
+	}
+}
+
+func TestResolveMergeConflicts_CleanRollbackOnFailure(t *testing.T) {
+	repo, conflictPath, original := setupConflictRepo(t)
+	reg := worker.NewRegistry()
+	reg.Register(&stubWorkerAdapter{
+		name: "stub",
+		fn: func(ctx context.Context, req worker.RunRequest) (worker.RunResult, error) {
+			if err := os.WriteFile(conflictPath, []byte("bad edit\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(repo, "scratch.txt"), []byte("scratch\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return worker.RunResult{RawOutput: "fail"}, errors.New("exit status 1")
+		},
+	})
+	task := plan.Task{ID: "T1", Runner: "stub", TargetedChecks: []string{"true"}}
+	err := ResolveMergeConflicts(context.Background(), repo, &plan.Plan{Runner: "stub"}, task, RunConfig{}, reg, []string{"conflict.txt"})
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if data, readErr := os.ReadFile(conflictPath); readErr != nil || string(data) != string(original) {
+		t.Fatalf("conflict file should roll back, got %q err=%v", data, readErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(repo, "scratch.txt")); !os.IsNotExist(statErr) {
+		t.Fatalf("scratch.txt should be removed, stat err=%v", statErr)
+	}
+	if data, readErr := os.ReadFile(filepath.Join(repo, "shared.txt")); readErr != nil || string(data) != "base\n" {
+		t.Fatalf("shared.txt should remain base, got %q err=%v", data, readErr)
+	}
+}
+
+func TestResolveMergeConflicts_CleanResolutionPasses(t *testing.T) {
+	repo, conflictPath, _ := setupConflictRepo(t)
+	reg := worker.NewRegistry()
+	reg.Register(&stubWorkerAdapter{
+		name: "stub",
+		fn: func(ctx context.Context, req worker.RunRequest) (worker.RunResult, error) {
+			if err := os.WriteFile(conflictPath, []byte("resolved cleanly\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return worker.RunResult{RawOutput: "ok"}, nil
+		},
+	})
+	task := plan.Task{ID: "T1", Runner: "stub", TargetedChecks: []string{"true"}}
+	if err := ResolveMergeConflicts(context.Background(), repo, &plan.Plan{Runner: "stub"}, task, RunConfig{}, reg, []string{"conflict.txt"}); err != nil {
+		t.Fatalf("expected success, got: %v", err)
+	}
+	if data, readErr := os.ReadFile(conflictPath); readErr != nil || string(data) != "resolved cleanly\n" {
+		t.Fatalf("expected resolved content, got %q err=%v", data, readErr)
 	}
 }
