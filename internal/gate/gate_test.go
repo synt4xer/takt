@@ -1,7 +1,9 @@
 package gate
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -44,6 +46,97 @@ func runTestGit(t *testing.T, dir string, args ...string) {
 	if err := vcs.GitRun(dir, args...); err != nil {
 		t.Fatalf("git %v failed: %v", args, err)
 	}
+}
+
+func captureGateStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	orig := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("create stdout pipe: %v", err)
+	}
+	os.Stdout = w
+	defer func() {
+		os.Stdout = orig
+		_ = r.Close()
+	}()
+
+	fn()
+
+	_ = w.Close()
+	os.Stdout = orig
+	out, readErr := io.ReadAll(r)
+	if readErr != nil {
+		t.Fatalf("read stdout: %v", readErr)
+	}
+	return string(out)
+}
+
+func TestGateLogWriterRouting(t *testing.T) {
+	t.Setenv("TAKT_NO_CHECK_CACHE", "")
+
+	t.Run("wave checks write logs to configured writer and not stdout", func(t *testing.T) {
+		repo := initTestGitRepo(t)
+		var logBuf bytes.Buffer
+		waveTasks := []plan.Task{{ID: "T1"}, {ID: "T2"}}
+		var runErr error
+		stdout := captureGateStdout(t, func() {
+			runErr = RunWaveChecksWithWriter(context.Background(), repo, 1, []string{"echo gatewave"}, waveTasks, []string{"a.go", "b.go"}, &logBuf)
+		})
+		if runErr != nil {
+			t.Fatalf("RunWaveChecksWithWriter failed: %v", runErr)
+		}
+		if stdout != "" {
+			t.Fatalf("expected no gate logs on stdout, got %q", stdout)
+		}
+		for _, want := range []string{"==> Running wave_checks (wave 1)", "  $ echo gatewave"} {
+			if !strings.Contains(logBuf.String(), want) {
+				t.Fatalf("expected %q in configured log writer, got %q", want, logBuf.String())
+			}
+		}
+	})
+
+	t.Run("targeted cache logs write to configured writer and not stdout", func(t *testing.T) {
+		repo := initTestGitRepo(t)
+		task := plan.Task{ID: "T1", TargetedChecks: []string{"echo targeted"}}
+		var firstBuf bytes.Buffer
+		var secondBuf bytes.Buffer
+		var firstErr, secondErr error
+		stdout := captureGateStdout(t, func() {
+			firstErr = RunTargetedChecksWithWriter(context.Background(), repo, task, &firstBuf)
+			secondErr = RunTargetedChecksWithWriter(context.Background(), repo, task, &secondBuf)
+		})
+		if firstErr != nil {
+			t.Fatalf("first RunTargetedChecksWithWriter failed: %v", firstErr)
+		}
+		if secondErr != nil {
+			t.Fatalf("second RunTargetedChecksWithWriter failed: %v", secondErr)
+		}
+		if stdout != "" {
+			t.Fatalf("expected no targeted check logs on stdout, got %q", stdout)
+		}
+		if firstBuf.Len() != 0 {
+			t.Fatalf("expected no cache log on first run, got %q", firstBuf.String())
+		}
+		if !strings.Contains(secondBuf.String(), "[CACHE] targeted_check") {
+			t.Fatalf("expected targeted cache log in writer, got %q", secondBuf.String())
+		}
+	})
+
+	t.Run("default nil writer preserves stdout behavior", func(t *testing.T) {
+		repo := initTestGitRepo(t)
+		waveTasks := []plan.Task{{ID: "T1"}, {ID: "T2"}}
+		var runErr error
+		stdout := captureGateStdout(t, func() {
+			runErr = RunWaveChecks(context.Background(), repo, 1, []string{"echo defaultwave"}, waveTasks, []string{"a.go", "b.go"})
+		})
+		if runErr != nil {
+			t.Fatalf("RunWaveChecks failed: %v", runErr)
+		}
+		if !strings.Contains(stdout, "==> Running wave_checks (wave 1)") {
+			t.Fatalf("expected default wave check log on stdout, got %q", stdout)
+		}
+	})
 }
 
 func TestShouldSkipWaveChecks(t *testing.T) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -54,7 +55,21 @@ type RunConfig struct {
 	Sandbox            bool
 	Runner             string
 	Events             string
+	LogWriter          io.Writer
 	RateLimitThreshold int
+}
+
+// logWriter resolves the destination for human-readable logs. Explicit
+// LogWriter wins; otherwise JSON event mode uses stderr so stdout stays clean
+// NDJSON and text mode preserves stdout.
+func (cfg RunConfig) logWriter() io.Writer {
+	if cfg.LogWriter != nil {
+		return cfg.LogWriter
+	}
+	if strings.EqualFold(strings.TrimSpace(cfg.Events), ui.EventFormatJSON) {
+		return os.Stderr
+	}
+	return os.Stdout
 }
 
 // BuildRetryHandoffContext formats diff stat and patch tail for retry attempt >= 2.
@@ -130,7 +145,7 @@ func executeTaskWithRetriesPhases(
 		auditorRunner := plan.ResolveAuditorRunner(p, cfg.Runner)
 		tracker.UpdatePhase(t.ID, "gate")
 		gateStart := time.Now()
-		changed, err := gate.RunDeterministicGateWithRunner(parentCtx, wtDir, t, p.AuditorModel, registry, auditorRunner)
+		changed, err := gate.RunDeterministicGateWithRunnerAndWriter(parentCtx, wtDir, t, p.AuditorModel, registry, auditorRunner, cfg.logWriter())
 		gateSec := time.Since(gateStart).Seconds()
 		phases.Gate += gateSec
 		tracker.RecordPhaseDuration(t.ID, "gate", gateSec)
@@ -223,7 +238,7 @@ func executeTaskWithRetriesPhases(
 			t.LastError = gate.TrimTailLines(lastErr.Error(), maxErrorTailLines)
 			break
 		}
-		fmt.Printf("[%s] attempt %d/%d (runner=%s, model=%s, thinking=%s)\n", t.ID, attempt, plan.MaxAttempts, runnerName, model, thinking)
+		fmt.Fprintf(cfg.logWriter(), "[%s] attempt %d/%d (runner=%s, model=%s, thinking=%s)\n", t.ID, attempt, plan.MaxAttempts, runnerName, model, thinking)
 		tracker.MarkRunning(t.ID, attempt, thinking)
 		ctx, cancel := context.WithTimeout(parentCtx, taskTimeout)
 		var (
@@ -252,7 +267,7 @@ func executeTaskWithRetriesPhases(
 				if !strings.EqualFold(cfg.Events, ui.EventFormatJSON) && milestone != "" && milestone != lastMilestone {
 					lastMilestone = milestone
 					if line := ui.FormatMilestoneLine(t.ID, milestone); line != "" {
-						fmt.Println(line)
+						fmt.Fprintln(cfg.logWriter(), line)
 					}
 				}
 				tracker.UpdateMilestone(t.ID, milestone)
@@ -286,7 +301,7 @@ func executeTaskWithRetriesPhases(
 				nextRunner, _ := resolveRateLimitEscalationTarget(p, t, cfg, nextStep)
 				if rateLimitStreak >= rateLimitThreshold && !strings.EqualFold(nextRunner, runnerName) && attempt < plan.MaxAttempts {
 					rateLimitEscalationStep = nextStep
-					fmt.Printf("[%s] %s hit %d consecutive 429s (threshold %d); escalating to fallback runner %s\n", t.ID, runnerName, rateLimitStreak, rateLimitThreshold, nextRunner)
+					fmt.Fprintf(cfg.logWriter(), "[%s] %s hit %d consecutive 429s (threshold %d); escalating to fallback runner %s\n", t.ID, runnerName, rateLimitStreak, rateLimitThreshold, nextRunner)
 					lastErr = fmt.Errorf("%s rate limit (429): %w\n%s", runnerName, runErr, gate.TrimTailLines(workerOut, maxErrorTailLines))
 					t.LastError = gate.TrimTailLines(lastErr.Error(), maxErrorTailLines)
 					continue
@@ -295,7 +310,7 @@ func executeTaskWithRetriesPhases(
 					rateLimitRetries++
 					attempt--
 					t.Attempts--
-					fmt.Printf("[%s] rate limit (429) detected; backing off %s before retry (%d/%d)\n", t.ID, backoff.Round(time.Millisecond), rateLimitRetries, worker.MaxRateLimitRetries)
+					fmt.Fprintf(cfg.logWriter(), "[%s] rate limit (429) detected; backing off %s before retry (%d/%d)\n", t.ID, backoff.Round(time.Millisecond), rateLimitRetries, worker.MaxRateLimitRetries)
 					select {
 					case <-parentCtx.Done():
 						return nil, t, totalUsage, phases, parentCtx.Err()
@@ -318,7 +333,7 @@ func executeTaskWithRetriesPhases(
 					t.LastError = gate.TrimTailLines(lastErr.Error(), maxErrorTailLines)
 					break
 				}
-				fmt.Printf("[%s] %s hit non-retryable error (%s); escalating to fallback runner %s\n", t.ID, runnerName, reason, nextRunner)
+				fmt.Fprintf(cfg.logWriter(), "[%s] %s hit non-retryable error (%s); escalating to fallback runner %s\n", t.ID, runnerName, reason, nextRunner)
 			}
 			tailOut := gate.TrimTailLines(workerOut, maxErrorTailLines)
 			if errors.Is(runErr, context.DeadlineExceeded) || worker.ClassifyFailureReason(runErr.Error()) == "timeout" {
@@ -338,7 +353,7 @@ func executeTaskWithRetriesPhases(
 		auditorRunner := plan.ResolveAuditorRunner(p, cfg.Runner)
 		tracker.UpdatePhase(t.ID, "gate")
 		gateStart := time.Now()
-		changed, gateErr := gate.RunDeterministicGateWithRunner(parentCtx, wtDir, t, p.AuditorModel, registry, auditorRunner)
+		changed, gateErr := gate.RunDeterministicGateWithRunnerAndWriter(parentCtx, wtDir, t, p.AuditorModel, registry, auditorRunner, cfg.logWriter())
 		gateSec := time.Since(gateStart).Seconds()
 		phases.Gate += gateSec
 		tracker.RecordPhaseDuration(t.ID, "gate", gateSec)
@@ -350,7 +365,7 @@ func executeTaskWithRetriesPhases(
 			t.LastError = gate.TrimTailLines(gateErr.Error(), maxErrorTailLines)
 			if attempt < plan.MaxAttempts && strings.Contains(gateErr.Error(), "out-of-scope or forbidden files modified") {
 				if cleaned, cleanErr := vcs.CleanupOutOfScopeFiles(wtDir, t.WritableFiles); cleanErr == nil && len(cleaned) > 0 {
-					fmt.Printf("[%s] cleaned out-of-scope files before retry: %s\n", t.ID, strings.Join(cleaned, ", "))
+					fmt.Fprintf(cfg.logWriter(), "[%s] cleaned out-of-scope files before retry: %s\n", t.ID, strings.Join(cleaned, ", "))
 				}
 			}
 			continue

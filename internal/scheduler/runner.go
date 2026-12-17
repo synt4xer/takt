@@ -29,7 +29,7 @@ func RunDAG(
 	runID string,
 	registry *worker.Registry,
 ) error {
-	fmt.Println("==> Running DAG scheduler")
+	fmt.Fprintln(cfg.logWriter(), "==> Running DAG scheduler")
 	dagCtx, cancelDAG := context.WithCancel(ctx)
 	defer cancelDAG()
 
@@ -153,7 +153,7 @@ func RunDAG(
 				for i, idx := range startIndices {
 					taskSnapshot := snapshots[i]
 					running[idx] = true
-					fmt.Printf("[START] %s (wave %d)\n", taskSnapshot.ID, taskSnapshot.Wave)
+					fmt.Fprintf(cfg.logWriter(), "[START] %s (wave %d)\n", taskSnapshot.ID, taskSnapshot.Wave)
 					tracker.MarkStarted(taskSnapshot.ID, taskSnapshot.Wave)
 					go func(taskIdx int, snap plan.Task) {
 						taskStart := time.Now()
@@ -245,7 +245,7 @@ func RunDAG(
 			_ = telemetry.AppendRunLedgerWithPhases(repoRoot, runID, updatedBlocked, res.duration, res.phases, res.usage)
 			telemetry.RecordTaskHistoryWithPhases(repoRoot, runID, updatedBlocked, res.duration, res.phases, res.usage, res.err.Error())
 			tracker.MarkFinished(t.ID, plan.StatusBlocked)
-			fmt.Printf("[BLOCKED] %s: %v\n", t.ID, res.err)
+			fmt.Fprintf(cfg.logWriter(), "[BLOCKED] %s: %v\n", t.ID, res.err)
 			dagErrors = append(dagErrors, fmt.Sprintf("%s: %v", t.ID, res.err))
 			continue
 		}
@@ -260,7 +260,7 @@ func RunDAG(
 			intErr = res.commitErr
 		} else {
 			hash, intErr = vcs.MergeWorktreeWithResolver(repoRoot, t.ID, res.wtHead, func(conflictFiles []string) error {
-				fmt.Printf("[%s] merge conflict in %s; invoking semantic conflict resolver\n", t.ID, strings.Join(conflictFiles, ", "))
+				fmt.Fprintf(cfg.logWriter(), "[%s] merge conflict in %s; invoking semantic conflict resolver\n", t.ID, strings.Join(conflictFiles, ", "))
 				return ResolveMergeConflicts(ctx, repoRoot, p, t, cfg, registry, conflictFiles)
 			})
 		}
@@ -277,7 +277,7 @@ func RunDAG(
 			planMu.Unlock()
 			_ = telemetry.AppendRunLedgerWithPhases(repoRoot, runID, updatedIntFailed, res.duration, res.phases, res.usage)
 			tracker.MarkFinished(t.ID, plan.StatusIntegrateFailed)
-			fmt.Printf("[INTEGRATE_FAILED] %s: %v\n", t.ID, intErr)
+			fmt.Fprintf(cfg.logWriter(), "[INTEGRATE_FAILED] %s: %v\n", t.ID, intErr)
 			dagErrors = append(dagErrors, fmt.Sprintf("%s integrate: %v", t.ID, intErr))
 			continue
 		}
@@ -314,9 +314,9 @@ func RunDAG(
 			return err
 		}
 		if s := res.usage.Summary(); s != "" {
-			fmt.Printf("[DONE] %s (%s) [%s]\n", t.ID, hash, s)
+			fmt.Fprintf(cfg.logWriter(), "[DONE] %s (%s) [%s]\n", t.ID, hash, s)
 		} else {
-			fmt.Printf("[DONE] %s (%s)\n", t.ID, hash)
+			fmt.Fprintf(cfg.logWriter(), "[DONE] %s (%s)\n", t.ID, hash)
 		}
 
 		waveChanged[t.Wave] = append(waveChanged[t.Wave], res.changedFiles...)
@@ -337,7 +337,7 @@ func RunDAG(
 			waveCheckCh[waveNum] = ch
 			go func() {
 				defer waveCheckWg.Done()
-				err := gate.RunWaveChecks(dagCtx, repoRoot, waveNum, p.WaveChecks, waveTasks, changedSnap)
+				err := gate.RunWaveChecksWithWriter(dagCtx, repoRoot, waveNum, p.WaveChecks, waveTasks, changedSnap, cfg.logWriter())
 				if err != nil {
 					if waveMarker != "" {
 						waveErrCh <- fmt.Sprintf("%v (bisect marker HEAD=%s)", err, waveMarker)
@@ -365,7 +365,7 @@ func RunDAG(
 	}
 
 	if s := totalUsage.Summary(); s != "" {
-		fmt.Printf("==> DAG batch telemetry: %s\n", s)
+		fmt.Fprintf(cfg.logWriter(), "==> DAG batch telemetry: %s\n", s)
 	}
 
 	if len(dagErrors) > 0 {

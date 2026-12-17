@@ -100,6 +100,7 @@ func preflight(repoRoot string, cfg Config, p *plan.Plan) error {
 }
 
 func preflightWithRegistry(repoRoot string, cfg Config, p *plan.Plan, registry *worker.Registry) error {
+	logOut := resolveLogWriter(nil, cfg.Events)
 	if cfg.Sandbox {
 		if err := worker.CheckSandboxAvailable(); err != nil {
 			return err
@@ -186,16 +187,17 @@ func preflightWithRegistry(repoRoot string, cfg Config, p *plan.Plan, registry *
 	}
 
 	for _, w := range plan.CheckContextBudgets(repoRoot, p) {
-		fmt.Println(w)
+		fmt.Fprintln(logOut, w)
 	}
 	for _, w := range probePreflightWarnings(repoRoot, p, cfg.TaskID) {
-		fmt.Println(w)
+		fmt.Fprintln(logOut, w)
 	}
 
 	return nil
 }
 
 func runDryRun(repoRoot string, cfg Config, p *plan.Plan) error {
+	logOut := resolveLogWriter(nil, cfg.Events)
 	var errs []string
 
 	if strings.TrimSpace(cfg.PlanPath) != "" {
@@ -275,7 +277,7 @@ func runDryRun(repoRoot string, cfg Config, p *plan.Plan) error {
 				parent := filepath.Dir(filepath.Clean(wf))
 				if parent != "." && parent != "" {
 					if _, statErr := os.Stat(filepath.Join(repoRoot, parent)); errors.Is(statErr, os.ErrNotExist) {
-						fmt.Printf("[WARN] %s: parent directory %q for writable_file %q does not exist yet\n", t.ID, parent, wf)
+						fmt.Fprintf(logOut, "[WARN] %s: parent directory %q for writable_file %q does not exist yet\n", t.ID, parent, wf)
 					}
 				}
 			}
@@ -299,7 +301,7 @@ func runDryRun(repoRoot string, cfg Config, p *plan.Plan) error {
 			}
 		}
 		for _, w := range plan.CheckRequirementsReferences(repoRoot, t, p.SharedContext) {
-			fmt.Println(w)
+			fmt.Fprintln(logOut, w)
 		}
 		if err := plan.ValidateCommitMessage(t.CommitMessage); err != nil {
 			errs = append(errs, fmt.Sprintf("%s: %v", t.ID, err))
@@ -341,17 +343,17 @@ func runDryRun(repoRoot string, cfg Config, p *plan.Plan) error {
 			if len(indices) == 1 && len(p.WaveChecks) > 0 {
 				t := p.Tasks[indices[0]]
 				if skip, _ := gate.ShouldSkipWaveChecks(p.WaveChecks, []plan.Task{t}, nil); skip {
-					fmt.Printf("[WARN] wave %d has 1 task (%s) whose targeted_checks already cover wave_checks (runner will auto-skip wave_checks)\n", waveNum, t.ID)
+					fmt.Fprintf(logOut, "[WARN] wave %d has 1 task (%s) whose targeted_checks already cover wave_checks (runner will auto-skip wave_checks)\n", waveNum, t.ID)
 				}
 			}
 		}
 	}
 
 	for _, w := range plan.CheckContextBudgets(repoRoot, p) {
-		fmt.Println(w)
+		fmt.Fprintln(logOut, w)
 	}
 	for _, w := range probePreflightWarnings(repoRoot, p, cfg.TaskID) {
-		fmt.Println(w)
+		fmt.Fprintln(logOut, w)
 	}
 
 	if len(errs) > 0 {
@@ -370,10 +372,10 @@ func runDryRun(repoRoot string, cfg Config, p *plan.Plan) error {
 		}
 		for _, rec := range telemetry.RecommendForTasks(histRecs, taskIDs, taskPkgs) {
 			if rec.Bottleneck != "" {
-				fmt.Printf("[HIST] %s: fail_fast=%.2f timeout=%s thinking=%s model=%s bottleneck=%s (%s)\n",
+				fmt.Fprintf(logOut, "[HIST] %s: fail_fast=%.2f timeout=%s thinking=%s model=%s bottleneck=%s (%s)\n",
 					rec.TaskID, rec.FailFastScore, rec.RecommendedTimeout, rec.RecommendedThink, rec.RecommendedModel, rec.Bottleneck, rec.Reason)
 			} else {
-				fmt.Printf("[HIST] %s: fail_fast=%.2f timeout=%s thinking=%s model=%s (%s)\n",
+				fmt.Fprintf(logOut, "[HIST] %s: fail_fast=%.2f timeout=%s thinking=%s model=%s (%s)\n",
 					rec.TaskID, rec.FailFastScore, rec.RecommendedTimeout, rec.RecommendedThink, rec.RecommendedModel, rec.Reason)
 			}
 		}
@@ -390,7 +392,7 @@ func runDryRun(repoRoot string, cfg Config, p *plan.Plan) error {
 	if waveErr == nil {
 		waveCount = len(waves.Order)
 	}
-	fmt.Printf("Dry-run OK: %d task(s), %d wave(s), branch=%s, model=%s\n",
+	fmt.Fprintf(logOut, "Dry-run OK: %d task(s), %d wave(s), branch=%s, model=%s\n",
 		len(p.Tasks), waveCount, p.FeatureBranch, model)
 	return nil
 }

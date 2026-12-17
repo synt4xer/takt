@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -223,6 +225,157 @@ func TestRunWithDeps(t *testing.T) {
 			t.Fatalf("expected singleCalled=true and final_check error, got single=%v err=%v", singleCalled, err)
 		}
 	})
+}
+
+func captureStdoutStderr(t *testing.T, fn func()) (string, string) {
+	t.Helper()
+	origOut, origErr := os.Stdout, os.Stderr
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("create stdout pipe: %v", err)
+	}
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		_ = outR.Close()
+		_ = outW.Close()
+		t.Fatalf("create stderr pipe: %v", err)
+	}
+	os.Stdout, os.Stderr = outW, errW
+	defer func() {
+		os.Stdout, os.Stderr = origOut, origErr
+		_ = outR.Close()
+		_ = errR.Close()
+	}()
+
+	fn()
+
+	_ = outW.Close()
+	_ = errW.Close()
+	os.Stdout, os.Stderr = origOut, origErr
+	outBytes, readOutErr := io.ReadAll(outR)
+	if readOutErr != nil {
+		t.Fatalf("read stdout: %v", readOutErr)
+	}
+	errBytes, readErr := io.ReadAll(errR)
+	if readErr != nil {
+		t.Fatalf("read stderr: %v", readErr)
+	}
+	return string(outBytes), string(errBytes)
+}
+
+func TestResolveLogWriterDefaults(t *testing.T) {
+	if got := resolveLogWriter(nil, ui.EventFormatJSON); got != os.Stderr {
+		t.Fatalf("json events writer = %v, want os.Stderr", got)
+	}
+	if got := resolveLogWriter(nil, ui.EventFormatText); got != os.Stdout {
+		t.Fatalf("text events writer = %v, want os.Stdout", got)
+	}
+	if got := resolveLogWriter(nil, ""); got != os.Stdout {
+		t.Fatalf("default events writer = %v, want os.Stdout", got)
+	}
+}
+
+func TestRunWithDepsJSONEventsKeepsStdoutCleanNDJSON(t *testing.T) {
+	tmp := t.TempDir()
+	deps := testStubRunDeps(tmp, testBasePlan(plan.StatusTodo))
+	deps.runDAG = func(_ context.Context, _ string, _ scheduler.RunConfig, pl *plan.Plan, _ string, _ map[string]telemetry.TaskExecStats, tracker *ui.StatusTracker, _ string, _ *worker.Registry) error {
+		tracker.MarkStarted("T1", 1)
+		tracker.MarkRunning("T1", 1, "medium")
+		tracker.MarkFinished("T1", plan.StatusDone)
+		pl.Tasks[0].Status = plan.StatusDone
+		return nil
+	}
+	deps.runShellCommand = func(context.Context, string, string, []string) (string, error) {
+		return "ok\n", nil
+	}
+
+	var runErr error
+	stdout, stderr := captureStdoutStderr(t, func() {
+		runErr = runWithDeps(context.Background(), Config{Events: ui.EventFormatJSON}, deps)
+	})
+	if runErr != nil {
+		t.Fatalf("runWithDeps failed: %v", runErr)
+	}
+
+	lines := strings.Split(strings.TrimSpace(stdout), "\n")
+	if len(lines) == 0 || strings.TrimSpace(lines[0]) == "" {
+		t.Fatalf("expected NDJSON events on stdout, got %q", stdout)
+	}
+	for _, line := range lines {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var ev ui.ProgressEvent
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatalf("stdout line is not valid NDJSON: %q: %v", line, err)
+		}
+		if ev.Type == "" || ev.TaskID == "" {
+			t.Fatalf("unexpected progress event payload: %+v", ev)
+		}
+	}
+	for _, marker := range []string{"==>", "Execution Summary", "[DONE]", "[START]", "Running final_checks"} {
+		if strings.Contains(stdout, marker) {
+			t.Fatalf("stdout polluted with human log %q: %q", marker, stdout)
+		}
+	}
+	for _, want := range []string{"==> Running final_checks", "==> Execution Summary"} {
+		if !strings.Contains(stderr, want) {
+			t.Fatalf("expected human log %q on stderr, got %q", want, stderr)
+		}
+	}
+}
+
+func TestRunWithDepsTextModeKeepsHumanLogsOnStdout(t *testing.T) {
+	tmp := t.TempDir()
+	deps := testStubRunDeps(tmp, testBasePlan(plan.StatusTodo))
+	deps.runDAG = func(_ context.Context, _ string, _ scheduler.RunConfig, pl *plan.Plan, _ string, _ map[string]telemetry.TaskExecStats, _ *ui.StatusTracker, _ string, _ *worker.Registry) error {
+		pl.Tasks[0].Status = plan.StatusDone
+		return nil
+	}
+	deps.runShellCommand = func(context.Context, string, string, []string) (string, error) {
+		return "ok\n", nil
+	}
+
+	var runErr error
+	stdout, _ := captureStdoutStderr(t, func() {
+		runErr = runWithDeps(context.Background(), Config{Events: ui.EventFormatText}, deps)
+	})
+	if runErr != nil {
+		t.Fatalf("runWithDeps failed: %v", runErr)
+	}
+	for _, want := range []string{"==> Running final_checks", "==> Execution Summary"} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("expected text-mode human log %q on stdout, got %q", want, stdout)
+		}
+	}
+}
+
+func TestPreflightJSONModeRoutesWarningsToStderr(t *testing.T) {
+	repo := initTestGitRepo(t)
+	hookDir := filepath.Join(repo, ".githooks")
+	if err := os.MkdirAll(hookDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hookDir, "pre-commit"), []byte("#!/bin/sh\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, repo, "add", ".githooks/pre-commit")
+	runTestGit(t, repo, "commit", "-m", "chore: add hook")
+
+	p := testBasePlan(plan.StatusTodo)
+	var preflightErr error
+	stdout, stderr := captureStdoutStderr(t, func() {
+		preflightErr = preflightWithRegistry(repo, Config{SkipWorker: true, Events: ui.EventFormatJSON}, p, nil)
+	})
+	if preflightErr != nil {
+		t.Fatalf("preflight failed: %v", preflightErr)
+	}
+	if strings.TrimSpace(stdout) != "" {
+		t.Fatalf("expected clean stdout in json mode, got %q", stdout)
+	}
+	if !strings.Contains(stderr, "[WARN] .githooks/pre-commit exists but is not executable") {
+		t.Fatalf("expected preflight warning on stderr, got %q", stderr)
+	}
 }
 
 func TestPruneStaleTableDriven(t *testing.T) {

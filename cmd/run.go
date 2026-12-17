@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
@@ -32,6 +33,19 @@ type runDeps struct {
 	runDAG          func(ctx context.Context, repoRoot string, cfg scheduler.RunConfig, p *plan.Plan, feedback string, stats map[string]telemetry.TaskExecStats, tracker *ui.StatusTracker, runID string, registry *worker.Registry) error
 	runSingleTask   func(ctx context.Context, repoRoot string, cfg scheduler.RunConfig, p *plan.Plan, feedback string, stats map[string]telemetry.TaskExecStats, tracker *ui.StatusTracker, runID string, registry *worker.Registry) error
 	runShellCommand func(ctx context.Context, dir, cmd string, env []string) (string, error)
+}
+
+// resolveLogWriter returns override when set, otherwise os.Stderr for JSON event
+// streams so human-readable logs never pollute NDJSON stdout, and os.Stdout for
+// text mode.
+func resolveLogWriter(override io.Writer, events string) io.Writer {
+	if override != nil {
+		return override
+	}
+	if strings.EqualFold(strings.TrimSpace(events), ui.EventFormatJSON) {
+		return os.Stderr
+	}
+	return os.Stdout
 }
 
 func defaultRunDeps() runDeps {
@@ -133,11 +147,12 @@ func runWithDeps(ctx context.Context, cfg Config, deps runDeps) (retErr error) {
 			Thinking: t.Thinking,
 		}
 	}
+	logOut := resolveLogWriter(nil, cfg.Events)
 	emitter := ui.NewEventEmitter(os.Stdout, cfg.Events)
 	tracker := ui.NewStatusTrackerWithEvents(cfg.StatusPath, p.FeatureBranch, taskInits, plan.MaxAttempts, emitter)
 	defer func() {
 		if len(p.Tasks) > 0 {
-			fmt.Print(telemetry.FormatExecutionSummary(p.Tasks, statsByID))
+			fmt.Fprint(logOut, telemetry.FormatExecutionSummary(p.Tasks, statsByID))
 		}
 		if cfg.ReportPath != "" {
 			if repErr := telemetry.WriteRunReport(cfg.ReportPath, p, statsByID, startedAt, retErr); repErr != nil {
@@ -162,6 +177,7 @@ func runWithDeps(ctx context.Context, cfg Config, deps runDeps) (retErr error) {
 		Sandbox:       cfg.Sandbox,
 		Runner:        cfg.Runner,
 		Events:        cfg.Events,
+		LogWriter:     logOut,
 	}
 
 	if cfg.TaskID == "" {
@@ -175,19 +191,19 @@ func runWithDeps(ctx context.Context, cfg Config, deps runDeps) (retErr error) {
 	}
 
 	if shouldRunFinalChecks(cfg, p) {
-		fmt.Println("==> Running final_checks")
+		fmt.Fprintln(logOut, "==> Running final_checks")
 		for _, cmdStr := range p.FinalChecks {
-			fmt.Printf("  $ %s\n", cmdStr)
+			fmt.Fprintf(logOut, "  $ %s\n", cmdStr)
 			if out, err := deps.runShellCommand(ctx, repoRoot, cmdStr, nil); err != nil {
 				return fmt.Errorf("final_check %q failed: %w\n%s", cmdStr, err, gate.TrimTailLines(out, 45))
 			}
 		}
 	} else if !cfg.SkipFinal && !cfg.NoFinalChecks && len(p.FinalChecks) > 0 && !plan.AllTasksDone(p.Tasks) {
-		fmt.Println("==> Skipping final_checks (not all tasks are DONE)")
+		fmt.Fprintln(logOut, "==> Skipping final_checks (not all tasks are DONE)")
 	}
 
 	if cfg.AutoClean && plan.AllTasksDone(p.Tasks) {
-		fmt.Println("==> Auto-cleaning DONE task worktrees")
+		fmt.Fprintln(logOut, "==> Auto-cleaning DONE task worktrees")
 		for _, t := range p.Tasks {
 			if t.Status != plan.StatusDone {
 				continue
