@@ -26,8 +26,7 @@
     "model": {
       "type": "string",
       "minLength": 1,
-      "default": "deepseek/deepseek-v4.1-flash",
-      "description": "Default model identifier passed to the active runner."
+      "description": "Optional default model identifier passed to the active runner. Omit to use the runner's configured default model."
     },
     "runner": {
       "type": "string",
