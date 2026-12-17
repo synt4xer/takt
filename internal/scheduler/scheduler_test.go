@@ -81,6 +81,72 @@ func TestSelectReadyDAGTasksWithScoresParity(t *testing.T) {
 	}
 }
 
+func TestSelectReadyDAGTasksWithScoresDefersOverlapWithRunningTask(t *testing.T) {
+	tasks := []plan.Task{
+		{ID: "T1", Status: plan.StatusInProgress, WritableFiles: []string{"internal/*.go"}},
+		{ID: "T2", Status: plan.StatusTodo, WritableFiles: []string{"./internal/foo.go"}},
+		{ID: "T3", Status: plan.StatusTodo, WritableFiles: []string{"internal/bar.go"}},
+		{ID: "T4", Status: plan.StatusTodo, WritableFiles: []string{"cmd/main.go"}},
+	}
+	critDepth, fanOut := ComputeDAGPriorityScores(tasks)
+	ready := SelectReadyDAGTasksWithScores(tasks, map[string]bool{"T1": true}, len(tasks), critDepth, fanOut, func(selected []plan.Task, cand plan.Task) bool {
+		return !plan.OverlapsAnyTask(cand, selected)
+	})
+	if len(ready) != 1 || tasks[ready[0]].ID != "T4" {
+		t.Fatalf("expected only disjoint T4 while T1 is running, got %v", ready)
+	}
+
+	ready = SelectReadyDAGTasksWithScores(tasks, map[string]bool{}, len(tasks), critDepth, fanOut, func(selected []plan.Task, cand plan.Task) bool {
+		return !plan.OverlapsAnyTask(cand, selected)
+	})
+	if len(ready) != 3 {
+		t.Fatalf("expected T2, T3, T4 ready after T1 finishes, got %v", ready)
+	}
+}
+
+func TestPathsOverlapNormalizedAndGlob(t *testing.T) {
+	tests := []struct {
+		name string
+		a    string
+		b    string
+		want bool
+	}{
+		{name: "tilde normalized exact", a: "./a/b.go", b: "a/b.go", want: true},
+		{name: "redundant slashes", a: "a//b.go", b: "a/b.go", want: true},
+		{name: "parent segment", a: "a/./b.go", b: "a/b.go", want: true},
+		{name: "directory normalized", a: "./internal/", b: "internal/gate/gate.go", want: true},
+		{name: "directory vs glob", a: "internal/", b: "internal/*.go", want: true},
+		{name: "glob vs concrete", a: "internal/*.go", b: "internal/foo.go", want: true},
+		{name: "concrete vs glob", a: "internal/foo.go", b: "internal/*.go", want: true},
+		{name: "normalized glob vs concrete", a: "./internal/*.go", b: "internal/foo.go", want: true},
+		{name: "glob extension mismatch", a: "internal/*.go", b: "internal/foo.txt", want: false},
+		{name: "glob does not cross directory", a: "internal/*.go", b: "internal/sub/foo.go", want: false},
+		{name: "glob vs glob overlap", a: "internal/*.go", b: "internal/foo*.go", want: true},
+		{name: "glob vs glob disjoint", a: "internal/a*.go", b: "internal/b*.go", want: false},
+		{name: "doublestar nested", a: "internal/**/*.go", b: "internal/foo/bar.go", want: true},
+		{name: "doublestar zero segments", a: "internal/**/*.go", b: "internal/foo.go", want: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := plan.PathsOverlap(tc.a, tc.b); got != tc.want {
+				t.Fatalf("PathsOverlap(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestOverlapsAnyTaskNormalizedAndGlob(t *testing.T) {
+	others := []plan.Task{
+		{ID: "T1", WritableFiles: []string{"./internal/*.go"}},
+	}
+	if !plan.OverlapsAnyTask(plan.Task{ID: "T2", WritableFiles: []string{"internal/foo.go"}}, others) {
+		t.Fatal("expected glob overlap with concrete path")
+	}
+	if plan.OverlapsAnyTask(plan.Task{ID: "T2", WritableFiles: []string{"cmd/main.go"}}, others) {
+		t.Fatal("expected disjoint concrete path not to overlap")
+	}
+}
+
 func TestMarkTasksInProgressBatchesSave(t *testing.T) {
 	planPath := filepath.Join(t.TempDir(), "plan.json")
 	p := &plan.Plan{

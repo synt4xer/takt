@@ -108,8 +108,14 @@ func RunDAG(
 			for id := range integrateFailedInRun {
 				runningByID[id] = true
 			}
+			var runningTasks []plan.Task
+			for _, t := range schedTasks {
+				if runningByID[t.ID] {
+					runningTasks = append(runningTasks, t)
+				}
+			}
 			ready := SelectReadyDAGTasksWithScores(schedTasks, runningByID, cfg.Concurrency, critDepth, fanOut, func(selected []plan.Task, cand plan.Task) bool {
-				return !plan.OverlapsAnyTask(cand, selected)
+				return !plan.OverlapsAnyTask(cand, runningTasks) && !plan.OverlapsAnyTask(cand, selected)
 			})
 			var startIndices []int
 			waveCheckFailed := false
