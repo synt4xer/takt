@@ -9,6 +9,7 @@ takt/
 ├── cmd/
 │   ├── main.go              # Cobra root command and CLI flags
 │   ├── init.go              # Runner/check detection and .agents/orchestrator.json setup (`takt init`)
+│   ├── new.go               # Starter plan scaffolding from a goal (`takt new`)
 │   ├── preflight.go         # Environment, git, DAG, and context-budget checks
 │   ├── run.go               # Orchestration runner setup and execution loop
 │   ├── subcommands.go       # run, status, watch, clean, check, retry, approve-scope, inspect, resume, lint, plan-optimize
@@ -18,7 +19,7 @@ takt/
 ├── docs/REFERENCE.md        # Technical reference
 ├── skills/takt/SKILL.md     # Agent skill for authoring and running plans
 └── internal/
-    ├── plan/                # Plan/RepoConfig loading, schema, DAG checks, AST/context slicing, prompt builder
+    ├── plan/                # Plan/RepoConfig loading (JSON/JSONC/YAML), schema, DAG checks, AST/context slicing, prompt builder
     ├── vcs/                 # Git helpers, flock lock, worktree lifecycle, asset copy, allowlist inspection, rebase, prune
     ├── worker/              # WorkerAdapter registry, env sanitization, OS sandbox, rate limiter, loop detector
     ├── verifier/            # Cross-model read-only diff auditor and structured verdict parser
@@ -46,20 +47,21 @@ vcs (stdlib)          worker (stdlib)          verifier (vcs)
 
 ## 2. Execution lifecycle
 
-1. **Load config** (`plan.LoadPlanForRepo`): reads `.agents/PLAN.json`, merges defaults from `.agents/orchestrator.json`, and promotes `context_files` shared by 2+ tasks into `shared_context` (`plan.PromoteSharedContext`).
+1. **Load config** (`plan.LoadPlanForRepo`): reads `.agents/PLAN.json` (supports `.json`, `.jsonc` with `//`/`/* */` comments and trailing commas, and `.yaml`/`.yml`; runtime updates write formatted JSON), merges defaults from `.agents/orchestrator.json`, and promotes `context_files` shared by 2+ tasks into `shared_context` (`plan.PromoteSharedContext`).
 2. **Lock** (`vcs.AcquireOrchestratorLock`): acquires a non-blocking `flock` on `.agents/.orchestrator.lock` to prevent concurrent runs from corrupting `PLAN.json` or `HEAD`.
 3. **Preflight**: verifies runner availability (unless `--skip-worker`), clean working tree outside `.agents/`, `.worktrees/` ignored in git, valid `feature_branch`, `base_commit`, DAG validity, context budgets, and repo warnings (`.githooks/pre-commit`, missing `worktree_copies`, gitignored `//go:embed` assets when `go.mod` exists).
 4. **Schedule** (`scheduler.RunDAG` / `scheduler.RunSingleTask`): converts wave-only plans to a DAG (`plan.SynthesizeWaveDependencies`), ranks ready tasks by critical-path depth, fan-out, wave, and ID (`scheduler.SelectReadyDAGTasks`), skips tasks whose `writable_files` overlap active work, and lazily prepares worktrees (`vcs.PrepareWorktree` with `node_modules` symlinking and `worktree_copies`).
 5. **Execute & retry** (`scheduler.ExecuteTaskWithRetries`): runs up to 3 attempts with `thinking` escalation (`low` -> `medium` -> `high`) plus optional `escalation_model`, `fallback_runner`, or `escalation_chain`.
    - Attempt 2+ anchors `shared_context` and `context_files` to `repoRoot` to preserve KV prompt-cache prefixes, appending a `Retry Handoff` (`git diff --stat` + patch tail).
+   - `scheduler.ClassifyRetryFailure` categorizes failures: `corrupted` (`loop_detected`, `timeout_with_no_progress`, `scope_thrash`) auto-resets the worktree (`git reset --hard HEAD` + `git clean -fd`) before retry; `surgical` (compile, test, semantic, audit) injects up to 5 structured `file:line[:col]: message` diagnostics.
    - Aborts early on `NEED_FILE: <path>` (`worker.ErrScopeExpansion`), tool failure loops (`worker.ToolLoopDetector`: 4 consecutive errors or 3 identical failing tool+target calls), or idle timeout.
    - HTTP 429 / quota errors trigger jittered backoff and concurrency halving (`worker.RateLimiter`) without consuming normal attempts.
 6. **Deterministic gate** (`gate.RunDeterministicGate`):
    - Enforces `writable_files` allowlists and blocks `.agents/` edits (`vcs.InspectWorktreeChanges`).
-   - Auto-formats and syntax-checks changed files across Go (`gofmt -w`), TS/JS (`prettier`, `node --check`), Python (`ruff`/`black`, `py_compile`), and Rust (`rustfmt`) via `gate.RunLanguageFormattersAndSyntax`.
+   - Auto-formats and syntax-checks changed files across Go (`gofmt -w`, `goimports -w`), TS/JS (`prettier`, `node --check`), Python (`ruff check --fix` + `ruff format` / `black`, `py_compile`), and Rust (`rustfmt`) via `gate.RunLanguageFormattersAndSyntax`.
    - Verifies test-diff coverage for Go, TS/JS, Python, and Rust (`gate.VerifyMultiLangDiffSemantics`, plus unreferenced new-function checks for Go) unless `non_testable: true`.
    - Runs `targeted_checks` (rejecting empty `go test` runs unless `non_testable: true`) and optional `verifier.RunCrossModelAudit` when `auditor_model` is set.
-7. **Integrate** (`vcs.IntegrateWorktree`): commits staged `changedFiles` in `.worktrees/<id>` (rolling back staged index on hook failure), merges `--ff-only` or cherry-picks onto `feature_branch`, archives logs, and cleans the worktree.
+7. **Integrate** (`vcs.IntegrateWorktree`): commits staged `changedFiles` in `.worktrees/<id>` (rolling back staged index on hook failure), merges `--ff-only` or cherry-picks onto `feature_branch`, archives logs, and cleans the worktree. On cherry-pick conflicts, `scheduler.ResolveMergeConflicts` snapshots conflicted files, runs a bounded `<id>-merge` micro-task (`thinking: "medium"`, capped at `2m`), verifies zero remaining markers, rejects out-of-scope edits/untracked files, and runs `targeted_checks`—rolling back on any failure.
 8. **Wave & final checks**: `gate.RunWaveChecks` runs asynchronously per completed wave (skipped when changes are non-code or covered by single-task `targeted_checks`). `final_checks` run sequentially after all tasks reach `DONE` unless `--skip-final` is set.
 
 ### Task statuses
@@ -112,7 +114,7 @@ Optional repo defaults merged when top-level `PLAN.json` fields are empty (gener
 
 ### `.agents/PLAN.json`
 
-Schema: [`plan.schema.json`](../plan.schema.json).
+Schema: [`plan.schema.json`](../plan.schema.json). Supports `.json`, `.jsonc` (`//` and `/* */` comments, trailing commas), and `.yaml`/`.yml` inputs (runtime state updates write formatted JSON).
 
 - **Top-level**: `$schema`, `feature_branch` (required; `main`/`master` disallowed unless `allow_main` or `policy.allow_main`), `base_commit`, `model`, `runner`, `escalation_model`, `fallback_runner`, `fallback_model`, `escalation_chain`, `auditor_model`, `auditor_runner`, `shared_context`, `exclude_rules`, `force_inline_rules`, `wave_checks`, `final_checks`, `worktree_copies`, `worktree_setup_cmd`, `tasks`.
 - **Per-task**: `id`, `wave`, `depends_on`, `title`, `status`, `attempts`, `thinking` (`low`/`medium`/`high`), `model`, `runner`, `fallback_runner`, `fallback_model`, `escalation_chain`, `timeout`, `commit_message`, `writable_files`, `context_files`, `requirements`, `acceptance_criteria`, `targeted_checks`, `needs_node_modules`, `non_testable`, `worktree_copies`, `commit_hash`, `last_error`, `duration_sec`, `usage`.
@@ -127,7 +129,7 @@ Schema: [`plan.schema.json`](../plan.schema.json).
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--plan` | `.agents/PLAN.json` | Plan JSON path |
+| `--plan` | `.agents/PLAN.json` | Plan file path (`.json`, `.jsonc`, `.yaml`, `.yml`) |
 | `--review` | `.agents/REVIEW.md` | Review markdown path |
 | `--report` | `.agents/last-run.json` | Structured JSON run report path (empty disables) |
 | `--status` | `.agents/status.json` | Live atomic JSON progress path (empty disables) |
@@ -155,6 +157,7 @@ Schema: [`plan.schema.json`](../plan.schema.json).
 | Command | Purpose |
 | --- | --- |
 | `takt init [--runner name] [--force]` | Detect runners and project checks; write `.agents/orchestrator.json` |
+| `takt new <goal> [--plan path] [--branch name] [--force]` | Scaffold a starter plan from `<goal>` with auto-detected checks and `base_commit` (default branch `feat/<goal-slug>`) |
 | `takt run [flags...]` | Run orchestration (same as bare `takt`) |
 | `takt doctor [--plan path] [--runner name] [--all-runners] [--sandbox] [--probe-version] [--json]` | Run preflight, git, sandbox, plan, and runner diagnostics |
 | `takt check [--plan path] [--task id] [--dry-run] [--json]` | Lint `PLAN.json` and run dry-run validation |
