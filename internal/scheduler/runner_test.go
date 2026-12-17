@@ -2,10 +2,13 @@ package scheduler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -16,6 +19,181 @@ import (
 	"github.com/synt4xer/takt/internal/vcs"
 	"github.com/synt4xer/takt/internal/worker"
 )
+
+func captureSchedulerStdoutStderr(t *testing.T, fn func()) (string, string) {
+	t.Helper()
+	origOut, origErr := os.Stdout, os.Stderr
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("create stdout pipe: %v", err)
+	}
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		_ = outR.Close()
+		_ = outW.Close()
+		t.Fatalf("create stderr pipe: %v", err)
+	}
+	os.Stdout, os.Stderr = outW, errW
+	defer func() {
+		os.Stdout, os.Stderr = origOut, origErr
+		_ = outR.Close()
+		_ = errR.Close()
+	}()
+
+	fn()
+
+	_ = outW.Close()
+	_ = errW.Close()
+	os.Stdout, os.Stderr = origOut, origErr
+	outBytes, readOutErr := io.ReadAll(outR)
+	if readOutErr != nil {
+		t.Fatalf("read stdout: %v", readOutErr)
+	}
+	errBytes, readErr := io.ReadAll(errR)
+	if readErr != nil {
+		t.Fatalf("read stderr: %v", readErr)
+	}
+	return string(outBytes), string(errBytes)
+}
+
+func TestRunConfigLogWriterDefaults(t *testing.T) {
+	if got := (RunConfig{}).logWriter(); got != os.Stdout {
+		t.Fatalf("default log writer = %v, want os.Stdout", got)
+	}
+	if got := (RunConfig{Events: ui.EventFormatText}).logWriter(); got != os.Stdout {
+		t.Fatalf("text log writer = %v, want os.Stdout", got)
+	}
+	if got := (RunConfig{Events: ui.EventFormatJSON}).logWriter(); got != os.Stderr {
+		t.Fatalf("json log writer = %v, want os.Stderr", got)
+	}
+	var buf strings.Builder
+	if got := (RunConfig{Events: ui.EventFormatJSON, LogWriter: &buf}).logWriter(); got != &buf {
+		t.Fatalf("explicit log writer was not honored")
+	}
+}
+
+func assertCleanNDJSON(t *testing.T, stdout string) {
+	t.Helper()
+	lines := strings.Split(strings.TrimSpace(stdout), "\n")
+	if len(lines) == 0 || strings.TrimSpace(lines[0]) == "" {
+		t.Fatalf("expected NDJSON progress events on stdout, got %q", stdout)
+	}
+	for _, line := range lines {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var ev ui.ProgressEvent
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatalf("stdout line is not valid NDJSON: %q: %v", line, err)
+		}
+		if ev.Type == "" || ev.TaskID == "" {
+			t.Fatalf("unexpected progress event payload: %+v", ev)
+		}
+	}
+	for _, marker := range []string{"==>", "[START]", "[DONE]", "[BLOCKED]", "[CACHE]", "attempt "} {
+		if strings.Contains(stdout, marker) {
+			t.Fatalf("stdout polluted with human log %q: %q", marker, stdout)
+		}
+	}
+}
+
+func TestRunDAGJSONModeKeepsStdoutCleanNDJSON(t *testing.T) {
+	t.Setenv("TAKT_NO_CHECK_CACHE", "1")
+	repo := initSchedulerTestGitRepo(t)
+	planPath := filepath.Join(repo, "PLAN.json")
+	p := &plan.Plan{
+		Runner:     "stub",
+		WaveChecks: []string{"echo gatejson"},
+		Tasks: []plan.Task{
+			{ID: "T1", Title: "Task 1", Wave: 1, Status: plan.StatusTodo, CommitMessage: "feat: task 1", WritableFiles: []string{"f1.go"}, TargetedChecks: []string{"test -f f1.go"}},
+		},
+	}
+	if err := plan.SavePlan(planPath, p); err != nil {
+		t.Fatalf("SavePlan: %v", err)
+	}
+	reg := worker.NewRegistry()
+	reg.Register(&stubWorkerAdapter{
+		name: "stub",
+		fn: func(ctx context.Context, req worker.RunRequest) (worker.RunResult, error) {
+			if err := os.WriteFile(filepath.Join(req.WorkDir, "f1.go"), []byte("package main\n"), 0o644); err != nil {
+				return worker.RunResult{}, err
+			}
+			return worker.RunResult{}, nil
+		},
+	})
+
+	var runErr error
+	stdout, stderr := captureSchedulerStdoutStderr(t, func() {
+		tracker := ui.NewStatusTrackerWithEvents("", "feat/test", []ui.TaskInit{{ID: "T1", Wave: 1}}, plan.MaxAttempts, ui.NewEventEmitter(os.Stdout, ui.EventFormatJSON))
+		cfg := RunConfig{
+			PlanPath:    planPath,
+			ReviewPath:  filepath.Join(repo, ".agents", "REVIEW.md"),
+			Concurrency: 1,
+			Runner:      "stub",
+			Timeout:     10 * time.Second,
+			Events:      ui.EventFormatJSON,
+		}
+		runErr = RunDAG(context.Background(), repo, cfg, p, "", map[string]telemetry.TaskExecStats{}, tracker, "run-json", reg)
+	})
+	if runErr != nil {
+		t.Fatalf("RunDAG failed: %v", runErr)
+	}
+	assertCleanNDJSON(t, stdout)
+	for _, want := range []string{"==> Running DAG scheduler", "[START] T1", "[DONE] T1", "==> Running wave_checks (wave 1)"} {
+		if !strings.Contains(stderr, want) {
+			t.Fatalf("expected human log %q on stderr, got %q", want, stderr)
+		}
+	}
+}
+
+func TestRunSingleTaskJSONModeKeepsStdoutCleanNDJSON(t *testing.T) {
+	t.Setenv("TAKT_NO_CHECK_CACHE", "1")
+	repo := initSchedulerTestGitRepo(t)
+	planPath := filepath.Join(repo, "PLAN.json")
+	p := &plan.Plan{
+		Runner: "stub",
+		Tasks: []plan.Task{
+			{ID: "T1", Title: "Task 1", Wave: 1, Status: plan.StatusTodo, CommitMessage: "feat: task 1", WritableFiles: []string{"f1.go"}, TargetedChecks: []string{"test -f f1.go"}},
+		},
+	}
+	if err := plan.SavePlan(planPath, p); err != nil {
+		t.Fatalf("SavePlan: %v", err)
+	}
+	reg := worker.NewRegistry()
+	reg.Register(&stubWorkerAdapter{
+		name: "stub",
+		fn: func(ctx context.Context, req worker.RunRequest) (worker.RunResult, error) {
+			if err := os.WriteFile(filepath.Join(req.WorkDir, "f1.go"), []byte("package main\n"), 0o644); err != nil {
+				return worker.RunResult{}, err
+			}
+			return worker.RunResult{}, nil
+		},
+	})
+
+	var runErr error
+	stdout, stderr := captureSchedulerStdoutStderr(t, func() {
+		tracker := ui.NewStatusTrackerWithEvents("", "feat/test", []ui.TaskInit{{ID: "T1", Wave: 1}}, plan.MaxAttempts, ui.NewEventEmitter(os.Stdout, ui.EventFormatJSON))
+		cfg := RunConfig{
+			PlanPath:    planPath,
+			ReviewPath:  filepath.Join(repo, ".agents", "REVIEW.md"),
+			Concurrency: 1,
+			TaskID:      "T1",
+			Runner:      "stub",
+			Timeout:     10 * time.Second,
+			Events:      ui.EventFormatJSON,
+		}
+		runErr = RunSingleTask(context.Background(), repo, cfg, p, "", map[string]telemetry.TaskExecStats{}, tracker, "run-single-json", reg)
+	})
+	if runErr != nil {
+		t.Fatalf("RunSingleTask failed: %v", runErr)
+	}
+	assertCleanNDJSON(t, stdout)
+	for _, want := range []string{"==> Wave 1 (1 task(s))", "[DONE] T1"} {
+		if !strings.Contains(stderr, want) {
+			t.Fatalf("expected human log %q on stderr, got %q", want, stderr)
+		}
+	}
+}
 
 func initSchedulerTestGitRepo(t *testing.T) string {
 	t.Helper()

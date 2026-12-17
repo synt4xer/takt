@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -64,6 +65,12 @@ func RunDeterministicGate(ctx context.Context, wtDir string, t plan.Task, audito
 // RunDeterministicGateWithRunner runs the deterministic gate with an explicit
 // runner registry and auditor runner name for cross-model audit.
 func RunDeterministicGateWithRunner(ctx context.Context, wtDir string, t plan.Task, auditorModel string, registry *worker.Registry, auditorRunner string) ([]string, error) {
+	return RunDeterministicGateWithRunnerAndWriter(ctx, wtDir, t, auditorModel, registry, auditorRunner, nil)
+}
+
+// RunDeterministicGateWithRunnerAndWriter runs the deterministic gate and routes
+// human-readable check logs to logWriter (nil defaults to os.Stdout).
+func RunDeterministicGateWithRunnerAndWriter(ctx context.Context, wtDir string, t plan.Task, auditorModel string, registry *worker.Registry, auditorRunner string, logWriter io.Writer) ([]string, error) {
 	changed, deleted, err := vcs.InspectWorktreeChanges(wtDir, t.WritableFiles)
 	if err != nil {
 		return nil, err
@@ -96,7 +103,7 @@ func RunDeterministicGateWithRunner(ctx context.Context, wtDir string, t plan.Ta
 		return nil, err
 	}
 
-	if err := RunTargetedChecks(ctx, wtDir, t); err != nil {
+	if err := RunTargetedChecksWithWriter(ctx, wtDir, t, logWriter); err != nil {
 		return nil, err
 	}
 
@@ -151,21 +158,39 @@ func runChecksConcurrent(ctx context.Context, checks []string, runOne func(conte
 	return firstErr
 }
 
+func resolveGateLogWriter(w io.Writer) io.Writer {
+	if w != nil {
+		return w
+	}
+	return os.Stdout
+}
+
 // RunTargetedChecks executes a task's targeted checks concurrently and cancels on first failure.
 func RunTargetedChecks(ctx context.Context, wtDir string, t plan.Task) error {
-	return runTargetedChecks(ctx, wtDir, t)
+	return runTargetedChecksWithWriter(ctx, wtDir, t, nil)
+}
+
+// RunTargetedChecksWithWriter is RunTargetedChecks with human-readable log output
+// routed to logWriter (nil defaults to os.Stdout).
+func RunTargetedChecksWithWriter(ctx context.Context, wtDir string, t plan.Task, logWriter io.Writer) error {
+	return runTargetedChecksWithWriter(ctx, wtDir, t, logWriter)
 }
 
 func runTargetedChecks(ctx context.Context, wtDir string, t plan.Task) error {
+	return runTargetedChecksWithWriter(ctx, wtDir, t, nil)
+}
+
+func runTargetedChecksWithWriter(ctx context.Context, wtDir string, t plan.Task, logWriter io.Writer) error {
 	checks := nonEmptyChecks(t.TargetedChecks)
 	if len(checks) == 0 {
 		return nil
 	}
+	logOut := resolveGateLogWriter(logWriter)
 	cacheRoot := ResolveCacheRoot(wtDir)
 	fp := ComputeCheckFingerprint(wtDir)
 	return runChecksConcurrent(ctx, checks, func(checkCtx context.Context, checkCmd string) error {
 		if lookupCheckCache(cacheRoot, "targeted", fp, checkCmd, t.NonTestable) {
-			fmt.Printf("  [CACHE] targeted_check %q skipped (inputs unchanged)\n", checkCmd)
+			fmt.Fprintf(logOut, "  [CACHE] targeted_check %q skipped (inputs unchanged)\n", checkCmd)
 			return nil
 		}
 		out, err := RunShellCommand(checkCtx, wtDir, checkCmd, nil)
@@ -226,12 +251,19 @@ func ShouldSkipWaveChecks(waveChecks []string, waveTasks []plan.Task, waveChange
 
 // RunWaveChecks executes wave-level checks in repoRoot unless skipped.
 func RunWaveChecks(ctx context.Context, repoRoot string, waveNum int, checks []string, waveTasks []plan.Task, waveChangedFiles []string) error {
+	return RunWaveChecksWithWriter(ctx, repoRoot, waveNum, checks, waveTasks, waveChangedFiles, nil)
+}
+
+// RunWaveChecksWithWriter is RunWaveChecks with human-readable log output routed
+// to logWriter (nil defaults to os.Stdout).
+func RunWaveChecksWithWriter(ctx context.Context, repoRoot string, waveNum int, checks []string, waveTasks []plan.Task, waveChangedFiles []string, logWriter io.Writer) error {
+	logOut := resolveGateLogWriter(logWriter)
 	if len(checks) == 0 {
 		return nil
 	}
 	if skip, reason := ShouldSkipWaveChecks(checks, waveTasks, waveChangedFiles); skip {
 		if reason != "" {
-			fmt.Printf("==> Skipping wave_checks (wave %d: %s)\n", waveNum, reason)
+			fmt.Fprintf(logOut, "==> Skipping wave_checks (wave %d: %s)\n", waveNum, reason)
 		}
 		return nil
 	}
@@ -239,15 +271,15 @@ func RunWaveChecks(ctx context.Context, repoRoot string, waveNum int, checks []s
 	if len(filtered) == 0 {
 		return nil
 	}
-	fmt.Printf("==> Running wave_checks (wave %d)\n", waveNum)
+	fmt.Fprintf(logOut, "==> Running wave_checks (wave %d)\n", waveNum)
 	cacheRoot := ResolveCacheRoot(repoRoot)
 	fp := ComputeCheckFingerprint(repoRoot)
 	return runChecksConcurrent(ctx, filtered, func(checkCtx context.Context, cmdStr string) error {
 		if lookupCheckCache(cacheRoot, "wave", fp, cmdStr, false) {
-			fmt.Printf("  [CACHE] wave_check %q skipped (inputs unchanged)\n", cmdStr)
+			fmt.Fprintf(logOut, "  [CACHE] wave_check %q skipped (inputs unchanged)\n", cmdStr)
 			return nil
 		}
-		fmt.Printf("  $ %s\n", cmdStr)
+		fmt.Fprintf(logOut, "  $ %s\n", cmdStr)
 		if out, err := RunShellCommand(checkCtx, repoRoot, cmdStr, nil); err != nil {
 			return fmt.Errorf("wave_check %q (wave %d) failed: %w\n%s", cmdStr, waveNum, err, TrimTailLines(out, maxErrorTailLines))
 		}

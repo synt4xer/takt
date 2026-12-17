@@ -60,7 +60,7 @@ func RunSingleTask(
 			return fmt.Errorf("wave %d: %w", waveNum, err)
 		}
 
-		fmt.Printf("==> Wave %d (%d task(s))\n", waveNum, len(indices))
+		fmt.Fprintf(cfg.logWriter(), "==> Wave %d (%d task(s))\n", waveNum, len(indices))
 
 		worktreeDirs := make(map[string]string, len(indices))
 		setupDurByID := make(map[string]float64, len(indices))
@@ -239,21 +239,21 @@ func RunSingleTask(
 				return err
 			}
 			if s := res.usage.Summary(); s != "" {
-				fmt.Printf("[DONE] %s (%s) [%s]\n", t.ID, hash, s)
+				fmt.Fprintf(cfg.logWriter(), "[DONE] %s (%s) [%s]\n", t.ID, hash, s)
 			} else {
-				fmt.Printf("[DONE] %s (%s)\n", t.ID, hash)
+				fmt.Fprintf(cfg.logWriter(), "[DONE] %s (%s)\n", t.ID, hash)
 			}
 		}
 
 		if s := waveUsage.Summary(); s != "" {
-			fmt.Printf("==> Wave %d telemetry: %s\n", waveNum, s)
+			fmt.Fprintf(cfg.logWriter(), "==> Wave %d telemetry: %s\n", waveNum, s)
 		}
 
 		if len(waveErrors) > 0 {
 			return fmt.Errorf("wave %d failed:\n%s", waveNum, strings.Join(waveErrors, "\n"))
 		}
 
-		if err := gate.RunWaveChecks(ctx, repoRoot, waveNum, p.WaveChecks, waveTasks, waveChanged); err != nil {
+		if err := gate.RunWaveChecksWithWriter(ctx, repoRoot, waveNum, p.WaveChecks, waveTasks, waveChanged, cfg.logWriter()); err != nil {
 			return err
 		}
 	}
