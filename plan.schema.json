@@ -167,7 +167,6 @@
         "attempts": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 3,
           "default": 0,
           "description": "Retry counter managed by takt."
         },
