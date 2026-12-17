@@ -77,27 +77,28 @@ func versionFromBuildSettings(bi *debug.BuildInfo) string {
 
 // Config holds CLI flag values for takt.
 type Config struct {
-	PlanPath      string
-	ReviewPath    string
-	Concurrency   int
-	Timeout       time.Duration
-	IdleTimeout   time.Duration
-	TaskID        string
-	SkipWorker    bool
-	SkipFinal     bool
-	NoFinalChecks bool
-	Feedback      string
-	CommitMsg     string
-	CleanID       string
-	AutoClean     bool
-	PruneStale    bool
-	DryRun        bool
-	ReportPath    string
-	StatusPath    string
-	Watch         bool
-	Sandbox       bool
-	Runner        string
-	Events        string
+	PlanPath       string
+	ReviewPath     string
+	Concurrency    int
+	Timeout        time.Duration
+	IdleTimeout    time.Duration
+	TaskID         string
+	SkipWorker     bool
+	SkipFinal      bool
+	NoFinalChecks  bool
+	Feedback       string
+	CommitMsg      string
+	CleanID        string
+	AutoClean      bool
+	PruneStale     bool
+	DryRun         bool
+	ReportPath     string
+	StatusPath     string
+	Watch          bool
+	Sandbox        bool
+	Runner         string
+	RunnerExplicit bool
+	Events         string
 }
 
 func main() {
@@ -130,7 +131,8 @@ func newRootCmdWithRunner(ctx context.Context, runFn func(context.Context, Confi
 		Version:      resolveVersion(version, debug.ReadBuildInfo),
 		SilenceUsage: true,
 		Args:         cobra.NoArgs,
-		RunE: func(_ *cobra.Command, _ []string) error {
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg.RunnerExplicit = cmd.Flags().Changed("runner")
 			return runFn(ctx, cfg)
 		},
 	}

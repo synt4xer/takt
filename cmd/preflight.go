@@ -48,6 +48,15 @@ func collectNeededRunners(cfg Config, p *plan.Plan) []string {
 		out = append(out, key)
 	}
 
+	runnerPlan := p
+	if p != nil && cfg.RunnerExplicit {
+		if runner := strings.TrimSpace(cfg.Runner); runner != "" {
+			cloned := *p
+			cloned.RunnerOverride = runner
+			runnerPlan = &cloned
+		}
+	}
+
 	usesPlanFallback := false
 	if p != nil {
 		for _, t := range p.Tasks {
@@ -57,7 +66,7 @@ func collectNeededRunners(cfg Config, p *plan.Plan) []string {
 			if cfg.TaskID == "" && (t.Status == plan.StatusDone || t.Status == plan.StatusBlocked) {
 				continue
 			}
-			add(plan.ResolveTaskRunner(t, p, cfg.Runner))
+			add(plan.ResolveTaskRunner(t, runnerPlan, cfg.Runner))
 			if strings.TrimSpace(t.FallbackRunner) != "" {
 				add(t.FallbackRunner)
 			}
@@ -77,11 +86,11 @@ func collectNeededRunners(cfg Config, p *plan.Plan) []string {
 			}
 		}
 		if strings.TrimSpace(p.AuditorModel) != "" {
-			add(plan.ResolveAuditorRunner(p, cfg.Runner))
+			add(plan.ResolveAuditorRunner(runnerPlan, cfg.Runner))
 		}
 	}
 	if len(out) == 0 {
-		add(plan.ResolveTaskRunner(plan.Task{}, p, cfg.Runner))
+		add(plan.ResolveTaskRunner(plan.Task{}, runnerPlan, cfg.Runner))
 	}
 	return out
 }

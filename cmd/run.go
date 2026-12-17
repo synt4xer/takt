@@ -91,6 +91,11 @@ func runWithDeps(ctx context.Context, cfg Config, deps runDeps) (retErr error) {
 	if err != nil {
 		return err
 	}
+	if cfg.RunnerExplicit {
+		if runner := strings.TrimSpace(cfg.Runner); runner != "" {
+			p.RunnerOverride = runner
+		}
+	}
 	plan.PromoteSharedContext(p)
 
 	registry, err := deps.buildRegistry(repoRoot)

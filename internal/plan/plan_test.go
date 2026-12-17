@@ -1001,6 +1001,52 @@ func TestSelectWavesAndCompletionHelpers(t *testing.T) {
 	}
 }
 
+func TestResolveTaskRunnerOverridePrecedence(t *testing.T) {
+	tests := []struct {
+		name          string
+		plan          *Plan
+		task          Task
+		defaultRunner string
+		want          string
+	}{
+		{
+			name:          "plan override beats task and plan runners",
+			plan:          &Plan{Runner: "plan-runner", RunnerOverride: "cli-runner"},
+			task:          Task{Runner: "task-runner"},
+			defaultRunner: "pi",
+			want:          "cli-runner",
+		},
+		{
+			name:          "task runner wins without override",
+			plan:          &Plan{Runner: "plan-runner"},
+			task:          Task{Runner: "task-runner"},
+			defaultRunner: "pi",
+			want:          "task-runner",
+		},
+		{
+			name:          "plan runner wins without task runner or override",
+			plan:          &Plan{Runner: "plan-runner"},
+			task:          Task{},
+			defaultRunner: "pi",
+			want:          "plan-runner",
+		},
+		{
+			name:          "default runner used when plan has no runner",
+			plan:          &Plan{},
+			task:          Task{},
+			defaultRunner: "opencode",
+			want:          "opencode",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ResolveTaskRunner(tc.task, tc.plan, tc.defaultRunner); got != tc.want {
+				t.Fatalf("ResolveTaskRunner() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestResolveAuditorRunner(t *testing.T) {
 	tests := []struct {
 		name          string
@@ -1012,6 +1058,8 @@ func TestResolveAuditorRunner(t *testing.T) {
 		{name: "nil plan empty default falls back to pi", plan: nil, defaultRunner: "", want: "pi"},
 		{name: "plan runner fallback", plan: &Plan{Runner: "codex"}, defaultRunner: "opencode", want: "codex"},
 		{name: "plan auditor_runner wins", plan: &Plan{Runner: "codex", AuditorRunner: "claude"}, defaultRunner: "opencode", want: "claude"},
+		{name: "plan override beats plan runner", plan: &Plan{Runner: "codex", RunnerOverride: "cli-runner"}, defaultRunner: "opencode", want: "cli-runner"},
+		{name: "plan auditor_runner preserves explicit auditor config", plan: &Plan{Runner: "codex", AuditorRunner: "claude", RunnerOverride: "cli-runner"}, defaultRunner: "opencode", want: "claude"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
