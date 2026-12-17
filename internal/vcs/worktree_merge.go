@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -49,50 +50,84 @@ func MergeWorktree(repoRoot, taskID, wtHead string) (string, error) {
 // When cherry-pick hits merge conflicts and resolver is non-nil, it invokes resolver(conflictFiles),
 // verifies no conflict markers remain, stages the resolved files, and finishes cherry-pick.
 func MergeWorktreeWithResolver(repoRoot, taskID, wtHead string, resolver func(conflictFiles []string) error) (string, error) {
+	return mergeWorktreeWithResolverWith(repoRoot, taskID, wtHead, resolver, defaultMergeOps())
+}
+
+type mergeOps struct {
+	git            gitCommandFunc
+	listConflicted func(string) []string
+	hasMarkers     func(string) bool
+	continuePick   func(string) error
+}
+
+func defaultMergeOps() mergeOps {
+	return mergeOps{
+		git:            GitOutput,
+		listConflicted: listConflictedFiles,
+		hasMarkers:     hasConflictMarkers,
+		continuePick:   continueCherryPick,
+	}
+}
+
+func mergeWorktreeWithResolverWith(repoRoot, taskID, wtHead string, resolver func(conflictFiles []string) error, ops mergeOps) (string, error) {
 	branch := "wt/" + taskID
-	if err := GitRun(repoRoot, "merge", "--ff-only", branch); err != nil {
-		if cpErr := GitRun(repoRoot, "cherry-pick", wtHead); cpErr != nil {
-			conflictFiles := listConflictedFiles(repoRoot)
+	if err := gitRunWith(ops.git, repoRoot, "merge", "--ff-only", branch); err != nil {
+		if cpErr := gitRunWith(ops.git, repoRoot, "cherry-pick", wtHead); cpErr != nil {
+			conflictFiles := ops.listConflicted(repoRoot)
 			if len(conflictFiles) == 0 || resolver == nil {
-				_ = GitRun(repoRoot, "cherry-pick", "--abort")
+				_ = gitRunWith(ops.git, repoRoot, "cherry-pick", "--abort")
 				return "", fmt.Errorf("merge --ff-only failed (%v) and cherry-pick failed: %w", err, cpErr)
 			}
-			if resErr := resolver(conflictFiles); resErr != nil {
-				_ = GitRun(repoRoot, "cherry-pick", "--abort")
-				return "", fmt.Errorf("semantic conflict resolution failed: %w", resErr)
+			if resErr := resolveCherryPickConflictWith(repoRoot, conflictFiles, resolver, ops); resErr != nil {
+				_ = gitRunWith(ops.git, repoRoot, "cherry-pick", "--abort")
+				return "", resErr
 			}
-			for _, cf := range conflictFiles {
-				if hasConflictMarkers(filepath.Join(repoRoot, filepath.FromSlash(cf))) {
-					_ = GitRun(repoRoot, "cherry-pick", "--abort")
-					return "", fmt.Errorf("conflict markers remain in %s after resolution", cf)
-				}
-			}
-			addArgs := append([]string{"add", "--"}, conflictFiles...)
-			if addErr := GitRun(repoRoot, addArgs...); addErr != nil {
-				_ = GitRun(repoRoot, "cherry-pick", "--abort")
-				return "", fmt.Errorf("stage resolved conflicts: %w", addErr)
-			}
-			if rem := listConflictedFiles(repoRoot); len(rem) > 0 {
-				_ = GitRun(repoRoot, "cherry-pick", "--abort")
-				return "", fmt.Errorf("unresolved files remain: %s", strings.Join(rem, ", "))
-			}
-			contCtx, contCancel := context.WithTimeout(context.Background(), defaultGitTimeout)
-			contCmd := exec.CommandContext(contCtx, "git", "-C", repoRoot, "cherry-pick", "--continue", "--no-edit")
-			contCmd.Env = append(os.Environ(), "GIT_EDITOR=true", "GIT_TERMINAL_PROMPT=0")
-			contOut, contErr := contCmd.CombinedOutput()
-			contCancel()
-			if contErr != nil {
-				_ = GitRun(repoRoot, "cherry-pick", "--abort")
-				return "", fmt.Errorf("cherry-pick --continue failed: %w (%s)", contErr, strings.TrimSpace(string(contOut)))
+			if contErr := ops.continuePick(repoRoot); contErr != nil {
+				_ = gitRunWith(ops.git, repoRoot, "cherry-pick", "--abort")
+				return "", contErr
 			}
 		}
 	}
 
-	shortHash, err := GitOutput(repoRoot, "rev-parse", "--short", "HEAD")
+	shortHash, err := ops.git(repoRoot, "rev-parse", "--short", "HEAD")
 	if err != nil {
 		return "", fmt.Errorf("rev-parse integrated HEAD: %w", err)
 	}
 	return strings.TrimSpace(shortHash), nil
+}
+
+// resolveCherryPickConflictWith runs the resolver, validates resolved files are marker-free,
+// stages them, and verifies no conflicted paths remain.
+func resolveCherryPickConflictWith(repoRoot string, conflictFiles []string, resolver func(conflictFiles []string) error, ops mergeOps) error {
+	if resErr := resolver(conflictFiles); resErr != nil {
+		return fmt.Errorf("semantic conflict resolution failed: %w", resErr)
+	}
+	for _, cf := range conflictFiles {
+		if ops.hasMarkers(filepath.Join(repoRoot, filepath.FromSlash(cf))) {
+			return fmt.Errorf("conflict markers remain in %s after resolution", cf)
+		}
+	}
+	addArgs := append([]string{"add", "--"}, conflictFiles...)
+	if addErr := gitRunWith(ops.git, repoRoot, addArgs...); addErr != nil {
+		return fmt.Errorf("stage resolved conflicts: %w", addErr)
+	}
+	if rem := ops.listConflicted(repoRoot); len(rem) > 0 {
+		return fmt.Errorf("unresolved files remain: %s", strings.Join(rem, ", "))
+	}
+	return nil
+}
+
+// continueCherryPick finishes the in-progress cherry-pick without opening an editor.
+func continueCherryPick(repoRoot string) error {
+	contCtx, contCancel := context.WithTimeout(context.Background(), defaultGitTimeout)
+	defer contCancel()
+	contCmd := exec.CommandContext(contCtx, "git", "-C", repoRoot, "cherry-pick", "--continue", "--no-edit")
+	contCmd.Env = append(os.Environ(), "GIT_EDITOR=true", "GIT_TERMINAL_PROMPT=0")
+	contOut, contErr := contCmd.CombinedOutput()
+	if contErr != nil {
+		return fmt.Errorf("cherry-pick --continue failed: %w (%s)", contErr, strings.TrimSpace(string(contOut)))
+	}
+	return nil
 }
 
 func listConflictedFiles(repoRoot string) []string {
@@ -196,6 +231,10 @@ func CleanWorktreeWithLock(repoRoot, taskID string, gitLock *sync.Mutex, onClean
 
 // PruneStaleWorktrees removes DONE task worktrees, orphan .worktrees/* entries, and stale wt/* branches.
 func PruneStaleWorktrees(repoRoot string, planLoaded bool, activeTasks map[string]bool, doneTasks []string, onClean func(string), onCleanLogsOnly func(string)) error {
+	return pruneStaleWorktrees(repoRoot, planLoaded, activeTasks, doneTasks, onClean, onCleanLogsOnly, os.Stdout)
+}
+
+func pruneStaleWorktrees(repoRoot string, planLoaded bool, activeTasks map[string]bool, doneTasks []string, onClean func(string), onCleanLogsOnly func(string), out io.Writer) error {
 	pruned := 0
 	for _, id := range doneTasks {
 		wtDir := filepath.Join(repoRoot, ".worktrees", id)
@@ -206,7 +245,7 @@ func PruneStaleWorktrees(repoRoot string, planLoaded bool, activeTasks map[strin
 			if err := CleanWorktree(repoRoot, id, onClean); err != nil {
 				return fmt.Errorf("prune DONE task %s: %w", id, err)
 			}
-			fmt.Printf("[PRUNE] cleaned DONE task %s\n", id)
+			fmt.Fprintf(out, "[PRUNE] cleaned DONE task %s\n", id)
 			pruned++
 		} else if onCleanLogsOnly != nil {
 			onCleanLogsOnly(id)
@@ -241,7 +280,7 @@ func PruneStaleWorktrees(repoRoot string, planLoaded bool, activeTasks map[strin
 				if onCleanLogsOnly != nil {
 					onCleanLogsOnly(name)
 				}
-				fmt.Printf("[PRUNE] removed orphan worktree %s\n", name)
+				fmt.Fprintf(out, "[PRUNE] removed orphan worktree %s\n", name)
 				pruned++
 			}
 		} else if !errors.Is(err, os.ErrNotExist) {
@@ -274,21 +313,37 @@ func PruneStaleWorktrees(repoRoot string, planLoaded bool, activeTasks map[strin
 	if err := GitRun(repoRoot, "worktree", "prune"); err != nil {
 		return fmt.Errorf("git worktree prune: %w", err)
 	}
-	fmt.Printf("Pruned %d stale worktree(s).\n", pruned)
+	fmt.Fprintf(out, "Pruned %d stale worktree(s).\n", pruned)
 	return nil
 }
 
 // AutoRebaseWorktreeIfStale rebases a clean worktree onto repoRoot HEAD if strictly behind.
 func AutoRebaseWorktreeIfStale(repoRoot, wtDir string) {
-	if HasUncommittedWorktreeChanges(wtDir) {
+	autoRebaseWorktreeIfStaleWith(repoRoot, wtDir, os.Stderr, GitOutput)
+}
+
+// gitCommandFunc runs a git command in dir and returns the combined result/output.
+type gitCommandFunc func(dir string, args ...string) (string, error)
+
+func gitRunWith(git gitCommandFunc, dir string, args ...string) error {
+	_, err := git(dir, args...)
+	return err
+}
+
+func autoRebaseWorktreeIfStaleWith(repoRoot, wtDir string, warn io.Writer, git gitCommandFunc) {
+	autoRebaseWorktreeIfStaleWithCheck(repoRoot, wtDir, warn, git, HasUncommittedWorktreeChanges)
+}
+
+func autoRebaseWorktreeIfStaleWithCheck(repoRoot, wtDir string, warn io.Writer, git gitCommandFunc, hasUncommitted func(string) bool) {
+	if hasUncommitted != nil && hasUncommitted(wtDir) {
 		return
 	}
-	repoHeadOut, err := GitOutput(repoRoot, "rev-parse", "HEAD")
+	repoHeadOut, err := git(repoRoot, "rev-parse", "HEAD")
 	if err != nil {
 		return
 	}
 	repoHead := strings.TrimSpace(repoHeadOut)
-	wtHeadOut, err := GitOutput(wtDir, "rev-parse", "HEAD")
+	wtHeadOut, err := git(wtDir, "rev-parse", "HEAD")
 	if err != nil {
 		return
 	}
@@ -296,16 +351,23 @@ func AutoRebaseWorktreeIfStale(repoRoot, wtDir string) {
 	if repoHead == "" || wtHead == "" || repoHead == wtHead {
 		return
 	}
-	if err := GitRun(wtDir, "merge-base", "--is-ancestor", wtHead, repoHead); err == nil {
-		if rebErr := GitRun(wtDir, "rebase", repoHead); rebErr != nil {
-			_ = GitRun(wtDir, "rebase", "--abort")
-			short := repoHead
-			if len(short) > 8 {
-				short = short[:8]
-			}
-			fmt.Fprintf(os.Stderr, "[WARN] auto-rebase of %s onto %s failed (aborted): %v\n", wtDir, short, rebErr)
+	if err := gitRunWith(git, wtDir, "merge-base", "--is-ancestor", wtHead, repoHead); err == nil {
+		if rebErr := gitRunWith(git, wtDir, "rebase", repoHead); rebErr != nil {
+			_ = gitRunWith(git, wtDir, "rebase", "--abort")
+			writeRebaseFailureWarning(warn, wtDir, repoHead, rebErr)
 		}
 	}
+}
+
+func writeRebaseFailureWarning(warn io.Writer, wtDir, repoHead string, rebErr error) {
+	if warn == nil {
+		return
+	}
+	short := repoHead
+	if len(short) > 8 {
+		short = short[:8]
+	}
+	_, _ = fmt.Fprintf(warn, "[WARN] auto-rebase of %s onto %s failed (aborted): %v\n", wtDir, short, rebErr)
 }
 
 // ProbeGoEmbedWarnings scans Go files for //go:embed paths that are gitignored and missing from copies.

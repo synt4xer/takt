@@ -1,7 +1,10 @@
 package vcs
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -507,5 +510,593 @@ func TestPrepareWorktreeSkipsSetupOnExistingAndCachesByLockfile(t *testing.T) {
 	}
 	if len(counts) != 2 {
 		t.Fatalf("expected SetupCmd to run again after lockfile change (2 total), ran %d times", len(counts))
+	}
+}
+
+func TestAutoRebaseWorktreeIfStale_TableDriven(t *testing.T) {
+	const longHead = "1234567890abcdef1234567890abcdef12345678"
+	type testCase struct {
+		name         string
+		hasDirty     func(string) bool
+		nilWriter    bool
+		git          func(calls *[]string) gitCommandFunc
+		wantWarn     []string
+		forbidWarn   []string
+		wantAbort    bool
+		wantGitCalls int
+	}
+	cases := []testCase{
+		{
+			name:     "dirty worktree skips rebase",
+			hasDirty: func(wt string) bool { return wt == "/wt" },
+			git: func(calls *[]string) gitCommandFunc {
+				return func(dir string, args ...string) (string, error) {
+					*calls = append(*calls, dir+" "+strings.Join(args, " "))
+					return "", errors.New("unexpected git call")
+				}
+			},
+			wantGitCalls: 0,
+		},
+		{
+			name: "repo rev-parse error returns silently",
+			git: func(calls *[]string) gitCommandFunc {
+				return func(dir string, args ...string) (string, error) {
+					*calls = append(*calls, dir+" "+strings.Join(args, " "))
+					if dir == "/repo" && strings.Join(args, " ") == "rev-parse HEAD" {
+						return "", errors.New("no repo")
+					}
+					return "", errors.New("unexpected git call")
+				}
+			},
+			wantGitCalls: 1,
+		},
+		{
+			name: "worktree rev-parse error returns silently",
+			git: func(calls *[]string) gitCommandFunc {
+				return func(dir string, args ...string) (string, error) {
+					*calls = append(*calls, dir+" "+strings.Join(args, " "))
+					if dir == "/repo" {
+						return longHead + "\n", nil
+					}
+					return "", errors.New("no worktree")
+				}
+			},
+			wantGitCalls: 2,
+		},
+		{
+			name: "empty repo head skips",
+			git: func(calls *[]string) gitCommandFunc {
+				return func(dir string, args ...string) (string, error) {
+					*calls = append(*calls, dir+" "+strings.Join(args, " "))
+					return "   \n", nil
+				}
+			},
+			wantGitCalls: 2,
+		},
+		{
+			name: "equal heads skip",
+			git: func(calls *[]string) gitCommandFunc {
+				return func(dir string, args ...string) (string, error) {
+					*calls = append(*calls, dir+" "+strings.Join(args, " "))
+					return longHead + "\n", nil
+				}
+			},
+			wantGitCalls: 2,
+		},
+		{
+			name: "not ancestor skips rebase",
+			git: func(calls *[]string) gitCommandFunc {
+				return func(dir string, args ...string) (string, error) {
+					*calls = append(*calls, dir+" "+strings.Join(args, " "))
+					switch strings.Join(args, " ") {
+					case "rev-parse HEAD":
+						if dir == "/repo" {
+							return longHead, nil
+						}
+						return "bbbbbbbb", nil
+					case "merge-base --is-ancestor bbbbbbbb " + longHead:
+						return "", errors.New("not ancestor")
+					default:
+						return "", errors.New("unexpected git call")
+					}
+				}
+			},
+			wantGitCalls: 3,
+		},
+		{
+			name: "rebase failure aborts and warns with short head",
+			git: func(calls *[]string) gitCommandFunc {
+				return func(dir string, args ...string) (string, error) {
+					*calls = append(*calls, dir+" "+strings.Join(args, " "))
+					switch strings.Join(args, " ") {
+					case "rev-parse HEAD":
+						if dir == "/repo" {
+							return longHead, nil
+						}
+						return "bbbbbbbb", nil
+					case "merge-base --is-ancestor bbbbbbbb " + longHead:
+						return "", nil
+					case "rebase " + longHead:
+						return "", errors.New("conflict")
+					case "rebase --abort":
+						return "", nil
+					default:
+						return "", errors.New("unexpected git call")
+					}
+				}
+			},
+			wantWarn:     []string{"[WARN]", "12345678", "(aborted)"},
+			wantAbort:    true,
+			wantGitCalls: 5,
+		},
+		{
+			name:      "rebase failure tolerates nil writer and short head",
+			nilWriter: true,
+			git: func(calls *[]string) gitCommandFunc {
+				return func(dir string, args ...string) (string, error) {
+					*calls = append(*calls, dir+" "+strings.Join(args, " "))
+					switch strings.Join(args, " ") {
+					case "rev-parse HEAD":
+						if dir == "/repo" {
+							return "abc", nil
+						}
+						return "bbbbbbbb", nil
+					case "merge-base --is-ancestor bbbbbbbb abc":
+						return "", nil
+					case "rebase abc":
+						return "", errors.New("conflict")
+					case "rebase --abort":
+						return "", nil
+					default:
+						return "", errors.New("unexpected git call")
+					}
+				}
+			},
+			wantAbort:    true,
+			wantGitCalls: 5,
+		},
+		{
+			name: "rebase success emits no warning",
+			git: func(calls *[]string) gitCommandFunc {
+				return func(dir string, args ...string) (string, error) {
+					*calls = append(*calls, dir+" "+strings.Join(args, " "))
+					switch strings.Join(args, " ") {
+					case "rev-parse HEAD":
+						if dir == "/repo" {
+							return longHead, nil
+						}
+						return "bbbbbbbb", nil
+					case "merge-base --is-ancestor bbbbbbbb " + longHead:
+						return "", nil
+					case "rebase " + longHead:
+						return "", nil
+					default:
+						return "", errors.New("unexpected git call")
+					}
+				}
+			},
+			forbidWarn:   []string{"[WARN]"},
+			wantGitCalls: 4,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []string
+			git := tc.git(&calls)
+			var buf bytes.Buffer
+			var writer io.Writer = &buf
+			if tc.nilWriter {
+				writer = nil
+			}
+			autoRebaseWorktreeIfStaleWithCheck("/repo", "/wt", writer, git, tc.hasDirty)
+			if len(calls) != tc.wantGitCalls {
+				t.Fatalf("git calls = %d (%v), want %d", len(calls), calls, tc.wantGitCalls)
+			}
+			aborted := false
+			for _, call := range calls {
+				if strings.Contains(call, "rebase --abort") {
+					aborted = true
+				}
+			}
+			if aborted != tc.wantAbort {
+				t.Fatalf("aborted = %v, want %v (calls=%v)", aborted, tc.wantAbort, calls)
+			}
+			out := buf.String()
+			for _, want := range tc.wantWarn {
+				if !strings.Contains(out, want) {
+					t.Fatalf("warning %q missing from %q", want, out)
+				}
+			}
+			for _, forbid := range tc.forbidWarn {
+				if strings.Contains(out, forbid) {
+					t.Fatalf("warning should not contain %q, got %q", forbid, out)
+				}
+			}
+		})
+	}
+}
+
+func TestPrepareWorktree_TableDriven(t *testing.T) {
+	type testCase struct {
+		name    string
+		prepare func(t *testing.T, repo string) (string, error)
+		wantErr string
+		verify  func(t *testing.T, repo, wtDir string)
+	}
+	cases := []testCase{
+		{
+			name: "skip worker requires existing worktree",
+			prepare: func(t *testing.T, repo string) (string, error) {
+				return PrepareWorktree(repo, WorktreeOptions{TaskID: "T-SKIP-MISSING", SkipWorker: true})
+			},
+			wantErr: "not found for -skip-worker",
+		},
+		{
+			name: "worktree copies error propagates",
+			prepare: func(t *testing.T, repo string) (string, error) {
+				return PrepareWorktree(repo, WorktreeOptions{TaskID: "T-COPY-ERR", WorktreeCopies: []string{"../escape"}})
+			},
+			wantErr: "escapes repository root",
+		},
+		{
+			name: "setup command failure propagates",
+			prepare: func(t *testing.T, repo string) (string, error) {
+				return PrepareWorktree(repo, WorktreeOptions{TaskID: "T-SETUP-FAIL", SetupCmd: "exit 7"})
+			},
+			wantErr: "failed",
+		},
+		{
+			name: "reuses existing branch for GATE_PASSED",
+			prepare: func(t *testing.T, repo string) (string, error) {
+				if err := GitRun(repo, "branch", "wt/T-GATE", "HEAD"); err != nil {
+					t.Fatal(err)
+				}
+				return PrepareWorktree(repo, WorktreeOptions{TaskID: "T-GATE", TaskStatus: "GATE_PASSED"})
+			},
+			verify: func(t *testing.T, repo, wtDir string) {
+				out, err := GitOutput(wtDir, "rev-parse", "--abbrev-ref", "HEAD")
+				if err != nil || strings.TrimSpace(out) != "wt/T-GATE" {
+					t.Fatalf("expected wt/T-GATE checked out, got %q err=%v", out, err)
+				}
+			},
+		},
+		{
+			name: "reuses existing branch for INTEGRATE_FAILED",
+			prepare: func(t *testing.T, repo string) (string, error) {
+				if err := GitRun(repo, "branch", "wt/T-INTEGRATE", "HEAD"); err != nil {
+					t.Fatal(err)
+				}
+				return PrepareWorktree(repo, WorktreeOptions{TaskID: "T-INTEGRATE", TaskStatus: "INTEGRATE_FAILED"})
+			},
+			verify: func(t *testing.T, repo, wtDir string) {
+				out, err := GitOutput(wtDir, "rev-parse", "--abbrev-ref", "HEAD")
+				if err != nil || strings.TrimSpace(out) != "wt/T-INTEGRATE" {
+					t.Fatalf("expected wt/T-INTEGRATE checked out, got %q err=%v", out, err)
+				}
+			},
+		},
+		{
+			name: "worktree add error propagates",
+			prepare: func(t *testing.T, repo string) (string, error) {
+				if err := GitRun(repo, "branch", "wt/T-ADD-FAIL", "HEAD"); err != nil {
+					t.Fatal(err)
+				}
+				other := filepath.Join(t.TempDir(), "other-wt")
+				if err := GitRun(repo, "worktree", "add", other, "wt/T-ADD-FAIL"); err != nil {
+					t.Fatal(err)
+				}
+				return PrepareWorktree(repo, WorktreeOptions{TaskID: "T-ADD-FAIL", TaskStatus: "GATE_PASSED"})
+			},
+			wantErr: "git worktree add",
+		},
+		{
+			name: "symlinks node_modules and skips existing link",
+			prepare: func(t *testing.T, repo string) (string, error) {
+				rootNM := filepath.Join(repo, "node_modules")
+				if err := os.MkdirAll(rootNM, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(rootNM, "dep.js"), []byte("module.exports = {};\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				wtDir, err := PrepareWorktree(repo, WorktreeOptions{TaskID: "T-NM", NeedsNodeModules: true})
+				if err != nil {
+					return "", err
+				}
+				if _, err := PrepareWorktree(repo, WorktreeOptions{TaskID: "T-NM", NeedsNodeModules: true, SkipWorker: true}); err != nil {
+					return "", err
+				}
+				return wtDir, nil
+			},
+			verify: func(t *testing.T, repo, wtDir string) {
+				link := filepath.Join(wtDir, "node_modules")
+				info, err := os.Lstat(link)
+				if err != nil || info.Mode()&os.ModeSymlink == 0 {
+					t.Fatalf("expected node_modules symlink, mode=%v err=%v", info.Mode(), err)
+				}
+				if data, err := os.ReadFile(filepath.Join(link, "dep.js")); err != nil || !strings.Contains(string(data), "module.exports") {
+					t.Fatalf("unexpected node_modules content %q err=%v", string(data), err)
+				}
+			},
+		},
+		{
+			name: "reusing existing worktree auto rebases onto upstream",
+			prepare: func(t *testing.T, repo string) (string, error) {
+				if _, err := PrepareWorktree(repo, WorktreeOptions{TaskID: "T-REUSE"}); err != nil {
+					return "", err
+				}
+				// Advance upstream after the worktree was created.
+				if err := os.WriteFile(filepath.Join(repo, "upstream2.txt"), []byte("up\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := GitRun(repo, "add", "upstream2.txt"); err != nil {
+					t.Fatal(err)
+				}
+				if err := GitRun(repo, "commit", "-m", "chore: upstream change"); err != nil {
+					t.Fatal(err)
+				}
+				return PrepareWorktree(repo, WorktreeOptions{TaskID: "T-REUSE"})
+			},
+			verify: func(t *testing.T, repo, wtDir string) {
+				repoHead, err := GitOutput(repo, "rev-parse", "HEAD")
+				if err != nil {
+					t.Fatal(err)
+				}
+				wtHead, err := GitOutput(wtDir, "rev-parse", "HEAD")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if strings.TrimSpace(repoHead) != strings.TrimSpace(wtHead) {
+					t.Fatalf("expected worktree at %s, got %s", strings.TrimSpace(repoHead), strings.TrimSpace(wtHead))
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := initTestGitRepo(t)
+			wtDir, err := tc.prepare(t, repo)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("PrepareWorktree: %v", err)
+			}
+			if tc.verify != nil {
+				tc.verify(t, repo, wtDir)
+			}
+		})
+	}
+}
+
+func TestCommitWorktree_TableDriven(t *testing.T) {
+	type testCase struct {
+		name    string
+		run     func(t *testing.T, repo string) (string, error)
+		wantErr string
+		verify  func(t *testing.T, repo, wtDir, hash string)
+	}
+	cases := []testCase{
+		{
+			name: "add failure propagates",
+			run: func(t *testing.T, repo string) (string, error) {
+				wtDir, err := PrepareWorktree(repo, WorktreeOptions{TaskID: "T-C-ADD"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return CommitWorktree(repo, wtDir, "T-C-ADD", "feat: x", []string{"missing.txt"})
+			},
+			wantErr: "git add in worktree",
+		},
+		{
+			name: "commit failure resets index",
+			run: func(t *testing.T, repo string) (string, error) {
+				wtDir, err := PrepareWorktree(repo, WorktreeOptions{TaskID: "T-C-COMMIT"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return CommitWorktree(repo, wtDir, "T-C-COMMIT", "feat: noop", []string{"README.md"})
+			},
+			wantErr: "git commit in worktree",
+		},
+		{
+			name: "no changed files and no unintegrated commit fails",
+			run: func(t *testing.T, repo string) (string, error) {
+				wtDir, err := PrepareWorktree(repo, WorktreeOptions{TaskID: "T-C-EMPTY"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return CommitWorktree(repo, wtDir, "T-C-EMPTY", "feat: empty", nil)
+			},
+			wantErr: "no changed files or unintegrated commit",
+		},
+		{
+			name: "changed files commit succeeds",
+			run: func(t *testing.T, repo string) (string, error) {
+				wtDir, err := PrepareWorktree(repo, WorktreeOptions{TaskID: "T-C-OK"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(wtDir, "new.txt"), []byte("ok\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return CommitWorktree(repo, wtDir, "T-C-OK", "feat: new", []string{"new.txt"})
+			},
+			verify: func(t *testing.T, repo, wtDir, hash string) {
+				if len(hash) < 7 {
+					t.Fatalf("expected full hash, got %q", hash)
+				}
+			},
+		},
+		{
+			name: "precommitted worktree succeeds without changed files",
+			run: func(t *testing.T, repo string) (string, error) {
+				wtDir, err := PrepareWorktree(repo, WorktreeOptions{TaskID: "T-C-PRE"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(wtDir, "pre.txt"), []byte("pre\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := GitRun(wtDir, "add", "pre.txt"); err != nil {
+					t.Fatal(err)
+				}
+				if err := GitRun(wtDir, "commit", "-m", "feat: pre"); err != nil {
+					t.Fatal(err)
+				}
+				return CommitWorktree(repo, wtDir, "T-C-PRE", "ignored", nil)
+			},
+			verify: func(t *testing.T, repo, wtDir, hash string) {
+				if len(hash) < 7 {
+					t.Fatalf("expected full hash, got %q", hash)
+				}
+			},
+		},
+		{
+			name: "rev-parse failure in non-git dir propagates",
+			run: func(t *testing.T, repo string) (string, error) {
+				wtDir, err := PrepareWorktree(repo, WorktreeOptions{TaskID: "T-C-RP"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(wtDir, "rp.txt"), []byte("rp\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := GitRun(wtDir, "add", "rp.txt"); err != nil {
+					t.Fatal(err)
+				}
+				if err := GitRun(wtDir, "commit", "-m", "feat: rp"); err != nil {
+					t.Fatal(err)
+				}
+				return CommitWorktree(repo, t.TempDir(), "T-C-RP", "ignored", nil)
+			},
+			wantErr: "worktree rev-parse HEAD",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := initTestGitRepo(t)
+			hash, err := tc.run(t, repo)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("CommitWorktree: %v", err)
+			}
+			if tc.verify != nil {
+				tc.verify(t, repo, "", hash)
+			}
+		})
+	}
+}
+
+func TestIntegrateWorktree_TableDriven(t *testing.T) {
+	type testCase struct {
+		name    string
+		run     func(t *testing.T, repo string, cleaned *[]string) (string, error)
+		wantErr string
+		verify  func(t *testing.T, repo string, cleaned []string)
+	}
+	cases := []testCase{
+		{
+			name: "commit failure propagates",
+			run: func(t *testing.T, repo string, _ *[]string) (string, error) {
+				wtDir, err := PrepareWorktree(repo, WorktreeOptions{TaskID: "T-I-COMMIT"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return IntegrateWorktree(repo, wtDir, "T-I-COMMIT", "feat: missing", []string{"missing.txt"}, nil)
+			},
+			wantErr: "git add in worktree",
+		},
+		{
+			name: "merge conflict propagates and leaves worktree",
+			run: func(t *testing.T, repo string, _ *[]string) (string, error) {
+				wtDir, err := PrepareWorktree(repo, WorktreeOptions{TaskID: "T-I-CONF"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(repo, "base.txt"), []byte("main\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := GitRun(repo, "add", "base.txt"); err != nil {
+					t.Fatal(err)
+				}
+				if err := GitRun(repo, "commit", "-m", "chore: main change"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(wtDir, "base.txt"), []byte("wt\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return IntegrateWorktree(repo, wtDir, "T-I-CONF", "feat: conflict", []string{"base.txt"}, nil)
+			},
+			wantErr: "merge --ff-only failed",
+			verify: func(t *testing.T, repo string, cleaned []string) {
+				if len(cleaned) != 0 {
+					t.Fatalf("expected no cleanup callbacks on merge failure, got %v", cleaned)
+				}
+				if _, err := os.Stat(filepath.Join(repo, ".worktrees", "T-I-CONF")); err != nil {
+					t.Fatalf("expected failed worktree to remain: %v", err)
+				}
+			},
+		},
+		{
+			name: "success commits merges and cleans up",
+			run: func(t *testing.T, repo string, cleaned *[]string) (string, error) {
+				wtDir, err := PrepareWorktree(repo, WorktreeOptions{TaskID: "T-I-OK"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(wtDir, "feature2.txt"), []byte("feature\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return IntegrateWorktree(repo, wtDir, "T-I-OK", "feat: feature2", []string{"feature2.txt"}, func(id string) {
+					*cleaned = append(*cleaned, id)
+				})
+			},
+			verify: func(t *testing.T, repo string, cleaned []string) {
+				if len(cleaned) != 1 || cleaned[0] != "T-I-OK" {
+					t.Fatalf("expected T-I-OK cleanup callback, got %v", cleaned)
+				}
+				if data, err := os.ReadFile(filepath.Join(repo, "feature2.txt")); err != nil || string(data) != "feature\n" {
+					t.Fatalf("expected feature2.txt merged, got %q err=%v", string(data), err)
+				}
+				if _, err := os.Stat(filepath.Join(repo, ".worktrees", "T-I-OK")); !os.IsNotExist(err) {
+					t.Fatalf("expected worktree removed, stat err=%v", err)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := initTestGitRepo(t)
+			var cleaned []string
+			hash, err := tc.run(t, repo, &cleaned)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("IntegrateWorktree: %v", err)
+				}
+				if hash == "" {
+					t.Fatal("expected non-empty integrated hash")
+				}
+			}
+			if tc.verify != nil {
+				tc.verify(t, repo, cleaned)
+			}
+		})
 	}
 }
