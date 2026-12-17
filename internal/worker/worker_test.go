@@ -286,6 +286,66 @@ func TestSandboxAndSecretHygiene(t *testing.T) {
 	}
 }
 
+func TestSanitizeWorkerEnvGoToolchainAllowlist(t *testing.T) {
+	rawEnv := []string{
+		"PATH=/usr/bin:/bin",
+		"GOPATH=/tmp/go",
+		"GOROOT=/usr/local/go",
+		"GOCACHE=/tmp/gocache",
+		"GOMODCACHE=/tmp/gomodcache",
+		"GOTOOLCHAIN=local",
+		"GOPROXY=https://proxy.golang.org",
+		"GOFLAGS=-mod=readonly",
+		"CGO_ENABLED=1",
+		"CGO_CFLAGS=-O2",
+		"GOOGLE_API_KEY=google-secret",
+		"GOOGLE_CLOUD_PROJECT=project-secret",
+		"GOGS_TOKEN=gogs-secret",
+		"GO_CUSTOM_VAR=should-be-dropped",
+	}
+	clean := SanitizeWorkerEnv(rawEnv, nil, nil)
+	joined := strings.Join(clean, "\n")
+	for _, want := range []string{"GOPATH=/tmp/go", "GOROOT=/usr/local/go", "GOCACHE=/tmp/gocache", "GOMODCACHE=/tmp/gomodcache", "GOTOOLCHAIN=local", "GOPROXY=https://proxy.golang.org", "GOFLAGS=-mod=readonly", "CGO_ENABLED=1", "CGO_CFLAGS=-O2"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected sanitized env to contain %q, got:\n%s", want, joined)
+		}
+	}
+	for _, forbid := range []string{"GOOGLE_API_KEY", "GOOGLE_CLOUD_PROJECT", "GOGS_TOKEN", "GO_CUSTOM_VAR"} {
+		if strings.Contains(joined, forbid) {
+			t.Fatalf("expected sanitized env to strip %q, got:\n%s", forbid, joined)
+		}
+	}
+}
+
+func TestCommandAdapterBuildWorkerEnvPreservesAgyRules(t *testing.T) {
+	adapter := &CommandAdapter{AdapterName: "env-test", Spec: RunnerSpec{Binary: "true"}}
+	env := adapter.buildWorkerEnv([]string{
+		"PATH=/usr/bin:/bin",
+		"GOPATH=/tmp/go",
+		"GOCACHE=/tmp/gocache",
+		"CGO_ENABLED=1",
+		"GOOGLE_API_KEY=google-secret",
+		"GOGS_TOKEN=gogs-secret",
+	}, []string{"rule-a", "rule-b"}, []string{"rule-c"})
+	joined := strings.Join(env, "\n")
+	for _, want := range []string{
+		"AGY_RULES_EXCLUDE=rule-a,rule-b",
+		"AGY_RULES_FORCE_INLINE=rule-c",
+		"GOPATH=/tmp/go",
+		"GOCACHE=/tmp/gocache",
+		"CGO_ENABLED=1",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected worker env to contain %q, got:\n%s", want, joined)
+		}
+	}
+	for _, forbid := range []string{"GOOGLE_API_KEY", "GOGS_TOKEN"} {
+		if strings.Contains(joined, forbid) {
+			t.Fatalf("expected worker env to strip %q, got:\n%s", forbid, joined)
+		}
+	}
+}
+
 type testMockWorkerAdapter struct {
 	name string
 }

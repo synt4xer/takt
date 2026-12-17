@@ -234,18 +234,20 @@ func executeTaskWithRetriesPhases(
 		workerStart := time.Now()
 		var lastMilestone string
 		workerOut, attemptUsage, runErr = runTaskWithAdapter(ctx, registry, runnerName, worker.RunRequest{
-			TaskID:      t.ID,
-			WorkDir:     wtDir,
-			Model:       model,
-			Thinking:    thinking,
-			Prompt:      prompt,
-			LogPath:     filepath.Join(repoRoot, ".agents", "logs", fmt.Sprintf("%s.log", t.ID)),
-			Timeout:     taskTimeout,
-			IdleTimeout: cfg.IdleTimeout,
-			Sandbox:     cfg.Sandbox,
-			Env:         env,
-			Attempt:     attempt,
-			MaxAttempts: plan.MaxAttempts,
+			TaskID:           t.ID,
+			WorkDir:          wtDir,
+			Model:            model,
+			Thinking:         thinking,
+			Prompt:           prompt,
+			LogPath:          filepath.Join(repoRoot, ".agents", "logs", fmt.Sprintf("%s.log", t.ID)),
+			Timeout:          taskTimeout,
+			IdleTimeout:      cfg.IdleTimeout,
+			Sandbox:          cfg.Sandbox,
+			Env:              env,
+			ExcludeRules:     p.ExcludeRules,
+			ForceInlineRules: p.ForceInlineRules,
+			Attempt:          attempt,
+			MaxAttempts:      plan.MaxAttempts,
 			OnProgress: func(milestone string) {
 				if !strings.EqualFold(cfg.Events, ui.EventFormatJSON) && milestone != "" && milestone != lastMilestone {
 					lastMilestone = milestone

@@ -115,19 +115,19 @@ func (c *CommandAdapter) prepareCommand(workerCtx context.Context, req RunReques
 	}
 	configureProcessGroupWithGrace(cmd, killGrace)
 
-	cmd.Env = c.buildWorkerEnv(req.Env)
+	cmd.Env = c.buildWorkerEnv(req.Env, req.ExcludeRules, req.ForceInlineRules)
 	if useStdin {
 		cmd.Stdin = strings.NewReader(req.Prompt)
 	}
 	return cmd, binary, killGrace, nil
 }
 
-func (c *CommandAdapter) buildWorkerEnv(reqEnv []string) []string {
+func (c *CommandAdapter) buildWorkerEnv(reqEnv, excludeRules, forceInlineRules []string) []string {
 	baseEnv := reqEnv
 	if len(baseEnv) == 0 {
 		baseEnv = os.Environ()
 	}
-	sanitized := SanitizeWorkerEnv(baseEnv, nil, nil)
+	sanitized := SanitizeWorkerEnv(baseEnv, excludeRules, forceInlineRules)
 	if len(c.Spec.EnvAllow) > 0 {
 		allowedSet := make(map[string]bool, len(c.Spec.EnvAllow))
 		for _, k := range c.Spec.EnvAllow {

@@ -49,21 +49,23 @@ func (m UsageMetrics) Summary() string {
 
 // RunRequest describes a single worker or verifier invocation.
 type RunRequest struct {
-	TaskID      string
-	WorkDir     string
-	Model       string
-	Thinking    string
-	Prompt      string
-	LogPath     string
-	Timeout     time.Duration
-	IdleTimeout time.Duration
-	KillGrace   time.Duration
-	Sandbox     bool
-	Env         []string
-	AuditMode   bool
-	Attempt     int
-	MaxAttempts int
-	OnProgress  func(milestone string)
+	TaskID           string
+	WorkDir          string
+	Model            string
+	Thinking         string
+	Prompt           string
+	LogPath          string
+	Timeout          time.Duration
+	IdleTimeout      time.Duration
+	KillGrace        time.Duration
+	Sandbox          bool
+	Env              []string
+	ExcludeRules     []string
+	ForceInlineRules []string
+	AuditMode        bool
+	Attempt          int
+	MaxAttempts      int
+	OnProgress       func(milestone string)
 }
 
 // RunResult captures the output and telemetry of a worker invocation.

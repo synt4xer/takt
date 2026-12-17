@@ -9,7 +9,6 @@ var allowedWorkerEnvExact = map[string]bool{
 	"PATH": true, "HOME": true, "USER": true, "LOGNAME": true, "SHELL": true,
 	"TERM": true, "LANG": true, "LC_ALL": true, "LC_CTYPE": true, "TZ": true,
 	"TMPDIR": true, "TMP": true, "TEMP": true,
-	"GOPATH": true, "GOROOT": true, "GOMODCACHE": true, "GOCACHE": true, "GOTOOLCHAIN": true, "CGO_ENABLED": true,
 	"CARGO_HOME": true, "RUSTUP_HOME": true,
 	"NPM_CONFIG_CACHE": true, "PNPM_HOME": true, "NODE_OPTIONS": true,
 	"UV_CACHE_DIR": true, "PIP_CACHE_DIR": true, "VIRTUAL_ENV": true,
@@ -18,11 +17,24 @@ var allowedWorkerEnvExact = map[string]bool{
 	"HTTP_PROXY": true, "HTTPS_PROXY": true, "NO_PROXY": true,
 	"http_proxy": true, "https_proxy": true, "no_proxy": true,
 	"ANTHROPIC_API_KEY": true, "OPENAI_API_KEY": true, "GEMINI_API_KEY": true,
-	"GOOGLE_API_KEY": true, "OPENROUTER_API_KEY": true, "GROQ_API_KEY": true,
+	"OPENROUTER_API_KEY": true, "GROQ_API_KEY": true,
 	"MISTRAL_API_KEY": true, "XAI_API_KEY": true, "DEEPSEEK_API_KEY": true,
 	"PI_CODING_AGENT_DIR": true,
 	"TOGETHER_API_KEY":    true, "OLLAMA_HOST": true,
 	"COLORTERM": true, "NO_COLOR": true, "CI": true,
+}
+
+var allowedGoEnvExact = map[string]bool{
+	"GOROOT": true, "GOPATH": true, "GOMODCACHE": true, "GOCACHE": true,
+	"GOPROXY": true, "GOPRIVATE": true, "GONOPROXY": true, "GONOSUMDB": true,
+	"GOSUMDB": true, "GOTOOLCHAIN": true, "GOFLAGS": true, "GOOS": true,
+	"GOARCH": true, "GOARM": true, "GOARM64": true, "GOAMD64": true,
+	"GO111MODULE": true, "GODEBUG": true, "GOGC": true, "GOMAXPROCS": true,
+	"GOMEMLIMIT": true, "GOWORK": true, "GOVERSION": true, "GOBIN": true,
+	"GOENV": true, "GOEXE": true, "GOEXPERIMENT": true, "GOINSECURE": true,
+	"GOGCCFLAGS": true, "GOHOSTARCH": true, "GOHOSTOS": true, "GOTMPDIR": true,
+	"GOMOD": true, "GO386": true, "GOMIPS": true, "GOMIPS64": true,
+	"GOPPC64": true, "GORISCV64": true, "GOWASM": true,
 }
 
 var deniedWorkerEnvExact = map[string]bool{
@@ -33,7 +45,7 @@ var deniedWorkerEnvExact = map[string]bool{
 }
 
 var deniedWorkerEnvPrefixes = []string{
-	"AWS_", "AZURE_", "GCP_", "GOOGLE_APPLICATION_CREDENTIALS", "KUBE", "STRIPE_", "TWILIO_", "SENDGRID_", "SUPABASE_", "VERCEL_", "NETLIFY_",
+	"AWS_", "AZURE_", "GCP_", "GOOGLE_", "GOGS_", "KUBE", "STRIPE_", "TWILIO_", "SENDGRID_", "SUPABASE_", "VERCEL_", "NETLIFY_",
 }
 
 var deniedWorkerEnvSuffixes = []string{
@@ -77,7 +89,7 @@ func SanitizeWorkerEnv(env []string, excludeRules, forceInlineRules []string) []
 			continue
 		}
 		if allowedWorkerEnvExact[key] || allowedWorkerEnvExact[upper] ||
-			strings.HasPrefix(upper, "GO") || strings.HasPrefix(upper, "CGO_") ||
+			allowedGoEnvExact[upper] || strings.HasPrefix(upper, "CGO_") ||
 			strings.HasPrefix(upper, "NODE_") || strings.HasPrefix(upper, "NPM_") ||
 			strings.HasPrefix(upper, "PNPM_") || strings.HasPrefix(upper, "YARN_") || strings.HasPrefix(upper, "BUN_") ||
 			strings.HasPrefix(upper, "CARGO_") || strings.HasPrefix(upper, "RUSTUP_") ||
