@@ -542,7 +542,7 @@ echo "stderr progress" >&2
 		t.Fatalf("expected streaming milestones, got none")
 	}
 	logData, err := os.ReadFile(logPath)
-	if err != nil || !strings.Contains(string(logData), "=== Attempt 1/3 (runner=custom-json") || !strings.Contains(string(logData), "[stderr] stderr progress") {
+	if err != nil || !strings.Contains(string(logData), "=== Attempt 1/3 (runner=custom-json, model=default, thinking=)") || !strings.Contains(string(logData), "[stderr] stderr progress") {
 		t.Fatalf("unexpected log file content: %q err=%v", string(logData), err)
 	}
 

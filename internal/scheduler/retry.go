@@ -237,7 +237,7 @@ func executeTaskWithRetriesPhases(
 			t.LastError = gate.TrimTailLines(lastErr.Error(), maxErrorTailLines)
 			break
 		}
-		fmt.Fprintf(cfg.logWriter(), "[%s] attempt %d/%d (runner=%s, model=%s, thinking=%s)\n", t.ID, attempt, plan.MaxAttempts, runnerName, model, thinking)
+		fmt.Fprintf(cfg.logWriter(), "[%s] attempt %d/%d (runner=%s, model=%s, thinking=%s)\n", t.ID, attempt, plan.MaxAttempts, runnerName, worker.DisplayModel(model), thinking)
 		tracker.MarkRunning(t.ID, attempt, thinking)
 		ctx, cancel := context.WithTimeout(parentCtx, taskTimeout)
 		var (
