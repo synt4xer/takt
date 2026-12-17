@@ -18,6 +18,31 @@ import (
 
 const MaxArchivedRuns = 20
 
+// TotalTokens returns input+output+cache_read+cache_write for u.
+// Token-only accounting: no USD pricing is applied.
+func TotalTokens(u worker.UsageMetrics) int64 {
+	return u.Input + u.Output + u.CacheRead + u.CacheWrite
+}
+
+// TotalTokensForReport sums TotalTokens across report tasks (its TotalUsage).
+func TotalTokensForReport(rep RunReport) int64 {
+	return TotalTokens(rep.TotalUsage)
+}
+
+// ExceedsMaxTokens reports whether u's total tokens exceed limit.
+// A non-positive limit means no budget is set and never exceeds.
+func ExceedsMaxTokens(u worker.UsageMetrics, limit int64) bool {
+	if limit <= 0 {
+		return false
+	}
+	return TotalTokens(u) > limit
+}
+
+// ExceedsMaxTokensForReport reports whether the report total exceeds limit.
+func ExceedsMaxTokensForReport(rep RunReport, limit int64) bool {
+	return ExceedsMaxTokens(rep.TotalUsage, limit)
+}
+
 // PhaseDurations records per-phase execution timings (in seconds) for a task.
 type PhaseDurations struct {
 	QueueWait     float64 `json:"queue_wait,omitempty"`
