@@ -36,6 +36,8 @@ type ContextFileSnapshot struct {
 	files       map[string]contextSnapshotEntry
 	packed      []string
 	packedReady bool
+	packMode    ContextPackMode
+	writable    []string
 }
 
 // CaptureContextFileSnapshot freezes the baseline contents of shared and task context files.
@@ -75,9 +77,18 @@ func (s *ContextFileSnapshot) PrefetchNeighborhood(cacheRoot, commitSHA string, 
 	if s == nil || s.packedReady || strings.TrimSpace(s.baselineDir) == "" {
 		return
 	}
-	s.packed = PackTaskContext(cacheRoot, s.baselineDir, commitSHA, t, sharedContext, DefaultNeighborhoodBudgetBytes)
+	s.packed = PackTaskContextWithMode(cacheRoot, s.baselineDir, commitSHA, t, sharedContext, DefaultNeighborhoodBudgetBytes, s.mode())
+	s.writable = t.WritableFiles
+	s.captureSpecs(s.writable)
 	s.captureSpecs(s.packed)
 	s.packedReady = true
+}
+
+func (s *ContextFileSnapshot) mode() ContextPackMode {
+	if s == nil || s.packMode == "" {
+		return ResolveContextPackModeFromEnv()
+	}
+	return NormalizeContextPackMode(string(s.packMode))
 }
 
 func (s *ContextFileSnapshot) appendContextFiles(b *strings.Builder, heading string, files []string) {
@@ -221,13 +232,19 @@ func BuildWorkerPromptPackedWithGuidanceSnapshot(t Task, sharedContext []string,
 	}
 
 	snapshot.appendContextFiles(&b, "Preloaded Context Files", t.ContextFiles)
+	snapshot.mode()
 	if !snapshot.packedReady {
-		snapshot.packed = PackTaskContext(cacheRoot, baselineDir, commitSHA, t, sharedContext, DefaultNeighborhoodBudgetBytes)
+		snapshot.writable = t.WritableFiles
+		snapshot.captureSpecs(snapshot.writable)
+		snapshot.packed = PackTaskContextWithMode(cacheRoot, baselineDir, commitSHA, t, sharedContext, DefaultNeighborhoodBudgetBytes, snapshot.mode())
 		snapshot.captureSpecs(snapshot.packed)
 		snapshot.packedReady = true
 	}
-	if len(snapshot.packed) > 0 {
-		snapshot.appendContextFiles(&b, "Prefetched Neighborhood Context", snapshot.packed)
+	if snapshot.mode() != ContextPackOff {
+		snapshot.appendWritablePreload(&b)
+	}
+	if snapshot.mode() != ContextPackOff && len(snapshot.packed) > 0 {
+		snapshot.appendPackedContextFiles(&b)
 	}
 
 	if len(t.Requirements) > 0 {
@@ -275,4 +292,47 @@ func trimTailLines(s string, maxLines int) string {
 		return s
 	}
 	return strings.Join(lines[len(lines)-maxLines:], "\n")
+}
+
+func (s *ContextFileSnapshot) appendWritablePreload(b *strings.Builder) {
+	entries := PreloadExistingWritableFiles(s.baselineDir, s.writable, s.mode())
+	if len(entries) == 0 {
+		return
+	}
+	b.WriteString("\n## Writable Files (Existing)\n")
+	for _, e := range entries {
+		fmt.Fprintf(b, "\n### %s", e.Path)
+		if e.IsSkeleton {
+			b.WriteString(" (skeleton — body omitted)")
+		}
+		b.WriteString("\n```\n")
+		b.WriteString(e.Content)
+		if !strings.HasSuffix(e.Content, "\n") {
+			b.WriteString("\n")
+		}
+		b.WriteString("```\n")
+	}
+}
+
+func (s *ContextFileSnapshot) appendPackedContextFiles(b *strings.Builder) {
+	b.WriteString("\n## Prefetched Neighborhood Context\n")
+	mode := s.mode()
+	for _, relPath := range s.packed {
+		norm := vcs.NormalizeRelPath(relPath)
+		entry, ok := s.files[norm]
+		if !ok || entry.err != nil {
+			continue
+		}
+		fmt.Fprintf(b, "\n### %s", relPath)
+		if mode == ContextPackSkeleton {
+			b.WriteString(" (skeleton)")
+		}
+		b.WriteString("\n```\n")
+		content := PackedContentForFile(relPath, entry.data, mode)
+		b.WriteString(content)
+		if !strings.HasSuffix(content, "\n") {
+			b.WriteString("\n")
+		}
+		b.WriteString("```\n")
+	}
 }

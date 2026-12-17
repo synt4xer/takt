@@ -401,3 +401,27 @@ func TestBuildPackageDurationMapP75(t *testing.T) {
 		t.Fatalf("expected empty map for missing history file, got %v", missing)
 	}
 }
+
+func TestTotalTokensAndExceedsMaxTokens(t *testing.T) {
+	u := worker.UsageMetrics{Input: 100, Output: 50, CacheRead: 30, CacheWrite: 20}
+	if got := TotalTokens(u); got != 200 {
+		t.Fatalf("TotalTokens=%d want 200", got)
+	}
+	if ExceedsMaxTokens(u, 200) {
+		t.Fatalf("equal to limit should not exceed")
+	}
+	if !ExceedsMaxTokens(u, 199) {
+		t.Fatalf("200 > 199 should exceed")
+	}
+	if ExceedsMaxTokens(u, 0) || ExceedsMaxTokens(u, -5) {
+		t.Fatalf("non-positive limit means no budget")
+	}
+	zero := worker.UsageMetrics{}
+	if TotalTokens(zero) != 0 || ExceedsMaxTokens(zero, 1) {
+		t.Fatalf("zero usage should be 0 and not exceed positive limit")
+	}
+	rep := RunReport{TotalUsage: u}
+	if TotalTokensForReport(rep) != 200 || ExceedsMaxTokensForReport(rep, 100) != true || ExceedsMaxTokensForReport(rep, 0) != false {
+		t.Fatalf("report helpers mismatch: total=%d", TotalTokensForReport(rep))
+	}
+}
