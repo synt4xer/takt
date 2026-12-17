@@ -11,6 +11,54 @@ import (
 	"time"
 )
 
+func TestUsageMetricsSummary_TableDriven(t *testing.T) {
+	cases := []struct {
+		name string
+		u    UsageMetrics
+		want string
+	}{
+		{"zero", UsageMetrics{}, ""},
+		{"with data", UsageMetrics{Input: 100, Output: 50, CacheRead: 100}, "in=100 out=50 cache=50%"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.u.Summary(); got != tc.want {
+				t.Errorf("Summary() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPiAdapterBinaryNameAndConfigureProcessGroup(t *testing.T) {
+	a := &PiAdapter{}
+	if got := a.BinaryName(); got != "pi" {
+		t.Fatalf("PiAdapter.BinaryName() = %q, want %q", got, "pi")
+	}
+
+	cmd := exec.Command("sh", "-c", "sleep 10")
+	ConfigureProcessGroup(cmd)
+	if cmd.SysProcAttr == nil || !cmd.SysProcAttr.Setpgid {
+		t.Fatalf("expected Setpgid=true, got %+v", cmd.SysProcAttr)
+	}
+	if cmd.WaitDelay != 2*time.Second {
+		t.Fatalf("expected WaitDelay=2s, got %v", cmd.WaitDelay)
+	}
+	if cmd.Cancel == nil {
+		t.Fatal("expected non-nil Cancel func")
+	}
+	if err := cmd.Cancel(); err != nil {
+		t.Fatalf("Cancel() with nil Process should return nil, got %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	bgCmd := exec.CommandContext(ctx, "sh", "-c", "sleep 10")
+	ConfigureProcessGroup(bgCmd)
+	if err := bgCmd.Run(); err == nil {
+		t.Fatal("expected canceled process group command to return error")
+	}
+}
+
 func TestFormatPiJSONEvent(t *testing.T) {
 	cases := []struct {
 		name     string

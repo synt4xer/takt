@@ -7,6 +7,33 @@ import (
 	"time"
 )
 
+func TestRateLimiter_AcquireReleaseAndCooldown(t *testing.T) {
+	rl := NewRateLimiter(2)
+	rl.AcquireSlot()
+	rl.AcquireSlot()
+	rl.ReleaseSlot()
+	rl.ReleaseSlot()
+
+	// No cooldown active: returns immediately
+	rl.WaitIfCoolingDown()
+
+	// Short cooldown test
+	rl.mu.Lock()
+	rl.cooldownUntil = time.Now().Add(15 * time.Millisecond)
+	rl.mu.Unlock()
+	start := time.Now()
+	rl.WaitIfCoolingDown()
+	if time.Since(start) < 10*time.Millisecond {
+		t.Fatalf("expected WaitIfCoolingDown to block briefly")
+	}
+
+	_ = rl.RecordRateLimit()
+	if rl.ActiveLimit() != 1 {
+		t.Fatalf("expected ActiveLimit halved to 1, got %d", rl.ActiveLimit())
+	}
+	rl.RecordSuccess()
+}
+
 func TestRateLimiterPerRunnerCooldownIsolation(t *testing.T) {
 	rl := NewRateLimiter(2)
 
