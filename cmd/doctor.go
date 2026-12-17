@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -365,8 +366,37 @@ func RunDoctor(ctx context.Context, opts DoctorOptions) DoctorReport {
 		prober = execRunnerProber{}
 	}
 	targetRunners := selectDoctorRunners(opts, loadedPlan, registry)
-	for _, rName := range targetRunners {
-		diag := diagnoseRunnerWithProber(ctx, registry, rName, opts.ProbeVersion, opts.ProbeTimeout, prober)
+	var activeSet map[string]bool
+	if opts.AllRunners {
+		activeRunners := selectActiveDoctorRunners(opts, loadedPlan, registry)
+		activeSet = make(map[string]bool, len(activeRunners))
+		for _, n := range activeRunners {
+			activeSet[strings.ToLower(strings.TrimSpace(n))] = true
+		}
+		seen := make(map[string]bool, len(targetRunners))
+		for _, n := range targetRunners {
+			seen[strings.ToLower(strings.TrimSpace(n))] = true
+		}
+		for _, n := range activeRunners {
+			key := strings.ToLower(strings.TrimSpace(n))
+			if key == "" || seen[key] {
+				continue
+			}
+			seen[key] = true
+			targetRunners = append(targetRunners, key)
+		}
+	}
+
+	diagnostics := diagnoseRunnersConcurrently(ctx, registry, targetRunners, opts.ProbeVersion, opts.ProbeTimeout, prober)
+	availableRunners := 0
+	for _, diag := range diagnostics {
+		if diag.Available {
+			availableRunners++
+		}
+		if opts.AllRunners && !diag.Available && diag.Status == DoctorError && !activeSet[strings.ToLower(strings.TrimSpace(diag.Name))] {
+			diag.Status = DoctorInfo
+			diag.Message = "optional runner not installed: " + diag.Message
+		}
 		report.Runners = append(report.Runners, diag)
 		switch diag.Status {
 		case DoctorOK:
@@ -378,6 +408,15 @@ func RunDoctor(ctx context.Context, opts DoctorOptions) DoctorReport {
 		case DoctorInfo:
 			report.Summary.Info++
 		}
+	}
+	if opts.AllRunners && availableRunners == 0 {
+		addCheck(DoctorCheck{
+			Category:   "runners",
+			Name:       "all_runners",
+			Status:     DoctorError,
+			Message:    "no runner binaries are available",
+			Suggestion: "install at least one supported runner CLI (e.g. pi) or configure a custom runner",
+		})
 	}
 
 	report.Healthy = report.Summary.Error == 0
@@ -410,6 +449,97 @@ func selectDoctorRunners(opts DoctorOptions, p *plan.Plan, registry *worker.Regi
 		return collectNeededRunners(Config{Runner: "pi"}, p)
 	}
 	return []string{"pi"}
+}
+
+// selectActiveDoctorRunners resolves the runner(s) required by the plan or CLI
+// configuration, ignoring --all-runners.
+func selectActiveDoctorRunners(opts DoctorOptions, p *plan.Plan, registry *worker.Registry) []string {
+	opts.AllRunners = false
+	return selectDoctorRunners(opts, p, registry)
+}
+
+type cachedLookPathCall struct {
+	done chan struct{}
+	path string
+	err  error
+}
+
+type cachedVersionCall struct {
+	done chan struct{}
+	out  string
+	err  error
+}
+
+// probeDeduper caches binary lookup and version probes keyed by binary name and
+// resolved path so shared binaries are probed only once.
+type probeDeduper struct {
+	prober   runnerProber
+	mu       sync.Mutex
+	lookups  map[string]*cachedLookPathCall
+	versions map[string]*cachedVersionCall
+}
+
+func newProbeDeduper(prober runnerProber) *probeDeduper {
+	return &probeDeduper{
+		prober:   prober,
+		lookups:  make(map[string]*cachedLookPathCall),
+		versions: make(map[string]*cachedVersionCall),
+	}
+}
+
+func (d *probeDeduper) LookPath(name string) (string, error) {
+	d.mu.Lock()
+	if call, ok := d.lookups[name]; ok {
+		d.mu.Unlock()
+		<-call.done
+		return call.path, call.err
+	}
+	call := &cachedLookPathCall{done: make(chan struct{})}
+	d.lookups[name] = call
+	d.mu.Unlock()
+
+	call.path, call.err = d.prober.LookPath(name)
+	close(call.done)
+	return call.path, call.err
+}
+
+func (d *probeDeduper) ProbeVersion(ctx context.Context, bin string, timeout time.Duration) (string, error) {
+	d.mu.Lock()
+	if call, ok := d.versions[bin]; ok {
+		d.mu.Unlock()
+		<-call.done
+		return call.out, call.err
+	}
+	call := &cachedVersionCall{done: make(chan struct{})}
+	d.versions[bin] = call
+	d.mu.Unlock()
+
+	call.out, call.err = d.prober.ProbeVersion(ctx, bin, timeout)
+	close(call.done)
+	return call.out, call.err
+}
+
+// diagnoseRunnersConcurrently probes all runners in parallel and returns
+// diagnostics in the same order as names.
+func diagnoseRunnersConcurrently(ctx context.Context, registry *worker.Registry, names []string, probeVersion bool, timeout time.Duration, prober runnerProber) []RunnerDiagnostic {
+	if prober == nil {
+		prober = execRunnerProber{}
+	}
+	diags := make([]RunnerDiagnostic, len(names))
+	if len(names) == 0 {
+		return diags
+	}
+	deduper := newProbeDeduper(prober)
+	var wg sync.WaitGroup
+	for i, name := range names {
+		wg.Add(1)
+		go func(idx int, runnerName string) {
+			defer wg.Done()
+			diags[idx] = diagnoseRunnerWithProber(ctx, registry, runnerName, probeVersion, timeout, deduper)
+		}(i, name)
+	}
+	wg.Wait()
+	return diags
 }
 
 func diagnoseRunner(ctx context.Context, registry *worker.Registry, name string, probeVersion bool, timeout time.Duration) RunnerDiagnostic {
