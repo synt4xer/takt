@@ -10,6 +10,7 @@ Use when planning, validating, running, recovering, or auditing `.agents/PLAN.js
 ## 1. Preflight & Author `.agents/PLAN.json`
 
 - Bootstrap repo defaults once with `takt init` (generates `.agents/orchestrator.json`), or run `takt doctor` if runner, git, or sandbox readiness is unverified.
+- Scaffold a starter plan with `takt new "<goal>" [--plan path] [--branch name]` (auto-detects `base_commit` and project checks), or author directly in `.json`, `.jsonc`, or `.yaml`/`.yml` (note: runtime updates write formatted JSON).
 - Inspect target files before authoring tasks; set a `feature_branch` (anything except `main`/`master` unless `allow_main` or `policy` is configured; respect any repo `policy.branch_pattern` / `policy.forbidden_terms`).
 - Keep `writable_files` disjoint across parallel tasks or serialize dependencies with `depends_on`; slice `context_files` (`path:start-end` or `path#Symbol`); prefer `low`/`medium` `thinking` and fast `targeted_checks` (set `non_testable: true` for non-testable code tasks).
 - Configure defaults in `.agents/orchestrator.json` or per-plan/task overrides: `runner` (auto-detected if empty; `pi`, `opencode`, `commandcode`, `kiro`, `kilo`, `cursor`, `copilot`, `claude`, `codex`, or custom), `default_model`/`model`, `fallback_runner`/`fallback_model`, `escalation_model`/`escalation_chain`, `auditor_runner`/`auditor_model`, `shared_context`, `wave_checks`, `final_checks`, `worktree_copies`, `worktree_setup_cmd`.

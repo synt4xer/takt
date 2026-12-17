@@ -12,7 +12,7 @@
 
 **One orchestrator. Any coding agent. Verified before merge.**
 
-`takt` is a *runner-agnostic orchestrator*. Executes multi-task plans from `.agents/PLAN.json` using the CLI coding agents you already have installed. Every task runs in an isolated `git worktree`, passes deterministic checks, and merges onto your feature branch.
+`takt` is a *runner-agnostic orchestrator*. Executes multi-task plans (`.json`, `.jsonc`, `.yaml`/`.yml`) from `.agents/PLAN.json` using the CLI coding agents you already have installed. Every task runs in an isolated `git worktree`, passes deterministic checks, and merges onto your feature branch.
 
 ## Why takt
 
@@ -47,8 +47,8 @@ When `--runner` and `runner` are omitted, `takt` picks the first installed built
 
 1. **Preflight & optimize:** Validate runners, scopes, and DAGs before execution with `takt doctor`, `takt check`, `takt lint`, `takt plan-optimize`, and `--dry-run` (using `.agents/history.jsonl` to recommend timeouts, models, and bottlenecks).
 2. **Schedule & isolate:** Rank ready DAG or wave tasks by critical-path depth and downstream fan-out up to `--concurrency`, skipping `writable_files` overlaps and running each task in its own `.worktrees/<id>` sandbox.
-3. **Execute & recover:** Escalate `thinking` (`low` to `medium` to `high`) and switch models or runners on retry with cache-friendly prompt prefixes, while backing off automatically on HTTP `429` or quota errors.
-4. **Gate & integrate:** Before merging onto `feature_branch`, block `.agents/` edits and out-of-scope files, run auto-detected formatters, test-diff checks (Go, TS/JS, Python, Rust), `targeted_checks`, and optional `auditor_runner` reviews—then run `wave_checks` (skipping redundant ones) and `final_checks` after integration.
+3. **Execute & recover:** Escalate `thinking` (`low` to `medium` to `high`) and switch models or runners on retry with cache-friendly prompt prefixes, auto-reset corrupted worktrees or inject structured diagnostics, and back off automatically on HTTP `429` or quota errors.
+4. **Gate & integrate:** Before merging onto `feature_branch`, block `.agents/` edits and out-of-scope files, run auto-detected formatters, test-diff checks (Go, TS/JS, Python, Rust, etc.), `targeted_checks`, and optional `auditor_runner` reviews—then run `wave_checks` (skipping redundant ones) and `final_checks` after integration.
 
 ## Quick start
 
@@ -67,10 +67,11 @@ make build    # builds ./takt
 make install  # installs into $(go env GOPATH)/bin
 ```
 
-Initialize `.agents/orchestrator.json`, check available runners, and run a plan:
+Initialize `.agents/orchestrator.json`, scaffold a starter plan, check available runners, and run it:
 
 ```bash
 takt init
+takt new "add rate limiting middleware"
 takt doctor --all-runners
 takt check
 takt --runner opencode --concurrency 3
