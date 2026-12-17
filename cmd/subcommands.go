@@ -63,6 +63,11 @@ func runRetryWithDeps(out io.Writer, planPath string, reset bool, rawTaskID stri
 	if err != nil {
 		return fmt.Errorf("getwd: %w", err)
 	}
+	unlock, err := vcs.AcquireOrchestratorLock(repoRoot)
+	if err != nil {
+		return fmt.Errorf("orchestrator lock already held by another running takt process: %w", err)
+	}
+	defer unlock()
 	p, err := deps.loadPlan(repoRoot, planPath)
 	if err != nil {
 		return err
@@ -119,6 +124,11 @@ func runApproveScopeWithDeps(out io.Writer, planPath, rawTaskID, rawFile string,
 	if err != nil {
 		return fmt.Errorf("getwd: %w", err)
 	}
+	unlock, err := vcs.AcquireOrchestratorLock(repoRoot)
+	if err != nil {
+		return fmt.Errorf("orchestrator lock already held by another running takt process: %w", err)
+	}
+	defer unlock()
 	p, err := deps.loadPlan(repoRoot, planPath)
 	if err != nil {
 		return err
@@ -343,6 +353,13 @@ func runPlanOptimizeWithDeps(out io.Writer, planPath string, writeOut, asJSON bo
 	repoRoot, err := deps.getwd()
 	if err != nil {
 		return fmt.Errorf("getwd: %w", err)
+	}
+	if writeOut {
+		unlock, err := vcs.AcquireOrchestratorLock(repoRoot)
+		if err != nil {
+			return fmt.Errorf("orchestrator lock already held by another running takt process: %w", err)
+		}
+		defer unlock()
 	}
 	p, err := deps.loadPlan(repoRoot, planPath)
 	if err != nil {
