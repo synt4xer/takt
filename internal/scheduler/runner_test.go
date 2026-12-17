@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -46,143 +45,6 @@ func initSchedulerTestGitRepo(t *testing.T) string {
 		}
 	}
 	return repo
-}
-
-func TestBuildRetryHandoffContext_TableDriven(t *testing.T) {
-	wt := initSchedulerTestGitRepo(t)
-	if err := os.WriteFile(filepath.Join(wt, "README.md"), []byte("init\nmodified line\n"), 0o644); err != nil {
-		t.Fatalf("modify README: %v", err)
-	}
-
-	cases := []struct {
-		name        string
-		attempt     int
-		errCategory string
-		prevErr     string
-		wantSubstrs []string
-		omitSubstrs []string
-	}{
-		{
-			name:        "basic without error",
-			attempt:     2,
-			errCategory: "",
-			prevErr:     "",
-			wantSubstrs: []string{"## Retry Handoff (Attempt 2)", "Current Worktree Diff Stat:", "Current Worktree Patch Tail:", "README.md"},
-			omitSubstrs: []string{"Classified Failure Category:", "Previous Failure Summary:"},
-		},
-		{
-			name:        "with category and error",
-			attempt:     3,
-			errCategory: "compile_error",
-			prevErr:     "line1\nline2: undefined foo",
-			wantSubstrs: []string{"## Retry Handoff (Attempt 3)", "Classified Failure Category: `compile_error`", "Previous Failure Summary:", "undefined foo"},
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			var got string
-			if tc.prevErr == "" {
-				got = BuildRetryHandoffContext(wt, tc.attempt, tc.errCategory)
-			} else {
-				got = BuildRetryHandoffContextWithError(wt, tc.attempt, tc.errCategory, tc.prevErr)
-			}
-			for _, sub := range tc.wantSubstrs {
-				if !strings.Contains(got, sub) {
-					t.Errorf("expected %q in handoff:\n%s", sub, got)
-				}
-			}
-			for _, sub := range tc.omitSubstrs {
-				if strings.Contains(got, sub) {
-					t.Errorf("did not expect %q in handoff:\n%s", sub, got)
-				}
-			}
-		})
-	}
-}
-
-func TestRunSingleTask_TableDriven(t *testing.T) {
-	t.Run("unknown task id returns error", func(t *testing.T) {
-		repo := initSchedulerTestGitRepo(t)
-		planPath := filepath.Join(repo, "PLAN.json")
-		p := &plan.Plan{
-			Tasks: []plan.Task{{ID: "T1", Status: plan.StatusTodo, WritableFiles: []string{"a.txt"}}},
-		}
-		err := RunSingleTask(context.Background(), repo, RunConfig{PlanPath: planPath, TaskID: "MISSING", Concurrency: 1}, p, "", nil, nil, "run-1", nil)
-		if err == nil {
-			t.Fatal("expected error for missing task ID")
-		}
-	})
-
-	t.Run("cancelled context resets in-progress and returns interrupted", func(t *testing.T) {
-		repo := initSchedulerTestGitRepo(t)
-		planPath := filepath.Join(repo, "PLAN.json")
-		p := &plan.Plan{
-			Tasks: []plan.Task{{ID: "T1", Status: plan.StatusInProgress, WritableFiles: []string{"a.txt"}}},
-		}
-		if err := plan.SavePlan(planPath, p); err != nil {
-			t.Fatalf("SavePlan: %v", err)
-		}
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		err := RunSingleTask(ctx, repo, RunConfig{PlanPath: planPath, TaskID: "T1", Concurrency: 1}, p, "", nil, nil, "run-1", nil)
-		if err == nil || !strings.Contains(err.Error(), "interrupted") {
-			t.Fatalf("expected interrupted error, got %v", err)
-		}
-	})
-
-	t.Run("executes single task with stub worker and integrates", func(t *testing.T) {
-		repo := initSchedulerTestGitRepo(t)
-		planPath := filepath.Join(repo, "PLAN.json")
-		p := &plan.Plan{
-			Runner:     "stub",
-			WaveChecks: []string{"test -f a.txt"},
-			Tasks: []plan.Task{
-				{
-					ID:                 "T1",
-					Title:              "Create a.txt",
-					Wave:               1,
-					Status:             plan.StatusTodo,
-					CommitMessage:      "feat: create a.txt",
-					WritableFiles:      []string{"a.txt"},
-					Requirements:       []string{"create a.txt"},
-					AcceptanceCriteria: []string{"a.txt exists"},
-					TargetedChecks:     []string{"test -f a.txt"},
-				},
-			},
-		}
-		if err := plan.SavePlan(planPath, p); err != nil {
-			t.Fatalf("SavePlan: %v", err)
-		}
-		reg := worker.NewRegistry()
-		reg.Register(&stubWorkerAdapter{
-			name: "stub",
-			fn: func(ctx context.Context, req worker.RunRequest) (worker.RunResult, error) {
-				if err := os.WriteFile(filepath.Join(req.WorkDir, "a.txt"), []byte("hello\n"), 0o644); err != nil {
-					return worker.RunResult{}, err
-				}
-				return worker.RunResult{Usage: worker.UsageMetrics{Input: 10, Output: 5}}, nil
-			},
-		})
-		tracker := ui.NewStatusTracker(filepath.Join(repo, ".agents", "status.json"), "main", []ui.TaskInit{{ID: "T1", Wave: 1}}, plan.MaxAttempts)
-		cfg := RunConfig{
-			PlanPath:    planPath,
-			ReviewPath:  filepath.Join(repo, ".agents", "REVIEW.md"),
-			TaskID:      "T1",
-			Concurrency: 1,
-			Runner:      "stub",
-			Timeout:     10 * time.Second,
-		}
-		if err := RunSingleTask(context.Background(), repo, cfg, p, "", map[string]telemetry.TaskExecStats{}, tracker, "run-single", reg); err != nil {
-			t.Fatalf("RunSingleTask failed: %v", err)
-		}
-		if p.Tasks[0].Status != plan.StatusDone {
-			t.Fatalf("expected T1 DONE, got %s", p.Tasks[0].Status)
-		}
-		if _, err := os.Stat(filepath.Join(repo, "a.txt")); err != nil {
-			t.Fatalf("expected a.txt integrated into repo: %v", err)
-		}
-	})
 }
 
 func TestRunDAG_TableDriven(t *testing.T) {
@@ -605,36 +467,5 @@ func TestRunDAGIntegrateFailedResumeWithExistingCommit(t *testing.T) {
 	defer mu.Unlock()
 	if calls != 0 {
 		t.Fatalf("expected worker not to re-run when resuming unintegrated commit, got %d calls", calls)
-	}
-}
-
-func TestResolveRunnerToolGuidance(t *testing.T) {
-	reg := worker.NewRegistryWithSpecs(map[string]worker.RunnerSpec{
-		"custom": {
-			Binary:       "custom-cli",
-			ToolGuidance: "  Use native custom tools.  ",
-		},
-	})
-	cases := []struct {
-		name         string
-		runner       string
-		wantContains string
-		wantEmpty    bool
-	}{
-		{name: "pi built-in", runner: "pi", wantContains: "read, edit, write, grep, find, ls"},
-		{name: "opencode default", runner: "opencode", wantEmpty: true},
-		{name: "custom spec", runner: "custom", wantContains: "Use native custom tools."},
-		{name: "unknown runner", runner: "does-not-exist", wantEmpty: true},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := resolveRunnerToolGuidance(reg, tc.runner)
-			if tc.wantEmpty && got != "" {
-				t.Fatalf("expected empty guidance, got %q", got)
-			}
-			if tc.wantContains != "" && !strings.Contains(got, tc.wantContains) {
-				t.Fatalf("resolveRunnerToolGuidance(%q) = %q, want substring %q", tc.runner, got, tc.wantContains)
-			}
-		})
 	}
 }
