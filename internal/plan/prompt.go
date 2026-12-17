@@ -25,8 +25,85 @@ CHECKS: <short pass/fail summary>
 BLOCKER: <none or concise reason>
 `
 
+type contextSnapshotEntry struct {
+	data []byte
+	err  error
+}
+
+// ContextFileSnapshot holds the immutable baseline contents for shared and task context files.
+type ContextFileSnapshot struct {
+	baselineDir string
+	files       map[string]contextSnapshotEntry
+	packed      []string
+	packedReady bool
+}
+
+// CaptureContextFileSnapshot freezes the baseline contents of shared and task context files.
+func CaptureContextFileSnapshot(baselineDir string, sharedContext, contextFiles []string) *ContextFileSnapshot {
+	s := &ContextFileSnapshot{
+		baselineDir: baselineDir,
+		files:       make(map[string]contextSnapshotEntry),
+	}
+	s.captureSpecs(sharedContext)
+	s.captureSpecs(contextFiles)
+	return s
+}
+
+func (s *ContextFileSnapshot) captureSpecs(files []string) {
+	if s == nil {
+		return
+	}
+	for _, cf := range files {
+		relPath, _, _, _, _, err := ParseContextSpec(cf)
+		if err != nil {
+			continue
+		}
+		norm := vcs.NormalizeRelPath(relPath)
+		if norm == "" {
+			continue
+		}
+		if _, ok := s.files[norm]; ok {
+			continue
+		}
+		data, readErr := os.ReadFile(filepath.Join(s.baselineDir, filepath.FromSlash(norm)))
+		s.files[norm] = contextSnapshotEntry{data: data, err: readErr}
+	}
+}
+
+// PrefetchNeighborhood freezes the prefetched neighborhood context list and contents once.
+func (s *ContextFileSnapshot) PrefetchNeighborhood(cacheRoot, commitSHA string, t Task, sharedContext []string) {
+	if s == nil || s.packedReady || strings.TrimSpace(s.baselineDir) == "" {
+		return
+	}
+	s.packed = PackTaskContext(cacheRoot, s.baselineDir, commitSHA, t, sharedContext, DefaultNeighborhoodBudgetBytes)
+	s.captureSpecs(s.packed)
+	s.packedReady = true
+}
+
+func (s *ContextFileSnapshot) appendContextFiles(b *strings.Builder, heading string, files []string) {
+	if s == nil {
+		AppendContextFiles(b, "", heading, files)
+		return
+	}
+	renderContextFiles(b, heading, files, func(norm string) ([]byte, error) {
+		if entry, ok := s.files[norm]; ok {
+			return entry.data, entry.err
+		}
+		return nil, fmt.Errorf("context file %s not captured in baseline snapshot", norm)
+	})
+}
+
 // AppendContextFiles renders preloaded context files into b with line numbers and 24KB UTF-8 safe truncation.
 func AppendContextFiles(b *strings.Builder, worktreeDir, heading string, files []string) {
+	if strings.TrimSpace(worktreeDir) == "" {
+		worktreeDir = "."
+	}
+	renderContextFiles(b, heading, files, func(norm string) ([]byte, error) {
+		return os.ReadFile(filepath.Join(worktreeDir, filepath.FromSlash(norm)))
+	})
+}
+
+func renderContextFiles(b *strings.Builder, heading string, files []string, readFile func(norm string) ([]byte, error)) {
 	if len(files) == 0 {
 		return
 	}
@@ -40,8 +117,7 @@ func AppendContextFiles(b *strings.Builder, worktreeDir, heading string, files [
 			continue
 		}
 		norm := vcs.NormalizeRelPath(relPath)
-		fullPath := filepath.Join(worktreeDir, filepath.FromSlash(norm))
-		data, err := os.ReadFile(fullPath)
+		data, err := readFile(norm)
 		if err != nil {
 			b.WriteString(fmt.Sprintf("### Context File: %s\n(unreadable: %v)\n\n", norm, err))
 			continue
@@ -105,6 +181,25 @@ func BuildWorkerPromptPackedWithGuidance(t Task, sharedContext []string, baselin
 	if strings.TrimSpace(baselineDir) == "" {
 		baselineDir = worktreeDir
 	}
+	snapshot := CaptureContextFileSnapshot(baselineDir, sharedContext, t.ContextFiles)
+	return BuildWorkerPromptPackedWithGuidanceSnapshot(t, sharedContext, snapshot, baselineDir, worktreeDir, cacheRoot, commitSHA, feedback, retryContext, toolGuidance)
+}
+
+// BuildWorkerPromptPackedWithGuidanceSnapshot builds a prompt from a frozen baseline snapshot
+// so retries reuse byte-identical baseline context regardless of later filesystem changes.
+func BuildWorkerPromptPackedWithGuidanceSnapshot(t Task, sharedContext []string, snapshot *ContextFileSnapshot, baselineDir, worktreeDir, cacheRoot, commitSHA, feedback, retryContext, toolGuidance string) (string, error) {
+	if strings.TrimSpace(baselineDir) == "" {
+		if snapshot != nil {
+			baselineDir = snapshot.baselineDir
+		}
+		if strings.TrimSpace(baselineDir) == "" {
+			baselineDir = worktreeDir
+		}
+	}
+	if snapshot == nil {
+		snapshot = CaptureContextFileSnapshot(baselineDir, sharedContext, t.ContextFiles)
+	}
+
 	var b strings.Builder
 	b.WriteString(staticPromptPrefix)
 	if trimmed := strings.TrimSpace(toolGuidance); trimmed != "" {
@@ -113,7 +208,7 @@ func BuildWorkerPromptPackedWithGuidance(t Task, sharedContext []string, baselin
 		b.WriteString("\n")
 	}
 
-	AppendContextFiles(&b, baselineDir, "Shared Context", sharedContext)
+	snapshot.appendContextFiles(&b, "Shared Context", sharedContext)
 
 	b.WriteString("\n## Task Identity\n")
 	b.WriteString(fmt.Sprintf("- ID: %s\n", t.ID))
@@ -125,9 +220,14 @@ func BuildWorkerPromptPackedWithGuidance(t Task, sharedContext []string, baselin
 		b.WriteString(fmt.Sprintf("- %s\n", vcs.NormalizeAllowlistEntry(f)))
 	}
 
-	AppendContextFiles(&b, baselineDir, "Preloaded Context Files", t.ContextFiles)
-	if packed := PackTaskContext(cacheRoot, baselineDir, commitSHA, t, sharedContext, DefaultNeighborhoodBudgetBytes); len(packed) > 0 {
-		AppendContextFiles(&b, baselineDir, "Prefetched Neighborhood Context", packed)
+	snapshot.appendContextFiles(&b, "Preloaded Context Files", t.ContextFiles)
+	if !snapshot.packedReady {
+		snapshot.packed = PackTaskContext(cacheRoot, baselineDir, commitSHA, t, sharedContext, DefaultNeighborhoodBudgetBytes)
+		snapshot.captureSpecs(snapshot.packed)
+		snapshot.packedReady = true
+	}
+	if len(snapshot.packed) > 0 {
+		snapshot.appendContextFiles(&b, "Prefetched Neighborhood Context", snapshot.packed)
 	}
 
 	if len(t.Requirements) > 0 {
@@ -150,14 +250,16 @@ func BuildWorkerPromptPackedWithGuidance(t Task, sharedContext []string, baselin
 		b.WriteString("\n")
 	}
 
-	if strings.TrimSpace(t.LastError) != "" {
+	retryTrimmed := strings.TrimSpace(retryContext)
+	retryIncludesError := strings.Contains(retryTrimmed, "Previous Failure Summary:")
+	if !retryIncludesError && strings.TrimSpace(t.LastError) != "" {
 		b.WriteString("\n## Previous Attempt Error\n```\n")
 		b.WriteString(trimTailLines(t.LastError, 45))
 		b.WriteString("\n```\n")
 	}
 
-	if strings.TrimSpace(retryContext) != "" {
-		b.WriteString("\n" + strings.TrimSpace(retryContext) + "\n")
+	if retryTrimmed != "" {
+		b.WriteString("\n" + retryTrimmed + "\n")
 	}
 
 	return b.String(), nil

@@ -169,3 +169,76 @@ func TestExecuteTaskWithRetriesAllowsAttemptsAtOrAboveMaxAttempts(t *testing.T) 
 		}
 	})
 }
+
+func TestExecuteTaskWithRetriesStableBaselineAndSingleError(t *testing.T) {
+	repo := t.TempDir()
+	wt := initSchedulerTestGitRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("repo baseline\n"), 0o644); err != nil {
+		t.Fatalf("write repo README: %v", err)
+	}
+	planPath := filepath.Join(repo, "PLAN.json")
+	var prompts []string
+	calls := 0
+	reg := worker.NewRegistry()
+	reg.Register(&stubWorkerAdapter{
+		name: "primary",
+		fn: func(ctx context.Context, req worker.RunRequest) (worker.RunResult, error) {
+			calls++
+			prompts = append(prompts, req.Prompt)
+			if calls == 1 {
+				_ = os.WriteFile(filepath.Join(wt, "README.md"), []byte("worktree mutated\n"), 0o644)
+				_ = os.WriteFile(filepath.Join(repo, "README.md"), []byte("repo root mutated\n"), 0o644)
+				return worker.RunResult{RawOutput: "compile failed: unique_retry_err_token"}, errors.New("exit status 1")
+			}
+			if err := os.WriteFile(filepath.Join(req.WorkDir, "a.txt"), []byte("ok\n"), 0o644); err != nil {
+				return worker.RunResult{}, err
+			}
+			return worker.RunResult{RawOutput: "done"}, nil
+		},
+	})
+	task := plan.Task{
+		ID:                 "T1",
+		Title:              "Stable baseline",
+		Wave:               1,
+		WritableFiles:      []string{"a.txt", "README.md"},
+		ContextFiles:       []string{"README.md"},
+		Requirements:       []string{"keep baseline stable"},
+		AcceptanceCriteria: []string{"a.txt exists"},
+		TargetedChecks:     []string{"test -f a.txt"},
+	}
+	p := &plan.Plan{Model: "m1", Runner: "primary", Tasks: []plan.Task{task}}
+	var mu sync.Mutex
+	tracker := ui.NewStatusTracker(filepath.Join(repo, "status.json"), "feat/test", []ui.TaskInit{{ID: "T1"}}, plan.MaxAttempts)
+	_, _, _, err := ExecuteTaskWithRetries(context.Background(), repo, wt, p, task, RunConfig{Runner: "primary"}, "", &mu, planPath, 0, nil, tracker, reg)
+	if err != nil {
+		t.Fatalf("expected retry to succeed, got %v", err)
+	}
+	if calls != 2 || len(prompts) != 2 {
+		t.Fatalf("expected 2 attempts and prompts, got calls=%d prompts=%d", calls, len(prompts))
+	}
+	const marker = "\n## Requirements\n"
+	i1 := strings.Index(prompts[0], marker)
+	i2 := strings.Index(prompts[1], marker)
+	if i1 <= 0 || i2 <= 0 {
+		t.Fatalf("missing %q marker in prompts", marker)
+	}
+	if prompts[0][:i1] != prompts[1][:i2] {
+		t.Fatalf("baseline prefix changed across retries:\nattempt1:\n%s\nattempt2:\n%s", prompts[0][:i1], prompts[1][:i2])
+	}
+	prefix := prompts[1][:i2]
+	if !strings.Contains(prefix, "L1: init") {
+		t.Fatalf("retry prompt lost original baseline context:\n%s", prefix)
+	}
+	for _, mutated := range []string{"worktree mutated", "repo root mutated"} {
+		if strings.Contains(prefix, mutated) {
+			t.Fatalf("retry prompt leaked mutated baseline %q into context prefix:\n%s", mutated, prefix)
+		}
+	}
+	retryPrompt := prompts[1]
+	if strings.Contains(retryPrompt, "## Previous Attempt Error") {
+		t.Fatalf("retry prompt duplicated Previous Attempt Error:\n%s", retryPrompt)
+	}
+	if got := strings.Count(retryPrompt, "unique_retry_err_token"); got != 1 {
+		t.Fatalf("error text count = %d, want 1:\n%s", got, retryPrompt)
+	}
+}

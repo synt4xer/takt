@@ -1201,3 +1201,88 @@ func TestPlanSchemaAndValidationAlignment(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildWorkerPromptRetryErrorAppearsOnce(t *testing.T) {
+	dir := t.TempDir()
+	lastErr := "compile failed: unique_retry_err_token"
+	task := Task{
+		ID:            "T1",
+		Title:         "Retry prompt dedup",
+		Wave:          1,
+		WritableFiles: []string{"a.go"},
+		Requirements:  []string{"Fix compile error"},
+		LastError:     lastErr,
+	}
+	retryCtx := "## Retry Handoff (Attempt 2)\n- Classified Failure Category: `compile_error`\n- Previous Failure Summary:\n```\n" + lastErr + "\n```\n"
+
+	prompt, err := BuildWorkerPromptPackedWithGuidance(task, nil, dir, dir, "", "", "", retryCtx, "")
+	if err != nil {
+		t.Fatalf("BuildWorkerPromptPackedWithGuidance: %v", err)
+	}
+	if strings.Contains(prompt, "## Previous Attempt Error") {
+		t.Fatalf("retry prompt must not duplicate Previous Attempt Error:\n%s", prompt)
+	}
+	if got := strings.Count(prompt, "Previous Failure Summary:"); got != 1 {
+		t.Fatalf("Previous Failure Summary count = %d, want 1:\n%s", got, prompt)
+	}
+	if got := strings.Count(prompt, "unique_retry_err_token"); got != 1 {
+		t.Fatalf("error text count = %d, want 1:\n%s", got, prompt)
+	}
+}
+
+func TestBuildWorkerPromptSnapshotStableAcrossBaselineChanges(t *testing.T) {
+	baseline := t.TempDir()
+	worktree := t.TempDir()
+	if err := os.WriteFile(filepath.Join(baseline, "shared.go"), []byte("package baseline\n// BASELINE_SHARED_MARKER\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(baseline, "ctx.go"), []byte("package baseline\n// BASELINE_CTX_MARKER\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	shared := []string{"shared.go"}
+	task := Task{
+		ID:            "T-SNAP",
+		Title:         "Snapshot stability",
+		Wave:          1,
+		WritableFiles: []string{"out.go"},
+		ContextFiles:  []string{"ctx.go"},
+		Requirements:  []string{"Keep baseline stable"},
+	}
+	snapshot := CaptureContextFileSnapshot(baseline, shared, task.ContextFiles)
+
+	p1, err := BuildWorkerPromptPackedWithGuidanceSnapshot(task, shared, snapshot, baseline, worktree, "", "", "", "", "")
+	if err != nil {
+		t.Fatalf("build first prompt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(baseline, "shared.go"), []byte("package baseline\n// MUTATED_BASELINE\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(baseline, "ctx.go"), []byte("package baseline\n// MUTATED_BASELINE\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(worktree, "ctx.go"), []byte("package worktree\n// MUTATED_WORKTREE\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	p2, err := BuildWorkerPromptPackedWithGuidanceSnapshot(task, shared, snapshot, baseline, worktree, "", "", "", "## Retry Handoff (Attempt 2)\n", "")
+	if err != nil {
+		t.Fatalf("build retry prompt: %v", err)
+	}
+	const marker = "\n## Requirements\n"
+	i1 := strings.Index(p1, marker)
+	i2 := strings.Index(p2, marker)
+	if i1 <= 0 || i2 <= 0 {
+		t.Fatalf("missing %q marker in prompts", marker)
+	}
+	if p1[:i1] != p2[:i2] {
+		t.Fatalf("baseline context prefix changed across attempts:\nattempt1:\n%s\nattempt2:\n%s", p1[:i1], p2[:i2])
+	}
+	for _, p := range []string{p1, p2} {
+		if !strings.Contains(p, "BASELINE_SHARED_MARKER") || !strings.Contains(p, "BASELINE_CTX_MARKER") {
+			t.Fatalf("prompt lost baseline context markers:\n%s", p)
+		}
+		if strings.Contains(p, "MUTATED_BASELINE") || strings.Contains(p, "MUTATED_WORKTREE") {
+			t.Fatalf("prompt leaked mutated context:\n%s", p)
+		}
+	}
+}

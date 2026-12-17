@@ -156,6 +156,9 @@ func executeTaskWithRetriesPhases(
 	}
 
 	env := worker.SanitizeWorkerEnv(os.Environ(), p.ExcludeRules, p.ForceInlineRules)
+	baselineDir := wtDir
+	baselineSnapshot := plan.CaptureContextFileSnapshot(baselineDir, p.SharedContext, t.ContextFiles)
+	baselineSnapshot.PrefetchNeighborhood(repoRoot, p.BaseCommit, t, p.SharedContext)
 
 	var lastErr error
 	var prevErrCategory string
@@ -190,15 +193,11 @@ func executeTaskWithRetriesPhases(
 		planMu.Unlock()
 
 		var retryCtx string
-		baselineDir := wtDir
 		if attempt >= 2 {
 			retryCtx = BuildRetryHandoffContextWithError(wtDir, attempt, curErrCategory, t.LastError)
-			if strings.TrimSpace(repoRoot) != "" {
-				baselineDir = repoRoot
-			}
 		}
 		toolGuidance := resolveRunnerToolGuidance(registry, runnerName)
-		prompt, err := plan.BuildWorkerPromptPackedWithGuidance(t, p.SharedContext, baselineDir, wtDir, repoRoot, p.BaseCommit, feedback, retryCtx, toolGuidance)
+		prompt, err := plan.BuildWorkerPromptPackedWithGuidanceSnapshot(t, p.SharedContext, baselineSnapshot, baselineDir, wtDir, repoRoot, p.BaseCommit, feedback, retryCtx, toolGuidance)
 		if err != nil {
 			lastErr = fmt.Errorf("build prompt: %w", err)
 			t.LastError = gate.TrimTailLines(lastErr.Error(), maxErrorTailLines)
