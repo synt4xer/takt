@@ -187,8 +187,8 @@ func runTargetedChecksWithWriter(ctx context.Context, wtDir string, t plan.Task,
 	}
 	logOut := resolveGateLogWriter(logWriter)
 	cacheRoot := ResolveCacheRoot(wtDir)
-	fp := ComputeCheckFingerprint(wtDir)
 	return runChecksConcurrent(ctx, checks, func(checkCtx context.Context, checkCmd string) error {
+		fp := ComputeCheckFingerprintForCommand(wtDir, checkCmd)
 		if lookupCheckCache(cacheRoot, "targeted", fp, checkCmd, t.NonTestable) {
 			fmt.Fprintf(logOut, "  [CACHE] targeted_check %q skipped (inputs unchanged)\n", checkCmd)
 			return nil
@@ -273,8 +273,8 @@ func RunWaveChecksWithWriter(ctx context.Context, repoRoot string, waveNum int, 
 	}
 	fmt.Fprintf(logOut, "==> Running wave_checks (wave %d)\n", waveNum)
 	cacheRoot := ResolveCacheRoot(repoRoot)
-	fp := ComputeCheckFingerprint(repoRoot)
 	return runChecksConcurrent(ctx, filtered, func(checkCtx context.Context, cmdStr string) error {
+		fp := ComputeCheckFingerprintForCommand(repoRoot, cmdStr)
 		if lookupCheckCache(cacheRoot, "wave", fp, cmdStr, false) {
 			fmt.Fprintf(logOut, "  [CACHE] wave_check %q skipped (inputs unchanged)\n", cmdStr)
 			return nil
