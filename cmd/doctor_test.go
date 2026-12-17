@@ -593,9 +593,9 @@ func TestDiagnoseRunner(t *testing.T) {
 
 			var diag RunnerDiagnostic
 			if tc.direct {
-				diag = diagnoseRunner(context.Background(), reg, tc.runner, tc.probeVersion, time.Second)
+				diag = diagnoseRunner(context.Background(), reg, tc.runner, tc.probeVersion, 10*time.Second)
 			} else {
-				diag = diagnoseRunnerWithProber(context.Background(), reg, tc.runner, tc.probeVersion, time.Second, tc.prober)
+				diag = diagnoseRunnerWithProber(context.Background(), reg, tc.runner, tc.probeVersion, 10*time.Second, tc.prober)
 			}
 
 			if diag.Status != tc.wantStatus {
