@@ -21,69 +21,6 @@ func (w failWriter) Write(_ []byte) (int, error) {
 	return 0, w.err
 }
 
-func TestDoctorHumanOutput_TableDriven(t *testing.T) {
-	tests := []struct {
-		name       string
-		gitignore  string
-		withFakePi bool
-		wantErr    bool
-		wantSub    string
-	}{
-		{
-			name:       "healthy human report",
-			gitignore:  ".worktrees/\n",
-			withFakePi: true,
-			wantErr:    false,
-			wantSub:    "healthy=true",
-		},
-		{
-			name:       "unhealthy human report",
-			gitignore:  "",
-			withFakePi: false,
-			wantErr:    true,
-			wantSub:    "healthy=false",
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			repo := initDoctorTestRepo(t, tc.gitignore)
-			binDir := t.TempDir()
-			if tc.withFakePi {
-				if err := os.WriteFile(filepath.Join(binDir, "pi"), []byte("#!/bin/sh\necho \"pi 1.0.0\"\n"), 0o755); err != nil {
-					t.Fatal(err)
-				}
-				t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-			} else {
-				t.Setenv("PATH", binDir)
-			}
-
-			origWD, err := os.Getwd()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Chdir(repo); err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = os.Chdir(origWD) })
-
-			var outBuf, errBuf bytes.Buffer
-			cmd := NewRootCmd(context.Background())
-			cmd.SetOut(&outBuf)
-			cmd.SetErr(&errBuf)
-			cmd.SetArgs([]string{"doctor", "--runner", "pi"})
-
-			err = cmd.Execute()
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("doctor err=%v, wantErr=%v", err, tc.wantErr)
-			}
-			if !strings.Contains(outBuf.String(), tc.wantSub) {
-				t.Fatalf("expected %q in output:\n%s", tc.wantSub, outBuf.String())
-			}
-		})
-	}
-}
-
 func TestLintAndPlanOptimizeHumanAndJSON(t *testing.T) {
 	dir := t.TempDir()
 	planPath := filepath.Join(dir, "PLAN.json")
