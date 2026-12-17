@@ -9,30 +9,35 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/synt4xer/takt/internal/plan"
+	"github.com/synt4xer/takt/internal/scheduler"
 	"github.com/synt4xer/takt/internal/ui"
 	"github.com/synt4xer/takt/internal/vcs"
+	"github.com/synt4xer/takt/internal/worker"
 )
 
 // subcommandDeps groups filesystem and orchestration hooks for subcommands so
 // tests can inject failures without touching process-global state.
 type subcommandDeps struct {
-	getwd    func() (string, error)
-	readFile func(string) ([]byte, error)
-	loadPlan func(repoRoot, planPath string) (*plan.Plan, error)
-	savePlan func(planPath string, p *plan.Plan) error
-	runCtx   func(context.Context, Config) error
+	getwd         func() (string, error)
+	readFile      func(string) ([]byte, error)
+	loadPlan      func(repoRoot, planPath string) (*plan.Plan, error)
+	savePlan      func(planPath string, p *plan.Plan) error
+	runCtx        func(context.Context, Config) error
+	appendControl func(repoRoot string, cmd scheduler.ControlCommand) error
 }
 
 func defaultSubcommandDeps() subcommandDeps {
 	return subcommandDeps{
-		getwd:    os.Getwd,
-		readFile: os.ReadFile,
-		loadPlan: plan.LoadPlanForRepo,
-		savePlan: plan.SavePlan,
-		runCtx:   runCtx,
+		getwd:         os.Getwd,
+		readFile:      os.ReadFile,
+		loadPlan:      plan.LoadPlanForRepo,
+		savePlan:      plan.SavePlan,
+		runCtx:        runCtx,
+		appendControl: scheduler.AppendControlCommand,
 	}
 }
 
@@ -65,7 +70,14 @@ func runRetryWithDeps(out io.Writer, planPath string, reset bool, rawTaskID stri
 	}
 	unlock, err := vcs.AcquireOrchestratorLock(repoRoot)
 	if err != nil {
-		return fmt.Errorf("orchestrator lock already held by another running takt process: %w", err)
+		if deps.appendControl == nil {
+			deps.appendControl = scheduler.AppendControlCommand
+		}
+		if cerr := deps.appendControl(repoRoot, scheduler.ControlCommand{Action: scheduler.ControlActionRetry, TaskID: taskID}); cerr != nil {
+			return fmt.Errorf("orchestrator lock already held by another running takt process: %w (enqueue control: %v)", err, cerr)
+		}
+		fmt.Fprintf(out, "[RETRY] queued (orchestrator busy) %s in %s\n", taskID, scheduler.ControlFilePath(repoRoot))
+		return nil
 	}
 	defer unlock()
 	p, err := deps.loadPlan(repoRoot, planPath)
@@ -126,7 +138,14 @@ func runApproveScopeWithDeps(out io.Writer, planPath, rawTaskID, rawFile string,
 	}
 	unlock, err := vcs.AcquireOrchestratorLock(repoRoot)
 	if err != nil {
-		return fmt.Errorf("orchestrator lock already held by another running takt process: %w", err)
+		if deps.appendControl == nil {
+			deps.appendControl = scheduler.AppendControlCommand
+		}
+		if cerr := deps.appendControl(repoRoot, scheduler.ControlCommand{Action: scheduler.ControlActionApproveScope, TaskID: taskID, File: newFile}); cerr != nil {
+			return fmt.Errorf("orchestrator lock already held by another running takt process: %w (enqueue control: %v)", err, cerr)
+		}
+		fmt.Fprintf(out, "[APPROVE-SCOPE] queued (orchestrator busy) %s: added %q in %s\n", taskID, newFile, scheduler.ControlFilePath(repoRoot))
+		return nil
 	}
 	defer unlock()
 	p, err := deps.loadPlan(repoRoot, planPath)
@@ -167,12 +186,14 @@ func runApproveScopeWithDeps(out io.Writer, planPath, rawTaskID, rawFile string,
 type inspectOptions struct {
 	lines    int
 	showDiff bool
+	raw      bool
 }
 
 func newInspectCmd() *cobra.Command {
 	var planPath string
 	var lines int
 	var showDiff bool
+	var rawLogs bool
 
 	cmd := &cobra.Command{
 		Use:   "inspect <task-id>",
@@ -182,12 +203,14 @@ func newInspectCmd() *cobra.Command {
 			return runInspectWithOptions(cmd.OutOrStdout(), planPath, args[0], inspectOptions{
 				lines:    lines,
 				showDiff: showDiff,
+				raw:      rawLogs,
 			}, defaultSubcommandDeps())
 		},
 	}
 	cmd.Flags().StringVar(&planPath, "plan", ".agents/PLAN.json", "Path to plan JSON file")
 	cmd.Flags().IntVar(&lines, "lines", 20, "Number of tail lines to show from the task log")
 	cmd.Flags().BoolVar(&showDiff, "diff", false, "Show commit diff or active worktree diff for the task")
+	cmd.Flags().BoolVar(&rawLogs, "raw", false, "Print raw JSONL log lines instead of formatted readable lines")
 	return cmd
 }
 
@@ -230,6 +253,9 @@ func runInspectWithOptions(out io.Writer, planPath, rawTaskID string, opts inspe
 		logPath := resolveInspectLogPath(repoRoot, planPath, t.ID)
 		if logPath != "" {
 			tail := ui.ReadLastLogLines(logPath, opts.lines)
+			if !opts.raw {
+				tail = worker.FormatReadableLogLines(tail)
+			}
 			fmt.Fprintf(out, "LogTail (%s):\n%s\n", logPath, strings.Join(tail, "\n"))
 		}
 		if opts.showDiff {
@@ -493,4 +519,142 @@ func runPlanOptimizeWithDeps(out io.Writer, planPath string, writeOut, asJSON bo
 		fmt.Fprintln(out, "  [OK] plan is already optimal")
 	}
 	return nil
+}
+
+// First-class subcommands: run, status, watch, clean, check.
+
+func newRunCmd(ctx context.Context, runFn func(context.Context, Config) error) *cobra.Command {
+	var cfg Config
+	cmd := &cobra.Command{
+		Use:   "run",
+		Short: "Run orchestration (same as bare `takt`)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg.RunnerExplicit = cmd.Flags().Changed("runner")
+			if cfg.NoFinalChecks {
+				cfg.SkipFinal = true
+			}
+			return runFn(ctx, cfg)
+		},
+	}
+	bindRunFlags(cmd, &cfg)
+	return cmd
+}
+
+func newStatusCmd() *cobra.Command {
+	var statusPath string
+	var asJSON bool
+	cmd := &cobra.Command{
+		Use:   "status",
+		Short: "Show live status snapshot",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runStatus(cmd.OutOrStdout(), statusPath, asJSON)
+		},
+	}
+	cmd.Flags().StringVar(&statusPath, "status", ".agents/status.json", "Path to status JSON file")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit status as JSON")
+	return cmd
+}
+
+func runStatus(out io.Writer, statusPath string, asJSON bool) error {
+	data, err := os.ReadFile(statusPath)
+	if err != nil {
+		return fmt.Errorf("read status %q: %w", statusPath, err)
+	}
+	if asJSON {
+		_, err := out.Write(data)
+		return err
+	}
+	var live ui.LiveStatus
+	if err := json.Unmarshal(data, &live); err != nil {
+		return fmt.Errorf("parse status %q: %w", statusPath, err)
+	}
+	fmt.Fprint(out, ui.FormatLiveStatusTable(live))
+	return nil
+}
+
+func newWatchCmd(ctx context.Context) *cobra.Command {
+	var statusPath string
+	var interval int
+	cmd := &cobra.Command{
+		Use:   "watch",
+		Short: "Watch live status until all tasks are terminal",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return ui.WatchStatus(ctx, statusPath, time.Duration(interval)*time.Second)
+		},
+	}
+	cmd.Flags().StringVar(&statusPath, "status", ".agents/status.json", "Path to status JSON file")
+	cmd.Flags().IntVar(&interval, "interval", 1, "Poll interval in seconds")
+	return cmd
+}
+
+func newCleanCmd(ctx context.Context) *cobra.Command {
+	var cfg Config
+	cmd := &cobra.Command{
+		Use:   "clean [task-id]",
+		Short: "Clean worktree for a task (or prune stale worktrees)",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if len(args) == 1 {
+				cfg.CleanID = args[0]
+			} else {
+				cfg.PruneStale = true
+			}
+			return runCtx(ctx, cfg)
+		},
+	}
+	cmd.Flags().StringVar(&cfg.PlanPath, "plan", ".agents/PLAN.json", "Path to plan JSON file")
+	cmd.Flags().BoolVar(&cfg.PruneStale, "prune-stale", false, "Prune stale worktrees (default when no task-id given)")
+	return cmd
+}
+
+func newCheckCmd(ctx context.Context) *cobra.Command {
+	var cfg Config
+	var asJSON bool
+	cmd := &cobra.Command{
+		Use:   "check",
+		Short: "Lint plan and run dry-run validation (unifies lint + dry-run)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runCheckWithDeps(ctx, cmd.OutOrStdout(), cfg, asJSON, defaultSubcommandDeps())
+		},
+	}
+	cmd.Flags().StringVar(&cfg.PlanPath, "plan", ".agents/PLAN.json", "Path to plan JSON file")
+	cmd.Flags().StringVar(&cfg.TaskID, "task", "", "Only check/planning for this task ID")
+	cmd.Flags().BoolVar(&cfg.DryRun, "dry-run", true, "Run dry-run validation (always on for check)")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit lint report as JSON")
+	return cmd
+}
+
+func runCheckWithDeps(ctx context.Context, out io.Writer, cfg Config, asJSON bool, deps subcommandDeps) error {
+	repoRoot, err := deps.getwd()
+	if err != nil {
+		return fmt.Errorf("getwd: %w", err)
+	}
+	p, err := deps.loadPlan(repoRoot, cfg.PlanPath)
+	if err != nil {
+		return err
+	}
+	report := plan.LintPlan(p)
+	if asJSON {
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(report); err != nil {
+			return err
+		}
+	} else {
+		m := report.Metrics
+		fmt.Fprintf(out, "Plan Lint (%s): mode=%s tasks=%d pending=%d waves=%d max_parallel=%d critical_path=%d (%s)\n",
+			cfg.PlanPath, m.SchedulingMode, m.TotalTasks, m.PendingTasks, m.WaveCount, m.MaxWaveParallelism, m.CriticalPathDepth, strings.Join(m.CriticalPath, " -> "))
+		for _, issue := range report.Issues {
+			fmt.Fprintf(out, "  [%s] %s\n", issue.Severity, issue.Message)
+		}
+	}
+	if !report.Valid {
+		return fmt.Errorf("check failed: plan lint is invalid")
+	}
+	cfg.DryRun = true
+	return runDryRun(repoRoot, cfg, p)
 }

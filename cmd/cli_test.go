@@ -220,8 +220,8 @@ func TestRootCmdFlagParsing(t *testing.T) {
 				if cfg.Timeout != 6*time.Minute {
 					t.Errorf("Timeout = %v, want 6m", cfg.Timeout)
 				}
-				if cfg.Runner != "pi" {
-					t.Errorf("Runner = %q, want pi", cfg.Runner)
+				if cfg.Runner != "" {
+					t.Errorf("Runner = %q, want empty for auto-detect", cfg.Runner)
 				}
 				if cfg.Events != ui.EventFormatText {
 					t.Errorf("Events = %q, want %q", cfg.Events, ui.EventFormatText)

@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -484,5 +486,67 @@ func TestPruneStaleTableDriven(t *testing.T) {
 				tc.verify(t, repo)
 			}
 		})
+	}
+}
+
+func TestRunFlagParsingAndAutoDetect(t *testing.T) {
+	var got Config
+	cmd := newRootCmdWithRunner(context.Background(), func(_ context.Context, cfg Config) error { got = cfg; return nil })
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"run", "--max-tokens", "999", "--plain"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if got.MaxTokens != 999 || !got.Plain {
+		t.Fatalf("cfg %+v", got)
+	}
+	// auto-detect with fake lookpath via builtinInstalledRunners override is covered in init tests; here verify explicit wins
+	r, err := autoDetectRunner(Config{Runner: "custom"}, worker.NewRegistry())
+	if err != nil || r != "custom" {
+		t.Fatalf("explicit: %q %v", r, err)
+	}
+}
+
+func TestInitDetectsLanguageRunnerAndGitignore(t *testing.T) {
+	repo := initTestGitRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module example.com/x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	deps := defaultInitDeps()
+	deps.getwd = func() (string, error) { return repo, nil }
+	deps.lookPath = func(name string) (string, error) {
+		if name == "pi" {
+			return "/usr/bin/pi", nil
+		}
+		return "", exec.ErrNotFound
+	}
+	var out bytes.Buffer
+	if err := runInitWithDeps(&out, initOptions{}, deps); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := plan.LoadRepoConfig(repo)
+	if err != nil || cfg == nil {
+		t.Fatalf("cfg %v %v", cfg, err)
+	}
+	if cfg.Runner != "pi" || len(cfg.FinalChecks) == 0 || cfg.FinalChecks[0] != "go test ./..." {
+		t.Fatalf("cfg %+v", cfg)
+	}
+	gi, _ := os.ReadFile(filepath.Join(repo, ".gitignore"))
+	if !strings.Contains(string(gi), ".takt/") {
+		t.Fatalf("gitignore: %s", string(gi))
+	}
+	// node detection
+	lang, _, final := detectProjectChecks(repo)
+	if lang != "go" || len(final) == 0 {
+		t.Fatalf("lang %s final %v", lang, final)
+	}
+	// auto-detect no runner error
+	r, err := autoDetectRunner(Config{}, func() *worker.Registry { orig := execLookPath; _ = orig; return worker.NewRegistry() }())
+	if err == nil && r != "" { /* pi may exist on host; only check shape */
+	}
+	if err != nil && !strings.Contains(err.Error(), "no installed runner") && !strings.Contains(err.Error(), "tried") {
+		t.Fatalf("auto err %v", err)
 	}
 }

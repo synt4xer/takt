@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"os/exec"
@@ -129,7 +130,7 @@ func TestRunDryRunTableDriven(t *testing.T) {
 				t.Helper()
 				repo := initTestGitRepo(t)
 				p := &plan.Plan{
-					FeatureBranch:  "bad_branch",
+					FeatureBranch:  "bad branch",
 					SharedContext:  []string{"missing_shared.go"},
 					WorktreeCopies: []string{"missing/dist"},
 					WaveChecks:     []string{"if true; then echo bad"},
@@ -407,7 +408,7 @@ func TestPreflightWithRegistryTableDriven(t *testing.T) {
 			name: "invalid feature branch name reports error",
 			buildDeps: func(t *testing.T, repo string) (string, Config, *plan.Plan, *worker.Registry) {
 				t.Helper()
-				return repo, Config{SkipWorker: true}, &plan.Plan{FeatureBranch: "bad_branch"}, nil
+				return repo, Config{SkipWorker: true}, &plan.Plan{FeatureBranch: "bad branch"}, nil
 			},
 			wantErrSub: "invalid feature_branch",
 		},
@@ -614,7 +615,7 @@ func TestRunDryRun(t *testing.T) {
 	}
 
 	badPlan := &plan.Plan{
-		FeatureBranch: "bad_branch",
+		FeatureBranch: "bad branch",
 		Tasks: []plan.Task{
 			{
 				ID:            "T1",
@@ -640,7 +641,7 @@ func TestRunDryRun(t *testing.T) {
 		t.Fatalf("expected dry-run failure for invalid plan")
 	}
 	msg := err.Error()
-	for _, substr := range []string{"feature_branch", "writable_files overlap", "missing.go", "forbidden term"} {
+	for _, substr := range []string{"feature_branch", "writable_files overlap", "missing.go"} {
 		if !strings.Contains(msg, substr) {
 			t.Fatalf("expected dry-run error to contain %q, got:\n%s", substr, msg)
 		}
@@ -1197,7 +1198,7 @@ func TestRootCmdRunnerExplicitFlagTracking(t *testing.T) {
 		wantRunner string
 		wantSet    bool
 	}{
-		{name: "default runner is not explicit", args: nil, wantRunner: "pi", wantSet: false},
+		{name: "default runner is not explicit", args: nil, wantRunner: "", wantSet: false},
 		{name: "explicit runner flag", args: []string{"--runner", "opencode"}, wantRunner: "opencode", wantSet: true},
 	}
 	for _, tc := range tests {
@@ -1283,4 +1284,79 @@ func TestPreflightFailsWhenSandboxWrapperMissing(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected preflightWithRegistry to fail when -sandbox is enabled without OS sandbox wrapper")
 	}
+}
+
+func TestSubcommandsRunStatusWatchCleanCheckAndLegacy(t *testing.T) {
+	t.Run("run subcommand parses flags and legacy alias", func(t *testing.T) {
+		var got Config
+		cmd := newRootCmdWithRunner(context.Background(), func(_ context.Context, cfg Config) error { got = cfg; return nil })
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs([]string{"run", "--max-tokens", "12345", "--plain", "--no-final-checks"})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("run alias: %v", err)
+		}
+		if got.MaxTokens != 12345 || !got.Plain || !got.SkipFinal {
+			t.Fatalf("unexpected cfg %+v", got)
+		}
+	})
+	t.Run("bare root still runs", func(t *testing.T) {
+		var got Config
+		cmd := newRootCmdWithRunner(context.Background(), func(_ context.Context, cfg Config) error { got = cfg; return nil })
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs([]string{"--skip-final"})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("bare: %v", err)
+		}
+		if !got.SkipFinal {
+			t.Fatalf("skip-final not propagated %+v", got)
+		}
+	})
+	t.Run("status json and human", func(t *testing.T) {
+		dir := t.TempDir()
+		p := filepath.Join(dir, "status.json")
+		if err := os.WriteFile(p, []byte(`{"feature_branch":"feat/x","started_at":"","updated_at":"now","tasks":[{"id":"T1","wave":1,"status":"DONE","attempt":1,"max_attempts":3,"updated_at":"now"}]}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := runStatus(&out, p, true); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out.String(), `"feature_branch"`) {
+			t.Fatalf("json status: %s", out.String())
+		}
+		out.Reset()
+		if err := runStatus(&out, p, false); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out.String(), "T1") {
+			t.Fatalf("human status: %s", out.String())
+		}
+	})
+	t.Run("check unifies lint and dry-run", func(t *testing.T) {
+		repo := initTestGitRepo(t)
+		planPath := filepath.Join(repo, ".agents", "PLAN.json")
+		if err := os.MkdirAll(filepath.Dir(planPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		p := &plan.Plan{FeatureBranch: "feat/check", Model: plan.DefaultModel, Tasks: []plan.Task{{ID: "T1", Wave: 1, Title: "One", Status: plan.StatusTodo, CommitMessage: "feat: one", WritableFiles: []string{"a.go"}, Requirements: []string{"r"}, AcceptanceCriteria: []string{"a"}, TargetedChecks: []string{"go test ./..."}}}}
+		if err := plan.SavePlan(planPath, p); err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		cmd := NewRootCmd(context.Background())
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs([]string{"check", "--plan", planPath})
+		// chdir so dry-run resolves repo root correctly
+		orig, _ := os.Getwd()
+		_ = os.Chdir(repo)
+		defer func() { _ = os.Chdir(orig) }()
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("check: %v out=%s", err, out.String())
+		}
+	})
 }

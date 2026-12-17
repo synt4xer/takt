@@ -116,9 +116,26 @@ func runWithDeps(ctx context.Context, cfg Config, deps runDeps) (retErr error) {
 	if err != nil {
 		return err
 	}
-
 	if cfg.DryRun {
 		return deps.runDryRun(repoRoot, cfg, p)
+	}
+
+	if !cfg.RunnerExplicit && !cfg.SkipWorker && strings.TrimSpace(cfg.Runner) == "" && strings.TrimSpace(p.Runner) == "" {
+		hasExplicitTaskRunner := false
+		for _, t := range p.Tasks {
+			if strings.TrimSpace(t.Runner) != "" {
+				hasExplicitTaskRunner = true
+				break
+			}
+		}
+		if !hasExplicitTaskRunner {
+			detected, derr := autoDetectRunner(cfg, registry)
+			if derr != nil {
+				return derr
+			}
+			cfg.Runner = detected
+			p.RunnerOverride = detected
+		}
 	}
 
 	unlock, lockErr := deps.acquireLock(repoRoot)
@@ -178,6 +195,12 @@ func runWithDeps(ctx context.Context, cfg Config, deps runDeps) (retErr error) {
 		Runner:        cfg.Runner,
 		Events:        cfg.Events,
 		LogWriter:     logOut,
+	}
+	// Wire live renderer (TTY unless --plain).
+	liveRenderer = ui.NewLiveProgressRendererForStdout(cfg.Plain)
+	defer liveRenderer.Close()
+	if cfg.MaxTokens > 0 {
+		ctx = scheduler.WithMaxTokens(ctx, cfg.MaxTokens)
 	}
 
 	if cfg.TaskID == "" {
