@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -126,14 +127,21 @@ func TestRunDoctorAllRunnersWithCustomConfig(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(binDir, "myrunner-bin"), []byte("#!/bin/sh\necho \"myrunner 1.0\"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(binDir, "pi"), []byte("#!/bin/sh\necho \"pi 1.0\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	report := RunDoctor(context.Background(), DoctorOptions{
 		RepoRoot:     repo,
 		AllRunners:   true,
+		Runner:       "pi",
 		ProbeVersion: true,
 	})
 
+	if !report.Healthy {
+		t.Fatalf("expected healthy all-runners report, got errors=%d checks=%+v runners=%+v", report.Summary.Error, report.Checks, report.Runners)
+	}
 	var foundCustom bool
 	for _, r := range report.Runners {
 		if r.Name == "myrunner" {
@@ -145,6 +153,208 @@ func TestRunDoctorAllRunnersWithCustomConfig(t *testing.T) {
 	}
 	if !foundCustom {
 		t.Fatalf("expected custom runner 'myrunner' in all-runners report: %+v", report.Runners)
+	}
+}
+
+func setupIsolatedDoctorPATH(t *testing.T, binaries ...string) {
+	t.Helper()
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("git not found: %v", err)
+	}
+	binDir := t.TempDir()
+	if err := os.Symlink(gitBin, filepath.Join(binDir, "git")); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range binaries {
+		script := "#!/bin/sh\necho \"" + name + " 1.0.0\"\n"
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", binDir)
+}
+
+func TestRunDoctorAllRunnersHealthyWithOnlyActiveRunnerAvailable(t *testing.T) {
+	repo := initDoctorTestRepo(t, ".worktrees/\n")
+	setupIsolatedDoctorPATH(t, "pi")
+
+	report := RunDoctor(context.Background(), DoctorOptions{
+		RepoRoot:     repo,
+		AllRunners:   true,
+		Runner:       "pi",
+		ProbeVersion: true,
+	})
+
+	if !report.Healthy {
+		t.Fatalf("expected healthy all-runners report, got errors=%d checks=%+v runners=%+v", report.Summary.Error, report.Checks, report.Runners)
+	}
+	var foundPi bool
+	missingOptional := 0
+	for _, r := range report.Runners {
+		if r.Status == DoctorError {
+			t.Fatalf("unexpected runner error in all-runners report: %+v", r)
+		}
+		if r.Name == "pi" {
+			foundPi = true
+			if !r.Available || r.Status != DoctorOK {
+				t.Fatalf("expected active pi runner ok, got %+v", r)
+			}
+			continue
+		}
+		if !r.Available {
+			missingOptional++
+			if r.Status != DoctorInfo {
+				t.Fatalf("expected missing optional runner %q status info, got %+v", r.Name, r)
+			}
+		}
+	}
+	if !foundPi {
+		t.Fatalf("expected active pi runner in report: %+v", report.Runners)
+	}
+	if missingOptional == 0 {
+		t.Fatalf("expected at least one missing optional runner in report: %+v", report.Runners)
+	}
+}
+
+func TestRunDoctorAllRunnersFailsWhenZeroRunnersAvailable(t *testing.T) {
+	repo := initDoctorTestRepo(t, ".worktrees/\n")
+	setupIsolatedDoctorPATH(t)
+
+	report := RunDoctor(context.Background(), DoctorOptions{
+		RepoRoot:     repo,
+		AllRunners:   true,
+		Runner:       "pi",
+		ProbeVersion: false,
+	})
+
+	if report.Healthy {
+		t.Fatalf("expected unhealthy all-runners report with zero available runners, got %+v", report)
+	}
+	if c := findDoctorCheck(report, "all_runners"); c == nil || c.Status != DoctorError {
+		t.Fatalf("expected all_runners error check, got %+v", report.Checks)
+	}
+	var foundActiveErr bool
+	for _, r := range report.Runners {
+		if r.Name == "pi" {
+			foundActiveErr = true
+			if r.Status != DoctorError || r.Available {
+				t.Fatalf("expected active pi runner error, got %+v", r)
+			}
+		}
+	}
+	if !foundActiveErr {
+		t.Fatalf("expected pi runner diagnostic in report: %+v", report.Runners)
+	}
+}
+
+func TestRunDoctorAllRunnersFailsWhenActivePlanRunnerMissing(t *testing.T) {
+	repo := initDoctorTestRepo(t, ".worktrees/\n")
+	p := &plan.Plan{
+		FeatureBranch: "feat/doctor",
+		Tasks: []plan.Task{{
+			ID:                 "T1",
+			Wave:               1,
+			Title:              "Task one",
+			Status:             plan.StatusTodo,
+			Runner:             "opencode",
+			CommitMessage:      "feat: task one",
+			WritableFiles:      []string{"a.go"},
+			Requirements:       []string{"implement a"},
+			AcceptanceCriteria: []string{"tests pass"},
+			TargetedChecks:     []string{"go test ./..."},
+		}},
+	}
+	if err := plan.SavePlan(filepath.Join(repo, ".agents", "PLAN.json"), p); err != nil {
+		t.Fatal(err)
+	}
+	setupIsolatedDoctorPATH(t, "pi")
+
+	report := RunDoctor(context.Background(), DoctorOptions{
+		RepoRoot:     repo,
+		PlanPath:     ".agents/PLAN.json",
+		AllRunners:   true,
+		ProbeVersion: false,
+	})
+
+	if report.Healthy {
+		t.Fatalf("expected unhealthy all-runners report when active plan runner is missing, got %+v", report)
+	}
+	var foundOpenCodeErr bool
+	for _, r := range report.Runners {
+		if r.Name == "opencode" {
+			foundOpenCodeErr = true
+			if r.Status != DoctorError || r.Available {
+				t.Fatalf("expected active plan runner opencode error, got %+v", r)
+			}
+		}
+	}
+	if !foundOpenCodeErr {
+		t.Fatalf("expected opencode runner diagnostic in report: %+v", report.Runners)
+	}
+}
+
+type concurrentDoctorProber struct {
+	mu         sync.Mutex
+	probeCalls map[string]int
+	delay      time.Duration
+	active     int
+	maxActive  int
+}
+
+func (p *concurrentDoctorProber) LookPath(name string) (string, error) {
+	return "/usr/bin/" + name, nil
+}
+
+func (p *concurrentDoctorProber) ProbeVersion(_ context.Context, bin string, _ time.Duration) (string, error) {
+	p.mu.Lock()
+	if p.probeCalls == nil {
+		p.probeCalls = make(map[string]int)
+	}
+	p.probeCalls[bin]++
+	p.active++
+	if p.active > p.maxActive {
+		p.maxActive = p.active
+	}
+	p.mu.Unlock()
+	time.Sleep(p.delay)
+	p.mu.Lock()
+	p.active--
+	p.mu.Unlock()
+	return "version " + bin, nil
+}
+
+func TestDiagnoseRunnersConcurrentlyOrderingAndDedup(t *testing.T) {
+	reg := worker.NewRegistry()
+	reg.Register(binaryDoctorAdapter{name: "shared-a", bin: "shared"})
+	reg.Register(binaryDoctorAdapter{name: "shared-b", bin: "shared"})
+	reg.Register(binaryDoctorAdapter{name: "other", bin: "other"})
+	prober := &concurrentDoctorProber{delay: 50 * time.Millisecond}
+	names := []string{"shared-b", "other", "shared-a"}
+
+	diags := diagnoseRunnersConcurrently(context.Background(), reg, names, true, time.Second, prober)
+
+	if len(diags) != len(names) {
+		t.Fatalf("expected %d diagnostics, got %d", len(names), len(diags))
+	}
+	for i, want := range names {
+		if diags[i].Name != want {
+			t.Fatalf("diagnostic[%d].Name = %q, want %q", i, diags[i].Name, want)
+		}
+		if diags[i].Status != DoctorOK || !diags[i].Available {
+			t.Fatalf("unexpected diagnostic[%d]: %+v", i, diags[i])
+		}
+	}
+	prober.mu.Lock()
+	defer prober.mu.Unlock()
+	if prober.probeCalls["/usr/bin/shared"] != 1 {
+		t.Fatalf("expected shared binary probe once, got %d", prober.probeCalls["/usr/bin/shared"])
+	}
+	if prober.probeCalls["/usr/bin/other"] != 1 {
+		t.Fatalf("expected other binary probe once, got %d", prober.probeCalls["/usr/bin/other"])
+	}
+	if prober.maxActive < 2 {
+		t.Fatalf("expected concurrent probing, max active = %d", prober.maxActive)
 	}
 }
 
