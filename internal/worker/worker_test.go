@@ -1097,3 +1097,94 @@ func TestRunnerToolGuidance(t *testing.T) {
 		})
 	}
 }
+
+func TestTailRingBufferBoundedTailBehavior(t *testing.T) {
+	r := newTailRingBuffer(16)
+	if _, err := r.WriteString("0123456789"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.WriteString("abcdef"); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.String(); got != "0123456789abcdef" || r.Len() != 16 {
+		t.Fatalf("unexpected full buffer: %q len=%d", got, r.Len())
+	}
+	if _, err := r.WriteString("XYZ"); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.String(); got != "3456789abcdefXYZ" || r.Len() != 16 {
+		t.Fatalf("unexpected wrapped tail: %q len=%d", got, r.Len())
+	}
+	if _, err := r.WriteString("0123456789abcdefghij"); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.String(); got != "456789abcdefghij" || r.Len() != 16 {
+		t.Fatalf("unexpected oversized tail: %q len=%d", got, r.Len())
+	}
+}
+
+func TestRunOutputCollectorBuffersBoundedOnMultiMBOutput(t *testing.T) {
+	_, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	collector := newRunOutputCollector(
+		RunRequest{TaskID: "T1"},
+		RunnerSpec{OutputFormat: OutputFormatText},
+		nil,
+		make(chan struct{}, 1),
+		cancel,
+	)
+
+	chunk := strings.Repeat("x", 1024)
+	for i := 0; i < 2500; i++ {
+		collector.consumeLine(streamLine{text: chunk})
+	}
+	last := "FINAL-TAIL-MARKER"
+	collector.consumeLine(streamLine{text: last})
+
+	if collector.rawBuf.Len() > workerOutputBufferCapBytes {
+		t.Fatalf("rawBuf exceeded cap: %d > %d", collector.rawBuf.Len(), workerOutputBufferCapBytes)
+	}
+	if collector.assistantBuf.Len() > workerOutputBufferCapBytes {
+		t.Fatalf("assistantBuf exceeded cap: %d > %d", collector.assistantBuf.Len(), workerOutputBufferCapBytes)
+	}
+	if got := collector.rawBuf.String(); !strings.HasSuffix(got, last) {
+		t.Fatalf("expected rawBuf tail to contain %q, got tail %q", last, got[len(got)-len(last):])
+	}
+	if got := collector.assistantBuf.String(); !strings.HasSuffix(got, last) {
+		t.Fatalf("expected assistantBuf tail to contain %q, got tail %q", last, got[len(got)-len(last):])
+	}
+}
+
+func TestRunOutputCollectorLogWriterBuffersAndFlushes(t *testing.T) {
+	tmp := t.TempDir()
+	logPath := filepath.Join(tmp, "worker.log")
+	logFile, err := os.Create(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logFile.Close()
+
+	_, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	collector := newRunOutputCollector(
+		RunRequest{TaskID: "T1"},
+		RunnerSpec{OutputFormat: OutputFormatText},
+		logFile,
+		make(chan struct{}, 1),
+		cancel,
+	)
+	collector.consumeLine(streamLine{text: "buffered line"})
+	if info, err := logFile.Stat(); err != nil {
+		t.Fatal(err)
+	} else if info.Size() != 0 {
+		t.Fatalf("expected log write to remain buffered before flush, size=%d", info.Size())
+	}
+	collector.flushLog()
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "buffered line\n") {
+		t.Fatalf("expected flushed log content, got %q", string(data))
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // ParsedOutputEvent is the normalized representation of one JSONL line from any CLI runner.
@@ -24,19 +25,27 @@ var (
 	defaultErrorPaths = []string{"error.message", "error", "err", "message.error"}
 )
 
-// ParseStructuredJSONLine parses a JSONL line using an optional OutputParserSpec (or built-in fallback paths)
-// and normalizes assistant text, tool calls, touched file paths, errors, and token usage.
-func ParseStructuredJSONLine(line []byte, spec *OutputParserSpec, usage *UsageMetrics) ParsedOutputEvent {
-	var ev ParsedOutputEvent
-	trimmed := bytes.TrimSpace(line)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return ev
-	}
-	var obj map[string]any
-	if err := json.Unmarshal(trimmed, &obj); err != nil {
-		return ev
-	}
+type compiledOutputParser struct {
+	textPaths  [][]string
+	toolPaths  [][]string
+	filePaths  [][]string
+	errorPaths [][]string
+	usagePaths [][]string
+}
 
+func compileDotPaths(paths []string) [][]string {
+	out := make([][]string, 0, len(paths))
+	for _, p := range paths {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		out = append(out, strings.Split(p, "."))
+	}
+	return out
+}
+
+func compileOutputParser(spec *OutputParserSpec) *compiledOutputParser {
 	textPaths, toolPaths, filePaths, errorPaths := defaultTextPaths, defaultToolPaths, defaultFilePaths, defaultErrorPaths
 	usagePath := "usage"
 	if spec != nil {
@@ -56,9 +65,120 @@ func ParseStructuredJSONLine(line []byte, spec *OutputParserSpec, usage *UsageMe
 			usagePath = strings.TrimSpace(spec.UsagePath)
 		}
 	}
+	return &compiledOutputParser{
+		textPaths:  compileDotPaths(textPaths),
+		toolPaths:  compileDotPaths(toolPaths),
+		filePaths:  compileDotPaths(filePaths),
+		errorPaths: compileDotPaths(errorPaths),
+		usagePaths: compileDotPaths([]string{usagePath, "message.usage", "stats.usage"}),
+	}
+}
 
-	for _, p := range errorPaths {
-		if val, ok := lookupJSONPath(obj, p); ok {
+var (
+	defaultCompiledOutputParser = compileOutputParser(nil)
+	compiledParserCache         sync.Map // map[*OutputParserSpec]*compiledOutputParser
+	keepaliveEventTypes         = map[string]bool{
+		"ping": true, "pong": true, "keepalive": true, "keep_alive": true, "heartbeat": true,
+	}
+)
+
+func compiledOutputParserFor(spec *OutputParserSpec) *compiledOutputParser {
+	if spec == nil {
+		return defaultCompiledOutputParser
+	}
+	if cached, ok := compiledParserCache.Load(spec); ok {
+		return cached.(*compiledOutputParser)
+	}
+	compiled := compileOutputParser(spec)
+	actual, _ := compiledParserCache.LoadOrStore(spec, compiled)
+	return actual.(*compiledOutputParser)
+}
+
+func isKeepaliveJSONLine(line []byte) bool {
+	depth := 0
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case '{', '[':
+			depth++
+		case '}', ']':
+			depth--
+		case '"':
+			start := i + 1
+			i++
+			for i < len(line) {
+				if line[i] == '\\' {
+					i += 2
+					continue
+				}
+				if line[i] == '"' {
+					break
+				}
+				i++
+			}
+			if i >= len(line) {
+				return false
+			}
+			if depth != 1 || string(line[start:i]) != "type" {
+				continue
+			}
+			j := i + 1
+			for j < len(line) && (line[j] == ' ' || line[j] == '\t' || line[j] == '\r' || line[j] == '\n') {
+				j++
+			}
+			if j >= len(line) || line[j] != ':' {
+				return false
+			}
+			j++
+			for j < len(line) && (line[j] == ' ' || line[j] == '\t' || line[j] == '\r' || line[j] == '\n') {
+				j++
+			}
+			if j >= len(line) || line[j] != '"' {
+				return false
+			}
+			vstart := j + 1
+			k := vstart
+			for k < len(line) {
+				if line[k] == '\\' {
+					k += 2
+					continue
+				}
+				if line[k] == '"' {
+					break
+				}
+				k++
+			}
+			if k >= len(line) {
+				return false
+			}
+			return keepaliveEventTypes[string(line[vstart:k])]
+		}
+	}
+	return false
+}
+
+// ParseStructuredJSONLine parses a JSONL line using an optional OutputParserSpec (or built-in fallback paths)
+// and normalizes assistant text, tool calls, touched file paths, errors, and token usage.
+func ParseStructuredJSONLine(line []byte, spec *OutputParserSpec, usage *UsageMetrics) ParsedOutputEvent {
+	var ev ParsedOutputEvent
+	if bytes.IndexByte(line, '{') < 0 {
+		return ev
+	}
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return ev
+	}
+	if isKeepaliveJSONLine(trimmed) {
+		return ev
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		return ev
+	}
+
+	compiled := compiledOutputParserFor(spec)
+
+	for _, p := range compiled.errorPaths {
+		if val, ok := lookupJSONPathParts(obj, p); ok {
 			if msg := extractStringFromAny(val); msg != "" {
 				ev.ModelErr = msg
 				break
@@ -68,8 +188,8 @@ func ParseStructuredJSONLine(line []byte, spec *OutputParserSpec, usage *UsageMe
 
 	if usage != nil {
 		var usageObj map[string]any
-		for _, up := range []string{usagePath, "message.usage", "stats.usage"} {
-			if v, ok := lookupJSONPath(obj, up); ok {
+		for _, up := range compiled.usagePaths {
+			if v, ok := lookupJSONPathParts(obj, up); ok {
 				if m, ok := v.(map[string]any); ok {
 					usageObj = m
 					break
@@ -88,8 +208,8 @@ func ParseStructuredJSONLine(line []byte, spec *OutputParserSpec, usage *UsageMe
 		}
 	}
 
-	for _, p := range textPaths {
-		if val, ok := lookupJSONPath(obj, p); ok {
+	for _, p := range compiled.textPaths {
+		if val, ok := lookupJSONPathParts(obj, p); ok {
 			if txt := extractTextFromAny(val); txt != "" {
 				ev.Text = txt
 				break
@@ -97,16 +217,16 @@ func ParseStructuredJSONLine(line []byte, spec *OutputParserSpec, usage *UsageMe
 		}
 	}
 
-	for _, p := range toolPaths {
-		if val, ok := lookupJSONPath(obj, p); ok {
+	for _, p := range compiled.toolPaths {
+		if val, ok := lookupJSONPathParts(obj, p); ok {
 			if tool := extractStringFromAny(val); tool != "" {
 				ev.ToolName = tool
 				break
 			}
 		}
 	}
-	for _, p := range filePaths {
-		if val, ok := lookupJSONPath(obj, p); ok {
+	for _, p := range compiled.filePaths {
+		if val, ok := lookupJSONPathParts(obj, p); ok {
 			if fp := extractStringFromAny(val); fp != "" {
 				ev.FilePath = fp
 				break
@@ -161,7 +281,10 @@ func parseGenericJSONLine(line []byte, usage *UsageMetrics) (text, milestone, mo
 }
 
 func lookupJSONPath(obj map[string]any, path string) (any, bool) {
-	parts := strings.Split(path, ".")
+	return lookupJSONPathParts(obj, strings.Split(path, "."))
+}
+
+func lookupJSONPathParts(obj map[string]any, parts []string) (any, bool) {
 	var cur any = obj
 	for _, part := range parts {
 		m, ok := cur.(map[string]any)

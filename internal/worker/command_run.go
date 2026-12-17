@@ -78,9 +78,11 @@ func (c *CommandAdapter) Run(ctx context.Context, req RunRequest) (RunResult, er
 	lineCh := streamPipes(stdoutPipe, stderrPipe)
 
 	collector := newRunOutputCollector(req, c.Spec, logFile, activityCh, workerCancel)
+	defer collector.flushLog()
 	for sl := range lineCh {
 		collector.consumeLine(sl)
 	}
+	collector.flushLog()
 
 	stopIdle()
 	waitErr := cmd.Wait()
@@ -251,16 +253,112 @@ func streamPipes(stdout, stderr io.Reader) <-chan streamLine {
 	return lineCh
 }
 
+const (
+	workerLogWriteBufferBytes   = 32 * 1024
+	workerOutputBufferCapBytes  = 512 * 1024
+	workerLogFlushIntervalLines = 64
+)
+
+// tailRingBuffer retains the most recent maxBytes bytes written to it.
+type tailRingBuffer struct {
+	buf      []byte
+	start    int
+	length   int
+	maxBytes int
+}
+
+func newTailRingBuffer(maxBytes int) tailRingBuffer {
+	if maxBytes <= 0 {
+		maxBytes = workerOutputBufferCapBytes
+	}
+	return tailRingBuffer{maxBytes: maxBytes}
+}
+
+func (r *tailRingBuffer) ensureInit() {
+	if r.maxBytes <= 0 {
+		r.maxBytes = workerOutputBufferCapBytes
+	}
+	if len(r.buf) != r.maxBytes {
+		r.buf = make([]byte, r.maxBytes)
+		r.start = 0
+		r.length = 0
+	}
+}
+
+func (r *tailRingBuffer) Len() int { return r.length }
+
+func (r *tailRingBuffer) WriteString(s string) (int, error) {
+	n := len(s)
+	if n == 0 {
+		return 0, nil
+	}
+	r.ensureInit()
+	max := r.maxBytes
+	if max <= 0 {
+		return n, nil
+	}
+	if n >= max {
+		copy(r.buf, s[n-max:])
+		r.start = 0
+		r.length = max
+		return n, nil
+	}
+	if r.length+n > max {
+		overflow := r.length + n - max
+		r.start = (r.start + overflow) % max
+		r.length -= overflow
+	}
+	pos := (r.start + r.length) % max
+	first := copy(r.buf[pos:], s)
+	if first < n {
+		copy(r.buf[:], s[first:])
+	}
+	r.length += n
+	return n, nil
+}
+
+func (r *tailRingBuffer) WriteByte(c byte) error {
+	r.ensureInit()
+	max := r.maxBytes
+	if max <= 0 {
+		return nil
+	}
+	if r.length == max {
+		r.buf[r.start] = c
+		r.start = (r.start + 1) % max
+		return nil
+	}
+	pos := (r.start + r.length) % max
+	r.buf[pos] = c
+	r.length++
+	return nil
+}
+
+func (r *tailRingBuffer) String() string {
+	if r.length == 0 || len(r.buf) == 0 {
+		return ""
+	}
+	if r.start+r.length <= len(r.buf) {
+		return string(r.buf[r.start : r.start+r.length])
+	}
+	out := make([]byte, r.length)
+	first := copy(out, r.buf[r.start:])
+	copy(out[first:], r.buf[:r.length-first])
+	return string(out)
+}
+
 type runOutputCollector struct {
 	req          RunRequest
 	spec         RunnerSpec
 	outFormat    string
 	logFile      *os.File
+	logBuf       *bufio.Writer
+	logLines     int
 	activityCh   chan<- struct{}
 	workerCancel context.CancelCauseFunc
 
-	rawBuf       strings.Builder
-	assistantBuf strings.Builder
+	rawBuf       tailRingBuffer
+	assistantBuf tailRingBuffer
 	totalUsage   UsageMetrics
 	loopDet      ToolLoopDetector
 	scopeReq     string
@@ -272,15 +370,28 @@ type runOutputCollector struct {
 }
 
 func newRunOutputCollector(req RunRequest, spec RunnerSpec, logFile *os.File, activityCh chan<- struct{}, workerCancel context.CancelCauseFunc) *runOutputCollector {
-	return &runOutputCollector{
+	o := &runOutputCollector{
 		req:          req,
 		spec:         spec,
 		outFormat:    strings.ToLower(strings.TrimSpace(spec.OutputFormat)),
 		logFile:      logFile,
 		activityCh:   activityCh,
 		workerCancel: workerCancel,
+		rawBuf:       newTailRingBuffer(workerOutputBufferCapBytes),
+		assistantBuf: newTailRingBuffer(workerOutputBufferCapBytes),
 		seenTools:    make(map[string]bool),
 		seenFiles:    make(map[string]bool),
+	}
+	if logFile != nil {
+		o.logBuf = bufio.NewWriterSize(logFile, workerLogWriteBufferBytes)
+	}
+	return o
+}
+
+func (o *runOutputCollector) flushLog() {
+	if o.logBuf != nil {
+		_ = o.logBuf.Flush()
+		o.logLines = 0
 	}
 }
 
@@ -289,11 +400,15 @@ func (o *runOutputCollector) consumeLine(sl streamLine) {
 	case o.activityCh <- struct{}{}:
 	default:
 	}
-	if o.logFile != nil {
+	if o.logBuf != nil {
 		if sl.isStderr {
-			_, _ = o.logFile.WriteString("[stderr] " + sl.text + "\n")
+			_, _ = o.logBuf.WriteString("[stderr] " + sl.text + "\n")
 		} else {
-			_, _ = o.logFile.WriteString(sl.text + "\n")
+			_, _ = o.logBuf.WriteString(sl.text + "\n")
+		}
+		o.logLines++
+		if o.logLines >= workerLogFlushIntervalLines {
+			o.flushLog()
 		}
 	}
 	appendLine(&o.rawBuf, sl.text)
@@ -314,15 +429,21 @@ func (o *runOutputCollector) consumePiLine(text string) {
 		appendLine(&o.assistantBuf, txt)
 	}
 	if reqFile != "" {
+		o.flushLog()
 		o.triggerScopeExpansion(reqFile)
 		return
 	}
 	if loopErr != nil {
+		o.flushLog()
 		o.workerCancel(loopErr)
 		return
 	}
 	if modelErr != "" {
 		o.lastModelErr = modelErr
+		o.flushLog()
+	}
+	if milestone != "" {
+		o.flushLog()
 	}
 	if ok && o.req.OnProgress != nil {
 		o.req.OnProgress(milestone)
@@ -336,6 +457,10 @@ func (o *runOutputCollector) consumeJSONLine(text string) bool {
 	}
 	if ev.ModelErr != "" {
 		o.lastModelErr = ev.ModelErr
+		o.flushLog()
+	}
+	if ev.Milestone != "" {
+		o.flushLog()
 	}
 	if ev.ToolName != "" && !o.seenTools[ev.ToolName] {
 		o.seenTools[ev.ToolName] = true
@@ -388,11 +513,11 @@ func (o *runOutputCollector) triggerScopeExpansion(reqFile string) {
 	o.workerCancel(fmt.Errorf("%w: %s", ErrScopeExpansion, reqFile))
 }
 
-func appendLine(buf *strings.Builder, line string) {
+func appendLine(buf *tailRingBuffer, line string) {
 	if buf.Len() > 0 {
-		buf.WriteByte('\n')
+		_ = buf.WriteByte('\n')
 	}
-	buf.WriteString(line)
+	_, _ = buf.WriteString(line)
 }
 
 func finalizeRunResult(

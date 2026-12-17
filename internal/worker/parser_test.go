@@ -75,3 +75,56 @@ func TestEventExtractors_TableDriven(t *testing.T) {
 		}
 	})
 }
+
+func TestParseStructuredJSONLinePrecompiledPathsAndKeepaliveShortCircuit(t *testing.T) {
+	spec := &OutputParserSpec{
+		TextPaths:  []string{"payload.msg"},
+		ToolPaths:  []string{"payload.op"},
+		FilePaths:  []string{"payload.target"},
+		ErrorPaths: []string{"payload.err.detail"},
+		UsagePath:  "stats.tokens",
+	}
+	compiled := compiledOutputParserFor(spec)
+	if again := compiledOutputParserFor(spec); again != compiled {
+		t.Fatal("expected compiled parser to be cached for spec pointer")
+	}
+	if len(compiled.textPaths) != 1 || len(compiled.textPaths[0]) != 2 || compiled.textPaths[0][0] != "payload" || compiled.textPaths[0][1] != "msg" {
+		t.Fatalf("unexpected compiled text paths: %#v", compiled.textPaths)
+	}
+	if len(compiled.usagePaths) != 3 || len(compiled.usagePaths[0]) != 2 {
+		t.Fatalf("unexpected compiled usage paths: %#v", compiled.usagePaths)
+	}
+
+	var usage UsageMetrics
+	ev := ParseStructuredJSONLine([]byte(`{"payload":{"op":"write_file","target":"pkg/app.go","msg":"done","err":{"detail":"warn"}},"stats":{"tokens":{"input":9,"output":3}}}`), spec, &usage)
+	if ev.Text != "done" || ev.ToolName != "write_file" || ev.FilePath != "pkg/app.go" || ev.ModelErr != "warn" {
+		t.Fatalf("unexpected parsed event: %+v", ev)
+	}
+	if usage.Input != 9 || usage.Output != 3 {
+		t.Fatalf("unexpected usage: %+v", usage)
+	}
+
+	zero := ParseStructuredJSONLine([]byte(`{"type":"ping"}`), spec, &usage)
+	if zero != (ParsedOutputEvent{}) {
+		t.Fatalf("expected ping keepalive to be ignored, got %+v", zero)
+	}
+	zero = ParseStructuredJSONLine([]byte(` { "type" : "keepalive", "ts" : 1 } `), spec, &usage)
+	if zero != (ParsedOutputEvent{}) {
+		t.Fatalf("expected keepalive to be ignored, got %+v", zero)
+	}
+	zero = ParseStructuredJSONLine([]byte(`plain text line without braces`), spec, &usage)
+	if zero != (ParsedOutputEvent{}) {
+		t.Fatalf("expected non-JSON line to be ignored, got %+v", zero)
+	}
+}
+
+func BenchmarkParseStructuredJSONLine(b *testing.B) {
+	spec := newStructuredParser("message.usage")
+	line := []byte(`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"hello world"}],"usage":{"input_tokens":120,"output_tokens":45,"cache_read_input_tokens":80}}}`)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var usage UsageMetrics
+		_ = ParseStructuredJSONLine(line, spec, &usage)
+	}
+}
