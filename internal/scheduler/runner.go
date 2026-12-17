@@ -69,6 +69,29 @@ func RunDAG(
 	waveErrCh := make(chan string, len(p.Tasks)+1)
 	var dagErrors []string
 	var totalUsage worker.UsageMetrics
+	poller := newControlPoller(repoRoot)
+	cstate := &controlState{}
+	budget := newTokenBudget(resolveMaxTokens(ctx, cfg))
+	// Seed the budget with tokens already spent in earlier RunDAG calls of this
+	// run (statsByID is carried across calls), so MaxTokens is cumulative for
+	// the whole run rather than per invocation.
+	for _, st := range statsByID {
+		budget.add(st.Usage)
+	}
+	budgetExceeded := false
+	pollControls := func() {
+		cmds, err := poller.Poll()
+		if err != nil || len(cmds) == 0 {
+			return
+		}
+		planMu.Lock()
+		changed := applyControlCommands(p, cmds, running, cstate)
+		if changed {
+			_ = saver.MarkDirty(p)
+		}
+		planMu.Unlock()
+	}
+	pollInterval := controlPollInterval
 
 	waveDoneCount := make(map[int]int)
 	waveTotalCount := make(map[int]int)
@@ -96,7 +119,11 @@ func RunDAG(
 	packageP75 := loadHistoricalPackageDurations(repoRoot)
 
 	for {
-		if dagCtx.Err() == nil {
+		pollControls()
+		if budget.exhausted() {
+			budgetExceeded = true
+		}
+		if dagCtx.Err() == nil && !budgetExceeded {
 			planMu.Lock()
 			for i := range schedTasks {
 				schedTasks[i].Status = p.Tasks[i].Status
@@ -119,6 +146,9 @@ func RunDAG(
 			ready := SelectReadyDAGTasksWithScores(schedTasks, runningByID, cfg.Concurrency, critDepth, fanOut, func(selected []plan.Task, cand plan.Task) bool {
 				return !plan.OverlapsAnyTask(cand, runningTasks) && !plan.OverlapsAnyTask(cand, selected)
 			}, packageP75)
+			if cstate.isPaused() || budgetExceeded {
+				ready = nil
+			}
 			var startIndices []int
 			waveCheckFailed := false
 			for _, idx := range ready {
@@ -222,12 +252,49 @@ func RunDAG(
 		}
 
 		if len(running) == 0 {
+			if budgetExceeded {
+				break
+			}
+			if cstate.isPaused() {
+				select {
+				case <-ctx.Done():
+					break
+				case <-time.After(pollInterval):
+				}
+				if ctx.Err() != nil {
+					break
+				}
+				continue
+			}
 			break
 		}
 
-		res := <-doneCh
+		var res dagResult
+		select {
+		case r := <-doneCh:
+			res = r
+		case <-time.After(pollInterval):
+			pollControls()
+			continue
+		case <-ctx.Done():
+			pollControls()
+			// Drain a pending result if one is ready, then loop (which re-enters
+			// the cancelled-context branch). Sleep briefly so a cancelled ctx
+			// with a still-running worker does not spin.
+			select {
+			case r := <-doneCh:
+				res = r
+			default:
+				time.Sleep(pollInterval)
+				continue
+			}
+		}
 		delete(running, res.idx)
 		totalUsage.Add(res.usage)
+		budget.add(res.usage)
+		if budget.exhausted() {
+			budgetExceeded = true
+		}
 
 		planMu.Lock()
 		p.Tasks[res.idx] = res.updatedTask
@@ -372,6 +439,9 @@ func RunDAG(
 
 	if len(dagErrors) > 0 {
 		return fmt.Errorf("DAG execution failed:\n%s", strings.Join(dagErrors, "\n"))
+	}
+	if budgetExceeded {
+		return errMaxTokens(budget.limit, budget.Used())
 	}
 	for _, t := range p.Tasks {
 		if t.Status != plan.StatusDone {
