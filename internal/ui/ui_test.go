@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/synt4xer/takt/internal/worker"
 )
 
 func TestStatusTrackerAtomicWrite(t *testing.T) {
@@ -238,5 +240,113 @@ func TestReadLastLogLine(t *testing.T) {
 				t.Fatalf("ReadLastLogLine(%q) = %q, want %q", tc.path, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestReadLastLogLinesTailSeek(t *testing.T) {
+	tmp := t.TempDir()
+	path := filepath.Join(tmp, "large.log")
+	var sb strings.Builder
+	sb.WriteString("head-marker\n")
+	for i := 0; i < 2000; i++ {
+		sb.WriteString("filler line to exceed the tail window\n")
+	}
+	sb.WriteString("alpha\nalpha\nbeta\n\n gamma \n")
+	if err := os.WriteFile(path, []byte(sb.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := ReadLastLogLines(path, 0); got != nil {
+		t.Fatalf("expected nil for n<=0, got %v", got)
+	}
+	if got := ReadLastLogLines(filepath.Join(tmp, "missing.log"), 2); got != nil {
+		t.Fatalf("expected nil for missing file, got %v", got)
+	}
+
+	got := ReadLastLogLines(path, 3)
+	want := []string{"alpha", "beta", "gamma"}
+	if len(got) != len(want) {
+		t.Fatalf("ReadLastLogLines = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("ReadLastLogLines = %v, want %v", got, want)
+		}
+	}
+	if strings.Contains(strings.Join(got, "\n"), "head-marker") {
+		t.Fatalf("tail read unexpectedly included file head: %v", got)
+	}
+}
+
+func TestStatusTrackerUpdateUsageAndDebounce(t *testing.T) {
+	statusPath := filepath.Join(t.TempDir(), ".agents", "status.json")
+	tracker := NewStatusTracker(statusPath, "feat/usage", []TaskInit{{"T1", 1, "TODO", 0, "low"}}, 3)
+	t.Cleanup(tracker.Close)
+
+	tracker.MarkRunning("T1", 1, "low")
+	tracker.UpdateMilestone("T1", "edit: a.go")
+	tracker.UpdateUsage("T1", &worker.UsageMetrics{Input: 50, CacheRead: 50, Output: 20})
+
+	// Debounced updates are not flushed immediately.
+	raw, err := os.ReadFile(statusPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var before LiveStatus
+	if err := json.Unmarshal(raw, &before); err != nil {
+		t.Fatal(err)
+	}
+	if before.Tasks[0].LastMilestone == "edit: a.go" || before.Tasks[0].Usage != nil {
+		t.Fatalf("expected coalesced update not yet on disk, got %+v", before.Tasks[0])
+	}
+
+	// After the debounce window the latest state is flushed once.
+	time.Sleep(statusFlushDebounce + 200*time.Millisecond)
+	raw, err = os.ReadFile(statusPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var after LiveStatus
+	if err := json.Unmarshal(raw, &after); err != nil {
+		t.Fatal(err)
+	}
+	if after.Tasks[0].LastMilestone != "edit: a.go" {
+		t.Fatalf("expected milestone after debounce, got %+v", after.Tasks[0])
+	}
+	if after.Tasks[0].Usage == nil || after.Tasks[0].Usage.Input != 50 || after.Tasks[0].Usage.CacheRead != 50 || after.Tasks[0].Usage.Output != 20 {
+		t.Fatalf("unexpected usage after debounce: %+v", after.Tasks[0].Usage)
+	}
+	if got := after.Tasks[0].Usage.CacheHitPct(); got != 50 {
+		t.Fatalf("expected 50%% cache hit, got %v", got)
+	}
+
+	// Close flushes pending dirty state without waiting for the debounce timer.
+	tracker.UpdateMilestone("T1", "test: go test")
+	tracker.Close()
+	raw, err = os.ReadFile(statusPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var closed LiveStatus
+	if err := json.Unmarshal(raw, &closed); err != nil {
+		t.Fatal(err)
+	}
+	if closed.Tasks[0].LastMilestone != "test: go test" {
+		t.Fatalf("expected Close to flush pending milestone, got %+v", closed.Tasks[0])
+	}
+}
+
+func BenchmarkReadLastLogLine(b *testing.B) {
+	path := filepath.Join(b.TempDir(), "bench.log")
+	var sb strings.Builder
+	for i := 0; i < 5000; i++ {
+		sb.WriteString("log line from a worker run for tail seek benchmarking\n")
+	}
+	if err := os.WriteFile(path, []byte(sb.String()), 0o644); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = ReadLastLogLine(path)
 	}
 }
