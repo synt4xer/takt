@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -72,6 +73,87 @@ func (cfg RunConfig) logWriter() io.Writer {
 	return os.Stdout
 }
 
+// ClassifyRetryFailure categorizes a retry failure as "corrupted" (worktree should be reset)
+// or "surgical" (targeted fixes from structured diagnostics). It returns "" when unknown.
+func ClassifyRetryFailure(errCategory, prevErr string) string {
+	cat := strings.ToLower(strings.TrimSpace(errCategory))
+	cat = strings.NewReplacer("-", "_", " ", "_").Replace(cat)
+	lowerPrev := strings.ToLower(prevErr)
+
+	isCorruptedSignal := func(s string) bool {
+		switch s {
+		case "loop_detected", "loop", "timeout_with_no_progress", "scope_thrash":
+			return true
+		}
+		return false
+	}
+	if isCorruptedSignal(cat) {
+		return "corrupted"
+	}
+	// Corrupted signals in the raw error take precedence, e.g. a "timeout"
+	// category whose error says timeout_with_no_progress.
+	if strings.Contains(lowerPrev, "loop_detected") || strings.Contains(lowerPrev, "loop detected") ||
+		strings.Contains(lowerPrev, "timeout_with_no_progress") || strings.Contains(lowerPrev, "timeout with no progress") ||
+		(strings.Contains(lowerPrev, "timeout") && strings.Contains(lowerPrev, "no progress")) ||
+		strings.Contains(lowerPrev, "scope_thrash") || strings.Contains(lowerPrev, "scope thrash") {
+		return "corrupted"
+	}
+	switch cat {
+	case "compile", "compile_error", "test", "test_failure", "semantic_missing_test", "semantic", "audit":
+		return "surgical"
+	}
+	if cat == "" || cat == "gate" || cat == "unknown" {
+		switch {
+		case strings.Contains(lowerPrev, "semantic") && strings.Contains(lowerPrev, "test"):
+			return "surgical"
+		case strings.Contains(lowerPrev, "undefined:") || strings.Contains(lowerPrev, "syntax error") || strings.Contains(lowerPrev, "cannot use") || strings.Contains(lowerPrev, "compile"):
+			return "surgical"
+		case strings.Contains(lowerPrev, "audit"), strings.Contains(lowerPrev, "targeted_check"):
+			return "surgical"
+		case strings.Contains(lowerPrev, "fail"):
+			return "surgical"
+		}
+	}
+	return ""
+}
+
+var structuredErrorLineRegex = regexp.MustCompile(`^\s*(?:file://)?((?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.[A-Za-z0-9]+):(\d+)(?::(\d+))?:\s*(.+)$`)
+
+// ExtractStructuredErrorLines returns up to max structured file:line[:col]: message lines from errText.
+func ExtractStructuredErrorLines(errText string, max int) []string {
+	if max <= 0 {
+		max = 5
+	}
+	var out []string
+	seen := make(map[string]bool)
+	for _, line := range strings.Split(errText, "\n") {
+		m := structuredErrorLineRegex.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		formatted := m[1] + ":" + m[2] + ": " + strings.TrimSpace(m[4])
+		if m[3] != "" {
+			formatted = m[1] + ":" + m[2] + ":" + m[3] + ": " + strings.TrimSpace(m[4])
+		}
+		if seen[formatted] {
+			continue
+		}
+		seen[formatted] = true
+		out = append(out, formatted)
+		if len(out) >= max {
+			break
+		}
+	}
+	return out
+}
+
+func resetWorktreeToHEAD(wtDir string) error {
+	if err := vcs.GitRun(wtDir, "reset", "--hard", "HEAD"); err != nil {
+		return err
+	}
+	return vcs.GitRun(wtDir, "clean", "-fd")
+}
+
 // BuildRetryHandoffContext formats diff stat and patch tail for retry attempt >= 2.
 func BuildRetryHandoffContext(wtDir string, attempt int, errCategory string) string {
 	return BuildRetryHandoffContextWithError(wtDir, attempt, errCategory, "")
@@ -87,6 +169,11 @@ func BuildRetryHandoffContextWithError(wtDir string, attempt int, errCategory st
 	}
 	if trimmedErr := strings.TrimSpace(prevErr); trimmedErr != "" {
 		b.WriteString("- Previous Failure Summary:\n```\n" + gate.TrimTailLines(trimmedErr, 20) + "\n```\n")
+		if ClassifyRetryFailure(errCategory, trimmedErr) == "surgical" {
+			if lines := ExtractStructuredErrorLines(trimmedErr, 5); len(lines) > 0 {
+				b.WriteString("- Structured Diagnostics (file:line: message):\n```\n" + strings.Join(lines, "\n") + "\n```\n")
+			}
+		}
 	}
 	if statOut, err := vcs.GitOutput(wtDir, "diff", "--stat"); err == nil && strings.TrimSpace(statOut) != "" {
 		b.WriteString("- Current Worktree Diff Stat:\n```\n" + strings.TrimSpace(statOut) + "\n```\n")
@@ -194,6 +281,13 @@ func executeTaskWithRetriesPhases(
 
 		var retryCtx string
 		if attempt >= 2 {
+			if ClassifyRetryFailure(curErrCategory, t.LastError) == "corrupted" {
+				if resetErr := resetWorktreeToHEAD(wtDir); resetErr != nil {
+					fmt.Fprintf(cfg.logWriter(), "[%s] auto-reset corrupted worktree failed: %v\n", t.ID, resetErr)
+				} else {
+					fmt.Fprintf(cfg.logWriter(), "[%s] auto-reset corrupted worktree to HEAD before retry\n", t.ID)
+				}
+			}
 			retryCtx = BuildRetryHandoffContextWithError(wtDir, attempt, curErrCategory, t.LastError)
 		}
 		toolGuidance := resolveRunnerToolGuidance(registry, runnerName)

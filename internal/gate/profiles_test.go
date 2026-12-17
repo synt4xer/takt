@@ -136,6 +136,83 @@ func TestRunLanguageFormattersGracefulSkipAndFakeTool(t *testing.T) {
 	}
 }
 
+func TestRunLanguageFormattersGoimportsAndRuffFix(t *testing.T) {
+	writeFakeTool := func(t *testing.T, dir, name, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("graceful skip missing goimports and ruff", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("PATH", t.TempDir())
+		for _, f := range []string{"main.go", "app.py"} {
+			if err := os.WriteFile(filepath.Join(dir, f), []byte("x\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := RunLanguageFormattersAndSyntax(context.Background(), dir, []string{"main.go", "app.py"}, map[string]bool{}); err != nil {
+			t.Fatalf("expected graceful skip, got %v", err)
+		}
+	})
+
+	t.Run("goimports invoked with -w", func(t *testing.T) {
+		dir := t.TempDir()
+		binDir := t.TempDir()
+		t.Setenv("PATH", binDir)
+		marker := filepath.Join(dir, "goimports.args")
+		writeFakeTool(t, binDir, "goimports", "echo \"$@\" > "+marker)
+		writeFakeTool(t, binDir, "python3", "exit 0")
+		if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := RunLanguageFormattersAndSyntax(context.Background(), dir, []string{"main.go"}, map[string]bool{}); err != nil {
+			t.Fatalf("expected goimports pass, got %v", err)
+		}
+		data, err := os.ReadFile(marker)
+		if err != nil {
+			t.Fatalf("expected goimports marker: %v", err)
+		}
+		if !strings.Contains(string(data), "-w") || !strings.Contains(string(data), "main.go") {
+			t.Fatalf("unexpected goimports args: %s", data)
+		}
+	})
+
+	t.Run("ruff check --fix invoked", func(t *testing.T) {
+		dir := t.TempDir()
+		binDir := t.TempDir()
+		t.Setenv("PATH", binDir)
+		marker := filepath.Join(dir, "ruff.args")
+		writeFakeTool(t, binDir, "ruff", "echo \"$@\" >> "+marker+"; exit 0")
+		writeFakeTool(t, binDir, "python3", "exit 0")
+		if err := os.WriteFile(filepath.Join(dir, "app.py"), []byte("x=1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := RunLanguageFormattersAndSyntax(context.Background(), dir, []string{"app.py"}, map[string]bool{}); err != nil {
+			t.Fatalf("expected ruff pass, got %v", err)
+		}
+		data, err := os.ReadFile(marker)
+		if err != nil {
+			t.Fatalf("expected ruff marker: %v", err)
+		}
+		if !strings.Contains(string(data), "check --fix") {
+			t.Fatalf("expected ruff check --fix invocation, got: %s", data)
+		}
+	})
+
+	t.Run("ruff check --fix failure reported", func(t *testing.T) {
+		dir := t.TempDir()
+		binDir := t.TempDir()
+		t.Setenv("PATH", binDir)
+		writeFakeTool(t, binDir, "ruff", "case \"$1\" in check) echo lint >&2; exit 1;; *) exit 0;; esac")
+		writeFakeTool(t, binDir, "python3", "exit 0")
+		if err := RunLanguageFormattersAndSyntax(context.Background(), dir, []string{"app.py"}, map[string]bool{}); err == nil || !strings.Contains(err.Error(), "ruff check --fix failed") {
+			t.Fatalf("expected ruff check failure, got %v", err)
+		}
+	})
+}
+
 func TestResolveTool(t *testing.T) {
 	wtDir := t.TempDir()
 	binDir := t.TempDir()
