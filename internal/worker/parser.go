@@ -417,6 +417,176 @@ func ExtractAssistantTextFromEvent(ev map[string]any) string {
 	return sb.String()
 }
 
+// FormatReadableLogLines converts pi/structured JSONL worker log lines into
+// human-readable session lines. Non-JSON and unparsable lines pass through verbatim.
+func FormatReadableLogLines(lines []string) []string {
+	if lines == nil {
+		return nil
+	}
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		out = append(out, formatReadableLogLine(line)...)
+	}
+	return out
+}
+
+func formatReadableLogLine(line string) []string {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" || trimmed[0] != '{' {
+		return []string{line}
+	}
+	var ev map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &ev); err != nil {
+		return []string{line}
+	}
+	if isKeepaliveJSONLine([]byte(trimmed)) {
+		return nil
+	}
+	typ, _ := ev["type"].(string)
+	var out []string
+	switch typ {
+	case "tool_execution_start":
+		name, _ := ev["toolName"].(string)
+		if name == "" {
+			name, _ = ev["tool"].(string)
+		}
+		target := summarizeToolArgsMap(ev)
+		if name != "" {
+			if target != "" {
+				out = append(out, "[tool] "+name+": "+target)
+			} else {
+				out = append(out, "[tool] "+name)
+			}
+		}
+	case "tool_execution_end":
+		name, _ := ev["toolName"].(string)
+		if name == "" {
+			name, _ = ev["tool"].(string)
+		}
+		isErr, _ := ev["isError"].(bool)
+		status := "ok"
+		if isErr {
+			status = "failed"
+		}
+		label := "[tool] " + status
+		if name != "" {
+			label = "[tool] " + name + " " + status
+		}
+		if dur := anyToInt64(ev["durationMs"]); dur > 0 {
+			label += fmt.Sprintf(" (%.0fms)", float64(dur))
+		} else if durF, ok := ev["durationMs"].(float64); ok && durF > 0 {
+			label += fmt.Sprintf(" (%.0fms)", durF)
+		}
+		out = append(out, label)
+		if isErr {
+			if msg, _ := ev["errorMessage"].(string); strings.TrimSpace(msg) != "" {
+				out = append(out, "[error] "+strings.TrimSpace(msg))
+			}
+		}
+	case "message_end", "turn_end":
+		if txt := ExtractAssistantTextFromEvent(ev); strings.TrimSpace(txt) != "" {
+			for _, l := range strings.Split(strings.TrimRight(txt, "\n"), "\n") {
+				out = append(out, "[assistant] "+strings.TrimRight(l, "\r"))
+			}
+		}
+		if msg, ok := ev["message"].(map[string]any); ok {
+			if stop, _ := msg["stopReason"].(string); stop == "error" {
+				errMsg, _ := msg["errorMessage"].(string)
+				if strings.TrimSpace(errMsg) == "" {
+					errMsg = "assistant stopped with error"
+				}
+				out = append(out, "[error] "+strings.TrimSpace(errMsg))
+			} else if errMsg, _ := msg["errorMessage"].(string); strings.TrimSpace(errMsg) != "" {
+				out = append(out, "[error] "+strings.TrimSpace(errMsg))
+			}
+		}
+		if u, ok := ExtractUsageFromEvent(ev); ok {
+			out = append(out, formatUsageLine(u))
+		}
+		if typ == "turn_end" && len(out) == 0 {
+			out = append(out, "[turn] end")
+		}
+	case "session_start", "agent_start":
+		out = append(out, "[session] start")
+	case "session_end", "agent_end":
+		if u, ok := ExtractUsageFromEvent(ev); ok {
+			out = append(out, formatUsageLine(u))
+		}
+		out = append(out, "[session] end")
+	default:
+		if ms := ExtractMilestoneFromEvent(ev); ms != "" {
+			out = append(out, "[session] "+strings.TrimPrefix(ms, "tool:"))
+			if strings.HasPrefix(ms, "tool:") {
+				out[len(out)-1] = "[tool] " + strings.TrimPrefix(ms, "tool:")
+				if target := summarizeToolArgsMap(ev); target != "" {
+					out[len(out)-1] += ": " + target
+				}
+			}
+		}
+	}
+	// Generic structured fallback for events not fully handled above.
+	if len(out) == 0 {
+		var usage UsageMetrics
+		parsed := ParseStructuredJSONLine([]byte(trimmed), nil, &usage)
+		if parsed.ModelErr != "" {
+			out = append(out, "[error] "+parsed.ModelErr)
+		}
+		if parsed.ToolName != "" {
+			label := "[tool] " + parsed.ToolName
+			if parsed.FilePath != "" {
+				label += ": " + parsed.FilePath
+			}
+			out = append(out, label)
+		} else if parsed.Milestone != "" {
+			out = append(out, "[tool] "+strings.TrimPrefix(parsed.Milestone, "tool:"))
+		}
+		if strings.TrimSpace(parsed.Text) != "" {
+			for _, l := range strings.Split(strings.TrimRight(parsed.Text, "\n"), "\n") {
+				out = append(out, "[assistant] "+strings.TrimRight(l, "\r"))
+			}
+		}
+		if u, ok := ExtractUsageFromEvent(ev); ok && (u.Input != 0 || u.Output != 0 || u.CacheRead != 0 || u.CacheWrite != 0) {
+			out = append(out, formatUsageLine(u))
+		}
+	}
+	if len(out) == 0 {
+		// Recognized JSONL event with no readable payload (e.g. lifecycle pings):
+		// drop it rather than leaking raw JSON, unless it has an unknown type
+		// with a name/type worth showing.
+		if typ != "" && (typ == "turn_start" || typ == "message_start" || typ == "message_end" || typ == "turn_end") {
+			return nil
+		}
+		return []string{line}
+	}
+	return out
+}
+
+func formatUsageLine(u UsageMetrics) string {
+	return fmt.Sprintf("[usage] input=%d output=%d cacheRead=%d cacheWrite=%d total=%d", u.Input, u.Output, u.CacheRead, u.CacheWrite, u.Input+u.Output+u.CacheRead+u.CacheWrite)
+}
+
+func summarizeToolArgsMap(ev map[string]any) string {
+	var args any
+	if v, ok := ev["args"]; ok {
+		args = v
+	} else if v, ok := ev["arguments"]; ok {
+		args = v
+	} else if v, ok := ev["input"]; ok {
+		args = v
+	}
+	if args == nil {
+		return ""
+	}
+	if s, ok := args.(string); ok && strings.TrimSpace(s) != "" {
+		return TruncateOneLine(s, 80)
+	}
+	raw, err := json.Marshal(args)
+	if err != nil {
+		return ""
+	}
+	return SummarizeToolArgs(raw)
+}
+
 func anyToInt64(v any) int64 {
 	switch n := v.(type) {
 	case float64:

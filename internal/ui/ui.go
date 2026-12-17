@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"text/tabwriter"
 	"time"
 
@@ -285,6 +286,174 @@ func WatchStatus(ctx context.Context, statusPath string, interval time.Duration)
 			}
 		}
 	}
+}
+
+// LiveProgressRenderer renders a compact multi-line status block.
+// In TTY mode it redraws in place with ANSI cursor-up/clear-line sequences
+// and leaves no trailing residual lines; in plain/non-TTY mode it emits
+// one plain line per update. All methods are concurrency-safe.
+type LiveProgressRenderer struct {
+	mu        sync.Mutex
+	w         io.Writer
+	plain     bool
+	useANSI   bool
+	prevLines int
+	lines     map[string]string
+	order     []string
+	closed    bool
+}
+
+// NewLiveProgressRenderer creates a renderer writing to w.
+// ANSI is enabled only when tty is true and plain is false.
+func NewLiveProgressRenderer(w io.Writer, tty, plain bool) *LiveProgressRenderer {
+	if w == nil {
+		w = io.Discard
+	}
+	r := &LiveProgressRenderer{w: w, plain: plain, useANSI: tty && !plain, lines: make(map[string]string)}
+	return r
+}
+
+// NewLiveProgressRendererForStdout creates a renderer bound to os.Stdout,
+// auto-detecting TTY unless plain is true.
+func NewLiveProgressRendererForStdout(plain bool) *LiveProgressRenderer {
+	return NewLiveProgressRenderer(os.Stdout, isStdoutTTY(), plain)
+}
+
+// IsANSI reports whether ANSI in-place rendering is active.
+func (r *LiveProgressRenderer) IsANSI() bool { return r != nil && r.useANSI }
+
+// IsPlain reports whether plain line mode is active.
+func (r *LiveProgressRenderer) IsPlain() bool { return r == nil || r.plain || !r.useANSI }
+
+// SetTask sets/replaces the status line for id. Empty text removes the line.
+func (r *LiveProgressRenderer) SetTask(id, text string) {
+	if r == nil {
+		return
+	}
+	text = strings.TrimSpace(text)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return
+	}
+	if text == "" {
+		if _, ok := r.lines[id]; ok {
+			delete(r.lines, id)
+			for i, v := range r.order {
+				if v == id {
+					r.order = append(r.order[:i], r.order[i+1:]...)
+					break
+				}
+			}
+		}
+	} else {
+		if _, ok := r.lines[id]; !ok {
+			r.order = append(r.order, id)
+		}
+		r.lines[id] = text
+	}
+	if !r.useANSI {
+		if text != "" {
+			_, _ = fmt.Fprintln(r.w, text)
+		}
+		return
+	}
+	r.renderLocked()
+}
+
+// Update is an alias for SetTask using single-line anonymous updates appended in order.
+// Each call with a distinct key replaces that key's line; repeated calls with same key update in place.
+func (r *LiveProgressRenderer) Update(key, text string) { r.SetTask(key, text) }
+
+// Render emits a plain line immediately (non-TTY/plain) or updates the block (TTY).
+func (r *LiveProgressRenderer) Render(line string) {
+	line = strings.TrimSpace(line)
+	if line == "" || r == nil {
+		return
+	}
+	if !r.useANSI || r.plain {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.closed {
+			return
+		}
+		_, _ = fmt.Fprintln(r.w, line)
+		return
+	}
+	// In ANSI mode treat line as a keyed line keyed by its prefix before ':' or full line.
+	key := line
+	if idx := strings.Index(line, ":"); idx > 0 && idx < 32 {
+		key = line[:idx]
+	}
+	r.SetTask(key, line)
+}
+
+// Flush forces a redraw of the current block (TTY) or is a no-op (plain).
+func (r *LiveProgressRenderer) Flush() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return
+	}
+	r.renderLocked()
+}
+
+// Close finalizes rendering. In ANSI mode it moves below the block and ensures
+// no half-drawn residual lines remain. Idempotent and concurrency-safe.
+func (r *LiveProgressRenderer) Close() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return
+	}
+	r.closed = true
+	if r.useANSI && r.prevLines > 0 {
+		_, _ = fmt.Fprint(r.w, "\r\n")
+		r.prevLines = 0
+	}
+}
+
+func (r *LiveProgressRenderer) renderLocked() {
+	if r.closed {
+		return
+	}
+	lines := make([]string, 0, len(r.order))
+	for _, id := range r.order {
+		if s, ok := r.lines[id]; ok && s != "" {
+			lines = append(lines, s)
+		}
+	}
+	if !r.useANSI {
+		return
+	}
+	var buf strings.Builder
+	if r.prevLines > 0 {
+		buf.WriteString(fmt.Sprintf("\x1b[%dA", r.prevLines))
+	}
+	for i, ln := range lines {
+		buf.WriteString("\r\x1b[2K" + ln)
+		if i < len(lines)-1 {
+			buf.WriteString("\r\n")
+		}
+	}
+	// Clear leftover lines from previous larger block.
+	if r.prevLines > len(lines) {
+		for i := len(lines); i < r.prevLines; i++ {
+			buf.WriteString("\r\n\r\x1b[2K")
+		}
+		buf.WriteString(fmt.Sprintf("\x1b[%dA", r.prevLines-len(lines)))
+	}
+	if len(lines) > 0 {
+		// Stay at end of block without trailing newline so next render can cursor-up.
+	}
+	_, _ = io.WriteString(r.w, buf.String())
+	r.prevLines = len(lines)
 }
 
 func isStdoutTTY() bool {
