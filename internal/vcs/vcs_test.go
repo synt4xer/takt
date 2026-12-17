@@ -490,7 +490,7 @@ func TestPrepareWorktreeSkipsSetupOnExistingAndCachesByLockfile(t *testing.T) {
 	counterFile := filepath.Join(t.TempDir(), "setup-count.txt")
 	setupCmd := "mkdir -p node_modules && printf 'cached-dep\n' > node_modules/dep.txt && printf 'x' >> " + counterFile
 
-	// Task 1: cache miss -> runs SetupCmd and populates .agents/cache/<hash>.
+	// Task 1: cache miss -> runs SetupCmd and populates .takt/cache/setup/<hash>.
 	wt1, err := PrepareWorktree(repo, WorktreeOptions{
 		TaskID:   "T-CACHE-1",
 		SetupCmd: setupCmd,
@@ -528,6 +528,12 @@ func TestPrepareWorktreeSkipsSetupOnExistingAndCachesByLockfile(t *testing.T) {
 	}
 	if len(counts) != 1 {
 		t.Fatalf("expected SetupCmd to run exactly once across reuse and cache hit, ran %d times", len(counts))
+	}
+	if entries, err := os.ReadDir(filepath.Join(repo, ".takt", "cache", "setup")); err != nil || len(entries) == 0 {
+		t.Fatalf("expected setup cache under .takt/cache/setup, entries=%v err=%v", entries, err)
+	}
+	if _, err := os.Stat(filepath.Join(repo, ".agents", "cache")); !os.IsNotExist(err) {
+		t.Fatalf("expected legacy .agents/cache not to be used, stat err=%v", err)
 	}
 
 	// Changing lockfile must invalidate cache and re-run SetupCmd.

@@ -146,17 +146,61 @@ func CopyWorktreeAssets(repoRoot, wtDir string, entries []string) error {
 		seen[rel] = true
 
 		src := filepath.Join(repoRoot, filepath.FromSlash(rel))
-		info, err := os.Stat(src)
-		if os.IsNotExist(err) {
+		if _, err := os.Lstat(src); os.IsNotExist(err) {
 			continue
-		}
-		if err != nil {
+		} else if err != nil {
 			return fmt.Errorf("stat worktree_copies %q: %w", rel, err)
+		}
+		if err := validateCopyPathBoundary(src); err != nil {
+			return fmt.Errorf("copy worktree_copies %q: %w", rel, err)
 		}
 
 		dst := filepath.Join(wtDir, filepath.FromSlash(rel))
-		if err := CopyPathRecursive(src, dst, info); err != nil {
+		if err := cloneOrCopyPath(src, dst); err != nil {
 			return fmt.Errorf("copy worktree_copies %q: %w", rel, err)
+		}
+	}
+	return nil
+}
+
+// validateCopyPathBoundary ensures symlinks inside src resolve within src's root.
+func validateCopyPathBoundary(src string) error {
+	rootBound := filepath.Clean(src)
+	if resolved, err := filepath.EvalSymlinks(rootBound); err == nil {
+		rootBound = resolved
+	}
+	return validateCopyPathBoundaryDepth(src, 0, rootBound)
+}
+
+func validateCopyPathBoundaryDepth(src string, depth int, rootBound string) error {
+	if depth > maxCopyDepth {
+		return fmt.Errorf("validateCopyPathBoundary exceeded max depth %d at %s", maxCopyDepth, src)
+	}
+	info, err := os.Lstat(src)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		resolved, err := filepath.EvalSymlinks(src)
+		if err != nil {
+			return fmt.Errorf("resolve symlink %q: %w", src, err)
+		}
+		rel, relErr := filepath.Rel(rootBound, resolved)
+		if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("symlink %q escapes repository boundary (%s)", src, resolved)
+		}
+		return nil
+	}
+	if !info.IsDir() {
+		return nil
+	}
+	children, err := os.ReadDir(src)
+	if err != nil {
+		return err
+	}
+	for _, child := range children {
+		if err := validateCopyPathBoundaryDepth(filepath.Join(src, child.Name()), depth+1, rootBound); err != nil {
+			return err
 		}
 	}
 	return nil
