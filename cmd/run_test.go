@@ -69,7 +69,19 @@ func testStubRunDeps(repoRoot string, p *plan.Plan) runDeps {
 	}
 }
 
+func stubInstalledRunners(t *testing.T, runners ...string) {
+	t.Helper()
+	orig := builtinInstalledRunners
+	builtinInstalledRunners = func(*worker.Registry) []string {
+		return append([]string(nil), runners...)
+	}
+	t.Cleanup(func() {
+		builtinInstalledRunners = orig
+	})
+}
+
 func TestRunWithDeps(t *testing.T) {
+	stubInstalledRunners(t, "pi")
 	t.Run("early exits and validation", func(t *testing.T) {
 		tmp := t.TempDir()
 		cases := []struct {
@@ -278,6 +290,7 @@ func TestResolveLogWriterDefaults(t *testing.T) {
 }
 
 func TestRunWithDepsJSONEventsKeepsStdoutCleanNDJSON(t *testing.T) {
+	stubInstalledRunners(t, "pi")
 	tmp := t.TempDir()
 	deps := testStubRunDeps(tmp, testBasePlan(plan.StatusTodo))
 	deps.runDAG = func(_ context.Context, _ string, _ scheduler.RunConfig, pl *plan.Plan, _ string, _ map[string]telemetry.TaskExecStats, tracker *ui.StatusTracker, _ string, _ *worker.Registry) error {
@@ -328,6 +341,7 @@ func TestRunWithDepsJSONEventsKeepsStdoutCleanNDJSON(t *testing.T) {
 }
 
 func TestRunWithDepsTextModeKeepsHumanLogsOnStdout(t *testing.T) {
+	stubInstalledRunners(t, "pi")
 	tmp := t.TempDir()
 	deps := testStubRunDeps(tmp, testBasePlan(plan.StatusTodo))
 	deps.runDAG = func(_ context.Context, _ string, _ scheduler.RunConfig, pl *plan.Plan, _ string, _ map[string]telemetry.TaskExecStats, _ *ui.StatusTracker, _ string, _ *worker.Registry) error {
