@@ -2,8 +2,9 @@ BINARY   := takt
 PKG      := ./cmd
 DIST_DIR := dist
 GO       := go
+VERSION  ?= $(shell v=$$(git describe --tags --always --dirty 2>/dev/null); if [ -n "$$v" ]; then echo "$$v"; else echo dev; fi)
 
-LDFLAGS     := -s -w
+LDFLAGS     := -s -w -X main.version=$(VERSION) -X github.com/synt4xer/takt/cmd.version=$(VERSION)
 BUILD_FLAGS := -trimpath -ldflags="$(LDFLAGS)"
 
 PLATFORMS := darwin/arm64 darwin/amd64 linux/amd64 linux/arm64

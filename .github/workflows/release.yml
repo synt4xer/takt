@@ -15,6 +15,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Go
         uses: actions/setup-go@v5
@@ -25,7 +27,12 @@ jobs:
         run: make check
 
       - name: Build release binaries
-        run: make release
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            make release VERSION="${{ github.ref_name }}"
+          else
+            make release VERSION="$(git describe --tags --always --dirty 2>/dev/null || echo dev)"
+          fi
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')

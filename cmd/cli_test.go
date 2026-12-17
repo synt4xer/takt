@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime/debug"
 	"strings"
 	"testing"
 	"time"
@@ -54,6 +55,145 @@ func TestNormalizeLegacyFlags(t *testing.T) {
 			got := normalizeLegacyFlags(tc.in)
 			if !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("normalizeLegacyFlags(%v) = %v, want %v", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestResolveVersion(t *testing.T) {
+	buildInfo := func(v string, ok bool) func() (*debug.BuildInfo, bool) {
+		return func() (*debug.BuildInfo, bool) {
+			if !ok {
+				return nil, false
+			}
+			return &debug.BuildInfo{Main: debug.Module{Version: v}}, true
+		}
+	}
+
+	tests := []struct {
+		name          string
+		ldflags       string
+		readBuildInfo func() (*debug.BuildInfo, bool)
+		want          string
+	}{
+		{
+			name:          "explicit ldflags version wins over build info",
+			ldflags:       "v1.2.3",
+			readBuildInfo: buildInfo("v9.9.9", true),
+			want:          "v1.2.3",
+		},
+		{
+			name:          "dev fallback uses module build info version",
+			ldflags:       "dev",
+			readBuildInfo: buildInfo("v0.5.0", true),
+			want:          "v0.5.0",
+		},
+		{
+			name:          "devel fallback uses module build info version",
+			ldflags:       "(devel)",
+			readBuildInfo: buildInfo("v0.6.0", true),
+			want:          "v0.6.0",
+		},
+		{
+			name:          "empty ldflags uses module build info version",
+			ldflags:       "",
+			readBuildInfo: buildInfo("v0.7.0", true),
+			want:          "v0.7.0",
+		},
+		{
+			name:          "dev fallback when build info unavailable",
+			ldflags:       "dev",
+			readBuildInfo: buildInfo("", false),
+			want:          "dev",
+		},
+		{
+			name:          "devel fallback when build info reports devel",
+			ldflags:       "(devel)",
+			readBuildInfo: buildInfo("(devel)", true),
+			want:          "dev",
+		},
+		{
+			name:          "dev fallback when build info version empty",
+			ldflags:       "dev",
+			readBuildInfo: buildInfo("", true),
+			want:          "dev",
+		},
+		{
+			name:          "explicit ldflags version when build info unavailable",
+			ldflags:       "v2.0.0",
+			readBuildInfo: nil,
+			want:          "v2.0.0",
+		},
+		{
+			name:    "dev fallback recovers injected package version from build settings",
+			ldflags: "dev",
+			readBuildInfo: func() (*debug.BuildInfo, bool) {
+				return &debug.BuildInfo{
+					Main: debug.Module{Version: "v0.1.0+dirty"},
+					Settings: []debug.BuildSetting{{
+						Key:   "-ldflags",
+						Value: "-X github.com/synt4xer/takt/cmd.version=v0.1.0-test",
+					}},
+				}, true
+			},
+			want: "v0.1.0-test",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := resolveVersion(tc.ldflags, tc.readBuildInfo)
+			if got != tc.want {
+				t.Fatalf("resolveVersion(%q) = %q, want %q", tc.ldflags, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRootCmdVersionFlags(t *testing.T) {
+	origVersion := version
+	version = "v1.2.3-test"
+	t.Cleanup(func() { version = origVersion })
+
+	tests := []struct {
+		name       string
+		args       []string
+		normalize  bool
+		wantSubstr string
+	}{
+		{
+			name:       "long version flag",
+			args:       []string{"--version"},
+			wantSubstr: "v1.2.3-test",
+		},
+		{
+			name:       "legacy single dash version flag",
+			args:       []string{"-version"},
+			normalize:  true,
+			wantSubstr: "v1.2.3-test",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := newRootCmdWithRunner(context.Background(), func(_ context.Context, _ Config) error {
+				t.Fatal("run callback should not execute for version flag")
+				return nil
+			})
+			var outBuf, errBuf bytes.Buffer
+			cmd.SetOut(&outBuf)
+			cmd.SetErr(&errBuf)
+			args := tc.args
+			if tc.normalize {
+				args = normalizeLegacyFlags(args)
+			}
+			cmd.SetArgs(args)
+
+			if err := cmd.Execute(); err != nil {
+				t.Fatalf("Execute() error: %v (stderr=%s)", err, errBuf.String())
+			}
+			if !strings.Contains(outBuf.String(), tc.wantSubstr) {
+				t.Fatalf("version output %q does not contain %q", outBuf.String(), tc.wantSubstr)
 			}
 		})
 	}

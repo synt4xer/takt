@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -14,6 +15,65 @@ import (
 )
 
 var defaultWorkerRegistry = worker.NewRegistry()
+
+// version is overridden at build time via -ldflags -X github.com/synt4xer/takt/cmd.version=...
+var version = "dev"
+
+// resolveVersion returns the explicit ldflags version, or falls back to the
+// module BuildInfo version for development builds, and finally to "dev".
+func resolveVersion(ldflagsVersion string, readBuildInfo func() (*debug.BuildInfo, bool)) string {
+	v := strings.TrimSpace(ldflagsVersion)
+	if v != "" && v != "dev" && v != "(devel)" {
+		return v
+	}
+	if readBuildInfo != nil {
+		if bi, ok := readBuildInfo(); ok && bi != nil {
+			if injected := versionFromBuildSettings(bi); injected != "" {
+				return injected
+			}
+			mv := strings.TrimSpace(bi.Main.Version)
+			if mv != "" && mv != "(devel)" {
+				return mv
+			}
+		}
+	}
+	if v != "" && v != "(devel)" {
+		return v
+	}
+	return "dev"
+}
+
+// versionFromBuildSettings recovers an explicit package version injected via
+// -ldflags -X that could not be applied directly to the main package symbol.
+func versionFromBuildSettings(bi *debug.BuildInfo) string {
+	const (
+		pkgPrefix = "github.com/synt4xer/takt/cmd.version="
+		xPrefix   = "-X=" + pkgPrefix
+	)
+	for _, s := range bi.Settings {
+		if s.Key != "-ldflags" {
+			continue
+		}
+		fields := strings.Fields(s.Value)
+		for i, field := range fields {
+			field = strings.Trim(field, "\"'")
+			switch {
+			case strings.HasPrefix(field, xPrefix):
+				if v := strings.TrimSpace(strings.TrimPrefix(field, xPrefix)); v != "" {
+					return v
+				}
+			case field == "-X" && i+1 < len(fields):
+				next := strings.Trim(fields[i+1], "\"'")
+				if strings.HasPrefix(next, pkgPrefix) {
+					if v := strings.TrimSpace(strings.TrimPrefix(next, pkgPrefix)); v != "" {
+						return v
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
 
 // Config holds CLI flag values for takt.
 type Config struct {
@@ -67,6 +127,7 @@ func newRootCmdWithRunner(ctx context.Context, runFn func(context.Context, Confi
 	cmd := &cobra.Command{
 		Use:          "takt",
 		Short:        "Orchestrate multi-task coding plans in isolated git worktrees",
+		Version:      resolveVersion(version, debug.ReadBuildInfo),
 		SilenceUsage: true,
 		Args:         cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
