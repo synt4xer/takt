@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"os/exec"
 	"os/signal"
 	"runtime/debug"
 	"strings"
@@ -15,6 +17,30 @@ import (
 )
 
 var defaultWorkerRegistry = worker.NewRegistry()
+
+// liveRenderer is wired from Config.Plain/Stdout TTY in runWithDeps.
+var liveRenderer *ui.LiveProgressRenderer
+
+var execLookPath = func(name string) (string, error) { return exec.LookPath(name) }
+
+var builtinInstalledRunners = func(registry *worker.Registry) []string {
+	if registry == nil {
+		registry = defaultWorkerRegistry
+	}
+	return detectInstalledRunners(registry, execLookPath)
+}
+
+// autoDetectRunner returns cfg.Runner when set, else the first installed built-in.
+func autoDetectRunner(cfg Config, registry *worker.Registry) (string, error) {
+	if strings.TrimSpace(cfg.Runner) != "" {
+		return strings.TrimSpace(cfg.Runner), nil
+	}
+	installed := builtinInstalledRunners(registry)
+	if len(installed) > 0 {
+		return installed[0], nil
+	}
+	return "", fmt.Errorf("no installed runner found (tried %s); install pi, opencode, claude, or codex, or set --runner explicitly", strings.Join(builtinRunnerPreference(), ", "))
+}
 
 // version is overridden at build time via -ldflags -X github.com/synt4xer/takt/cmd.version=...
 var version = "dev"
@@ -99,6 +125,8 @@ type Config struct {
 	Runner         string
 	RunnerExplicit bool
 	Events         string
+	MaxTokens      int64
+	Plain          bool
 }
 
 func main() {
@@ -133,12 +161,21 @@ func newRootCmdWithRunner(ctx context.Context, runFn func(context.Context, Confi
 		Args:         cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg.RunnerExplicit = cmd.Flags().Changed("runner")
+			if cfg.NoFinalChecks {
+				cfg.SkipFinal = true
+			}
 			return runFn(ctx, cfg)
 		},
 	}
 	bindRunFlags(cmd, &cfg)
 
 	cmd.AddCommand(
+		newRunCmd(ctx, runFn),
+		newStatusCmd(),
+		newWatchCmd(ctx),
+		newCleanCmd(ctx),
+		newCheckCmd(ctx),
+		newInitCmd(),
 		newRetryCmd(),
 		newApproveScopeCmd(),
 		newInspectCmd(),
@@ -160,7 +197,9 @@ func bindRunFlags(cmd *cobra.Command, cfg *Config) {
 	f.StringVar(&cfg.TaskID, "task", "", "Optional single task ID to execute")
 	f.BoolVar(&cfg.SkipWorker, "skip-worker", false, "Skip invoking worker; verify and integrate existing worktree")
 	f.BoolVar(&cfg.SkipFinal, "skip-final", false, "Skip repository-wide final_checks")
-	f.BoolVar(&cfg.NoFinalChecks, "no-final-checks", false, "Skip repository-wide final_checks")
+	f.BoolVar(&cfg.NoFinalChecks, "no-final-checks", false, "Skip repository-wide final_checks (deprecated alias of --skip-final)")
+	_ = f.MarkHidden("no-final-checks")
+	_ = f.MarkDeprecated("no-final-checks", "use --skip-final instead")
 	f.StringVar(&cfg.Feedback, "feedback", "", "Optional file path with audit findings for --task fix runs")
 	f.StringVar(&cfg.CommitMsg, "commit-msg", "", "Optional commit message override for --task fix runs")
 	f.StringVar(&cfg.CleanID, "clean", "", "Clean worktree and wt/<id> branch for task ID and exit")
@@ -171,8 +210,10 @@ func bindRunFlags(cmd *cobra.Command, cfg *Config) {
 	f.StringVar(&cfg.StatusPath, "status", ".agents/status.json", "Path to write live atomic JSON progress status (empty disables)")
 	f.BoolVar(&cfg.Watch, "watch", false, "Watch live progress from status JSON file and exit when all tasks finish")
 	f.BoolVar(&cfg.Sandbox, "sandbox", false, "Run workers inside OS sandbox (sandbox-exec on macOS, bwrap on Linux)")
-	f.StringVar(&cfg.Runner, "runner", "pi", "Worker adapter name (pi, opencode, commandcode, kiro, kilo, cursor, copilot, claude, codex, or custom runner in orchestrator.json)")
+	f.StringVar(&cfg.Runner, "runner", "", "Worker adapter name (pi, opencode, commandcode, kiro, kilo, cursor, copilot, claude, codex, or custom runner in orchestrator.json); empty auto-detects an installed built-in")
 	f.StringVar(&cfg.Events, "events", ui.EventFormatText, "Stdout progress event format: text (human-readable) or json (NDJSON)")
+	f.Int64Var(&cfg.MaxTokens, "max-tokens", 0, "Cumulative token budget; stop the run when exceeded (0 disables)")
+	f.BoolVar(&cfg.Plain, "plain", false, "Disable TTY live progress rendering; emit plain lines")
 }
 
 // normalizeLegacyFlags converts Go flag-style multi-character single-dash flags

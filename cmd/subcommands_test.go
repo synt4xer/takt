@@ -285,10 +285,17 @@ func TestMutatingSubcommandsAcquireOrchestratorLock(t *testing.T) {
 
 			var out bytes.Buffer
 			err = r.run(t, deps, &out)
-			if err == nil {
+			if r.name == "retry" || r.name == "approve-scope" {
+				if err != nil {
+					t.Fatalf("queued control while lock held: %v", err)
+				}
+				data, rerr := os.ReadFile(filepath.Join(repo, ".agents", "control.jsonl"))
+				if rerr != nil || len(data) == 0 {
+					t.Fatalf("control.jsonl missing: %v", rerr)
+				}
+			} else if err == nil {
 				t.Fatal("expected error while orchestrator lock is held")
-			}
-			if !strings.Contains(err.Error(), "orchestrator lock already held by another running takt process") {
+			} else if !strings.Contains(err.Error(), "orchestrator lock already held by another running takt process") {
 				t.Fatalf("error = %v, want orchestrator lock message", err)
 			}
 			if saved != 0 {
@@ -328,12 +335,15 @@ func TestRunPlanOptimizeTableDriven(t *testing.T) {
 		return &plan.Plan{
 			FeatureBranch: "feat/opt-optimal",
 			Tasks: []plan.Task{{
-				ID:            "T1",
-				Wave:          1,
-				Title:         "Task one",
-				Status:        plan.StatusTodo,
-				CommitMessage: "feat: task one",
-				WritableFiles: []string{"a.go"},
+				ID:                 "T1",
+				Wave:               1,
+				Title:              "Task one",
+				Status:             plan.StatusTodo,
+				CommitMessage:      "feat: task one",
+				WritableFiles:      []string{"a.go"},
+				Requirements:       []string{"req"},
+				AcceptanceCriteria: []string{"ac"},
+				TargetedChecks:     []string{"go test ./..."},
 			}},
 		}
 	}
@@ -687,4 +697,60 @@ func TestInspectDiffForCommitAndWorktree(t *testing.T) {
 			t.Fatalf("expected cli diff output with marker, got:\n%s", got)
 		}
 	})
+}
+
+func TestInspectRawVsFormattedAndQueuedControl(t *testing.T) {
+	repo := initDoctorTestRepo(t, ".worktrees/\n")
+	agentsDir := filepath.Join(repo, ".agents")
+	planPath := filepath.Join(agentsDir, "PLAN.json")
+	if err := os.MkdirAll(filepath.Join(agentsDir, "logs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := &plan.Plan{FeatureBranch: "feat/inspect2", Model: plan.DefaultModel, Tasks: []plan.Task{{ID: "T1", Wave: 1, Title: "One", Status: plan.StatusBlocked, CommitMessage: "feat: one", WritableFiles: []string{"a.go"}, Requirements: []string{"r"}, AcceptanceCriteria: []string{"a"}, TargetedChecks: []string{"go test ./..."}}}}
+	if err := plan.SavePlan(planPath, p); err != nil {
+		t.Fatal(err)
+	}
+	rawLine := `{"type":"tool_execution_start","toolName":"read","args":{"path":"a.go"}}`
+	if err := os.WriteFile(filepath.Join(agentsDir, "logs", "T1.log"), []byte(rawLine+"\nplain\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	deps := defaultSubcommandDeps()
+	deps.getwd = func() (string, error) { return repo, nil }
+	var out bytes.Buffer
+	if err := runInspectWithOptions(&out, planPath, "T1", inspectOptions{lines: 5}, deps); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), `"toolName"`) || !strings.Contains(out.String(), "[tool] read") {
+		t.Fatalf("formatted inspect: %s", out.String())
+	}
+	out.Reset()
+	if err := runInspectWithOptions(&out, planPath, "T1", inspectOptions{lines: 5, raw: true}, deps); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), `"toolName":"read"`) {
+		t.Fatalf("raw inspect: %s", out.String())
+	}
+
+	// queued control when lock held
+	unlock, err := vcs.AcquireOrchestratorLock(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	out.Reset()
+	deps2 := defaultSubcommandDeps()
+	deps2.getwd = func() (string, error) { return repo, nil }
+	if err := runApproveScopeWithDeps(&out, planPath, "T1", "b.go", deps2); err != nil {
+		t.Fatalf("approve queued: %v", err)
+	}
+	if err := runRetryWithDeps(&out, planPath, false, "T1", deps2); err != nil {
+		t.Fatalf("retry queued: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(repo, ".agents", "control.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "approve-scope") || !strings.Contains(string(data), `"action":"retry"`) {
+		t.Fatalf("control.jsonl: %s", string(data))
+	}
 }
