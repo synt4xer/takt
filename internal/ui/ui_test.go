@@ -336,6 +336,82 @@ func TestStatusTrackerUpdateUsageAndDebounce(t *testing.T) {
 	}
 }
 
+func TestLiveProgressRendererPlainAndTTY(t *testing.T) {
+	// Plain: non-TTY and plain=true both emit plain lines without ANSI.
+	for _, tc := range []struct {
+		name       string
+		tty, plain bool
+	}{
+		{"non-tty", false, false},
+		{"plain overrides tty", true, true},
+	} {
+		var buf bytes.Buffer
+		r := NewLiveProgressRenderer(&buf, tc.tty, tc.plain)
+		if r.IsANSI() {
+			t.Fatalf("%s: expected non-ANSI", tc.name)
+		}
+		r.SetTask("T1", "[T1] running")
+		r.SetTask("T2", "[T2] running")
+		r.Render("[T1] done")
+		r.Close()
+		r.SetTask("T1", "after close") // no-op
+		out := buf.String()
+		if strings.Contains(out, "\x1b[") {
+			t.Fatalf("%s: unexpected ANSI in %q", tc.name, out)
+		}
+		for _, want := range []string{"[T1] running", "[T2] running", "[T1] done"} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("%s: missing %q in %q", tc.name, want, out)
+			}
+		}
+		if strings.Contains(out, "after close") {
+			t.Fatalf("%s: write after close leaked", tc.name)
+		}
+	}
+	// TTY: ANSI in-place updates, cursor-up on redraw, Close idempotent.
+	var buf bytes.Buffer
+	r := NewLiveProgressRenderer(&buf, true, false)
+	if !r.IsANSI() {
+		t.Fatal("expected ANSI mode")
+	}
+	r.SetTask("T1", "[T1] running")
+	r.SetTask("T2", "[T2] running")
+	r.SetTask("T1", "[T1] done")
+	r.SetTask("T2", "") // shrink block, clears leftover line
+	r.Close()
+	r.Close()
+	out := buf.String()
+	if !strings.Contains(out, "\x1b[") {
+		t.Fatalf("expected ANSI escapes in %q", out)
+	}
+	if !strings.Contains(out, "\x1b[2K") {
+		t.Fatalf("expected clear-line in %q", out)
+	}
+	if !strings.Contains(out, "[T1] done") {
+		t.Fatalf("missing updated line in %q", out)
+	}
+	// Concurrent use must be race-free (run with -race in CI).
+	var buf2 bytes.Buffer
+	r2 := NewLiveProgressRenderer(&buf2, true, false)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			id := string(rune('A' + n))
+			for j := 0; j < 20; j++ {
+				r2.SetTask(id, "line")
+				r2.Flush()
+			}
+		}(i)
+	}
+	wg.Wait()
+	r2.Close()
+	if !strings.Contains(buf2.String(), "\x1b[") {
+		t.Fatal("expected ANSI in concurrent render")
+	}
+}
+
 func BenchmarkReadLastLogLine(b *testing.B) {
 	path := filepath.Join(b.TempDir(), "bench.log")
 	var sb strings.Builder

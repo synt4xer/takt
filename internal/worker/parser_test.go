@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -115,6 +116,49 @@ func TestParseStructuredJSONLinePrecompiledPathsAndKeepaliveShortCircuit(t *test
 	zero = ParseStructuredJSONLine([]byte(`plain text line without braces`), spec, &usage)
 	if zero != (ParsedOutputEvent{}) {
 		t.Fatalf("expected non-JSON line to be ignored, got %+v", zero)
+	}
+}
+
+func TestFormatReadableLogLines(t *testing.T) {
+	in := []string{
+		`plain session line`,
+		`{"type":"tool_execution_start","toolName":"read","args":{"path":"internal/ui/ui.go"}}`,
+		`{"type":"tool_execution_end","toolName":"read","isError":false,"durationMs":42}`,
+		`{"type":"tool_execution_end","toolName":"bash","isError":true,"durationMs":7,"errorMessage":"boom"}`,
+		`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"hello world"}],"usage":{"input":10,"output":5,"cacheRead":2,"cacheWrite":1}}}`,
+		`{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"model boom","content":[]}}`,
+		`{"type":"turn_end","message":{"role":"assistant","usage":{"input_tokens":3,"output_tokens":4}}}`,
+		`{"type":"session_start"}`,
+		`not json {broken`,
+		``,
+	}
+	out := FormatReadableLogLines(in)
+	got := strings.Join(out, "\n")
+	for _, want := range []string{
+		"plain session line",
+		"[tool] read: internal/ui/ui.go",
+		"[tool] read ok (42ms)",
+		"[tool] bash failed (7ms)",
+		"[error] boom",
+		"[assistant] hello world",
+		"[usage] input=10 output=5 cacheRead=2 cacheWrite=1 total=18",
+		"[error] model boom",
+		"[usage] input=3 output=4 cacheRead=0 cacheWrite=0 total=7",
+		"[session] start",
+		"not json {broken",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, `{"type"`) {
+		t.Fatalf("raw JSON leaked:\n%s", got)
+	}
+	if FormatReadableLogLines(nil) != nil {
+		t.Fatal("nil input should return nil")
+	}
+	if got := FormatReadableLogLines([]string{}); len(got) != 0 {
+		t.Fatalf("empty input: %v", got)
 	}
 }
 
