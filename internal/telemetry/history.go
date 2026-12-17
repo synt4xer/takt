@@ -24,6 +24,7 @@ type HistoryRecord struct {
 	DurationSec     float64         `json:"duration_sec"`
 	Phases          *PhaseDurations `json:"phases,omitempty"`
 	FailureCategory string          `json:"failure_category"` // none, hook, compile, test, timeout, scope, verifier, other
+	Runner          string          `json:"runner,omitempty"`
 	Model           string          `json:"model,omitempty"`
 	Thinking        string          `json:"thinking,omitempty"`
 	CacheHitRate    float64         `json:"cache_hit_rate,omitempty"`
@@ -147,6 +148,54 @@ func LoadHistory(historyPath string) ([]HistoryRecord, error) {
 		return records, fmt.Errorf("scan history %q: %w", historyPath, err)
 	}
 	return records, nil
+}
+
+// BuildPackageDurationMap computes the p75 duration in seconds for each package
+// present in the supplied history records.
+func BuildPackageDurationMap(records []HistoryRecord) map[string]float64 {
+	byPkg := make(map[string][]float64)
+	for _, rec := range records {
+		if rec.DurationSec < 0 {
+			continue
+		}
+		for _, pkg := range rec.Packages {
+			pkg = strings.TrimSpace(pkg)
+			if pkg == "" {
+				continue
+			}
+			byPkg[pkg] = append(byPkg[pkg], rec.DurationSec)
+		}
+	}
+	out := make(map[string]float64, len(byPkg))
+	for pkg, durations := range byPkg {
+		out[pkg] = percentile75(durations)
+	}
+	return out
+}
+
+// HistoricalPackageP75 loads historyPath (best-effort) and returns p75 durations per package.
+func HistoricalPackageP75(historyPath string) map[string]float64 {
+	records, err := LoadHistory(historyPath)
+	if err != nil || len(records) == 0 {
+		return map[string]float64{}
+	}
+	return BuildPackageDurationMap(records)
+}
+
+func percentile75(values []float64) float64 {
+	if len(values) == 0 {
+		return 0
+	}
+	sorted := append([]float64(nil), values...)
+	sort.Float64s(sorted)
+	rank := int(math.Ceil(0.75*float64(len(sorted)))) - 1
+	if rank < 0 {
+		rank = 0
+	}
+	if rank >= len(sorted) {
+		rank = len(sorted) - 1
+	}
+	return sorted[rank]
 }
 
 // RecommendForTasks produces data-backed timeout, thinking, model, and fail-fast

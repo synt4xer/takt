@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -92,6 +93,7 @@ func RunDAG(
 
 	schedTasks := plan.SynthesizeWaveDependencies(p.Tasks)
 	critDepth, fanOut := ComputeDAGPriorityScores(schedTasks)
+	packageP75 := loadHistoricalPackageDurations(repoRoot)
 
 	for {
 		if dagCtx.Err() == nil {
@@ -116,7 +118,7 @@ func RunDAG(
 			}
 			ready := SelectReadyDAGTasksWithScores(schedTasks, runningByID, cfg.Concurrency, critDepth, fanOut, func(selected []plan.Task, cand plan.Task) bool {
 				return !plan.OverlapsAnyTask(cand, runningTasks) && !plan.OverlapsAnyTask(cand, selected)
-			})
+			}, packageP75)
 			var startIndices []int
 			waveCheckFailed := false
 			for _, idx := range ready {
@@ -243,7 +245,7 @@ func RunDAG(
 			updatedBlocked := p.Tasks[res.idx]
 			planMu.Unlock()
 			_ = telemetry.AppendRunLedgerWithPhases(repoRoot, runID, updatedBlocked, res.duration, res.phases, res.usage)
-			telemetry.RecordTaskHistoryWithPhases(repoRoot, runID, updatedBlocked, res.duration, res.phases, res.usage, res.err.Error())
+			telemetry.RecordTaskHistoryWithPlanAndPhases(repoRoot, runID, p, cfg.Runner, updatedBlocked, res.duration, res.phases, res.usage, res.err.Error())
 			tracker.MarkFinished(t.ID, plan.StatusBlocked)
 			fmt.Fprintf(cfg.logWriter(), "[BLOCKED] %s: %v\n", t.ID, res.err)
 			dagErrors = append(dagErrors, fmt.Sprintf("%s: %v", t.ID, res.err))
@@ -307,7 +309,7 @@ func RunDAG(
 			}
 		}(t.ID)
 		_ = telemetry.AppendRunLedgerWithPhases(repoRoot, runID, updatedDoneTask, res.duration, res.phases, res.usage)
-		telemetry.RecordTaskHistoryWithPhases(repoRoot, runID, updatedDoneTask, res.duration, res.phases, res.usage, "")
+		telemetry.RecordTaskHistoryWithPlanAndPhases(repoRoot, runID, p, cfg.Runner, updatedDoneTask, res.duration, res.phases, res.usage, "")
 		tracker.MarkFinished(t.ID, plan.StatusDone)
 
 		if err := telemetry.AppendReviewEntry(cfg.ReviewPath, updatedDoneTask, t.CommitMessage, hash, res.changedFiles, res.usage); err != nil {
@@ -377,4 +379,15 @@ func RunDAG(
 		}
 	}
 	return nil
+}
+
+func loadHistoricalPackageDurations(repoRoot string) map[string]float64 {
+	if strings.TrimSpace(repoRoot) == "" {
+		return nil
+	}
+	records, err := telemetry.LoadHistory(filepath.Join(repoRoot, ".agents", "history.jsonl"))
+	if err != nil || len(records) == 0 {
+		return nil
+	}
+	return telemetry.BuildPackageDurationMap(records)
 }

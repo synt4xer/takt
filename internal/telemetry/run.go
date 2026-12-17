@@ -398,9 +398,25 @@ func RecordTaskHistory(repoRoot, runID string, t plan.Task, dur time.Duration, u
 
 // RecordTaskHistoryWithPhases appends a HistoryRecord with phase timings to .agents/history.jsonl.
 func RecordTaskHistoryWithPhases(repoRoot, runID string, t plan.Task, dur time.Duration, phases PhaseDurations, usage worker.UsageMetrics, errMsg string) {
+	recordTaskHistory(repoRoot, runID, nil, "", t, dur, phases, usage, errMsg)
+}
+
+// RecordTaskHistoryWithPlanAndPhases appends a HistoryRecord using the effective
+// resolved runner, model, and thinking level for the task.
+func RecordTaskHistoryWithPlanAndPhases(repoRoot, runID string, p *plan.Plan, defaultRunner string, t plan.Task, dur time.Duration, phases PhaseDurations, usage worker.UsageMetrics, errMsg string) {
+	recordTaskHistory(repoRoot, runID, p, defaultRunner, t, dur, phases, usage, errMsg)
+}
+
+func recordTaskHistory(repoRoot, runID string, p *plan.Plan, defaultRunner string, t plan.Task, dur time.Duration, phases PhaseDurations, usage worker.UsageMetrics, errMsg string) {
 	if strings.TrimSpace(repoRoot) == "" {
 		return
 	}
+	attempt := t.Attempts
+	if attempt < 1 {
+		attempt = 1
+	}
+	runner, model := plan.ResolveRunnerAndModelForAttempt(p, t, defaultRunner, attempt, false)
+	thinking := plan.ResolveThinking(t.Thinking, attempt)
 	rec := HistoryRecord{
 		Timestamp:       time.Now().UTC().Format(time.RFC3339),
 		RunID:           runID,
@@ -411,8 +427,9 @@ func RecordTaskHistoryWithPhases(repoRoot, runID string, t plan.Task, dur time.D
 		DurationSec:     dur.Seconds(),
 		Phases:          phases.Ptr(),
 		FailureCategory: ClassifyFailure(errMsg),
-		Model:           t.Model,
-		Thinking:        t.Thinking,
+		Runner:          runner,
+		Model:           model,
+		Thinking:        thinking,
 		CacheHitRate:    usage.CacheHitPct(),
 	}
 	_ = AppendHistory(filepath.Join(repoRoot, ".agents", "history.jsonl"), rec)

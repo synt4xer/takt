@@ -341,3 +341,63 @@ func TestAppendReviewEntryAndRecordTaskHistory(t *testing.T) {
 		t.Fatalf("unexpected history records: %+v", hist)
 	}
 }
+
+func TestHistoryRecordPersistsEffectiveRunnerModelAndThinking(t *testing.T) {
+	repo := t.TempDir()
+	p := &plan.Plan{
+		Model:           "plan-effective-model",
+		Runner:          "plan-runner",
+		EscalationModel: "strong-model",
+	}
+	task := plan.Task{
+		ID:            "T-EFFECTIVE",
+		Status:        plan.StatusDone,
+		Attempts:      1,
+		WritableFiles: []string{"internal/gate/gate.go"},
+	}
+	RecordTaskHistoryWithPlanAndPhases(repo, "run-effective", p, "default-runner", task, 3*time.Second, PhaseDurations{}, worker.UsageMetrics{}, "")
+
+	hist, err := LoadHistory(filepath.Join(repo, ".agents", "history.jsonl"))
+	if err != nil {
+		t.Fatalf("LoadHistory: %v", err)
+	}
+	if len(hist) != 1 {
+		t.Fatalf("expected 1 history record, got %d", len(hist))
+	}
+	rec := hist[0]
+	if rec.Runner != "plan-runner" || rec.Model != "plan-effective-model" || rec.Thinking != "low" {
+		t.Fatalf("unexpected effective history fields: runner=%q model=%q thinking=%q", rec.Runner, rec.Model, rec.Thinking)
+	}
+}
+
+func TestBuildPackageDurationMapP75(t *testing.T) {
+	records := []HistoryRecord{
+		{TaskID: "T1", Packages: []string{"internal/a"}, DurationSec: 10},
+		{TaskID: "T2", Packages: []string{"internal/a"}, DurationSec: 20},
+		{TaskID: "T3", Packages: []string{"internal/a"}, DurationSec: 30},
+		{TaskID: "T4", Packages: []string{"internal/a"}, DurationSec: 40},
+		{TaskID: "T5", Packages: []string{"internal/b"}, DurationSec: 5},
+	}
+	durations := BuildPackageDurationMap(records)
+	if durations["internal/a"] != 30 {
+		t.Fatalf("expected p75 for internal/a to be 30, got %v", durations["internal/a"])
+	}
+	if durations["internal/b"] != 5 {
+		t.Fatalf("expected p75 for internal/b to be 5, got %v", durations["internal/b"])
+	}
+
+	repo := t.TempDir()
+	histPath := filepath.Join(repo, ".agents", "history.jsonl")
+	for _, rec := range records {
+		if err := AppendHistory(histPath, rec); err != nil {
+			t.Fatalf("AppendHistory: %v", err)
+		}
+	}
+	loaded := HistoricalPackageP75(histPath)
+	if loaded["internal/a"] != 30 {
+		t.Fatalf("expected loaded p75 for internal/a to be 30, got %v", loaded["internal/a"])
+	}
+	if missing := HistoricalPackageP75(filepath.Join(repo, ".agents", "missing.jsonl")); len(missing) != 0 {
+		t.Fatalf("expected empty map for missing history file, got %v", missing)
+	}
+}

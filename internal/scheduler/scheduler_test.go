@@ -408,3 +408,33 @@ func TestExecuteTaskWithRetries429EscalatesEscalationChain(t *testing.T) {
 		t.Fatalf("unexpected escalation sequence: %v", runners)
 	}
 }
+
+func TestSelectReadyDAGTasksWithScoresLPTTieBreak(t *testing.T) {
+	tasks := []plan.Task{
+		{ID: "T-FAST", Status: plan.StatusTodo, WritableFiles: []string{"internal/fast/a.go"}},
+		{ID: "T-SLOW", Status: plan.StatusTodo, WritableFiles: []string{"internal/slow/b.go"}},
+	}
+	critDepth, fanOut := ComputeDAGPriorityScores(tasks)
+	canRunTogether := func(selected []plan.Task, cand plan.Task) bool {
+		return !plan.OverlapsAnyTask(cand, selected)
+	}
+	pkgP75 := map[string]float64{
+		"internal/fast": 10,
+		"internal/slow": 120,
+	}
+
+	ready := SelectReadyDAGTasksWithScores(tasks, map[string]bool{}, len(tasks), critDepth, fanOut, canRunTogether, pkgP75)
+	if len(ready) != 2 || tasks[ready[0]].ID != "T-SLOW" || tasks[ready[1]].ID != "T-FAST" {
+		t.Fatalf("expected historically slower T-SLOW before T-FAST, got %v", ready)
+	}
+
+	readyNoLPT := SelectReadyDAGTasksWithScores(tasks, map[string]bool{}, len(tasks), critDepth, fanOut, canRunTogether)
+	if len(readyNoLPT) != 2 || tasks[readyNoLPT[0]].ID != "T-FAST" {
+		t.Fatalf("expected deterministic ID order without LPT history, got %v", readyNoLPT)
+	}
+
+	readyLPT := SelectReadyDAGTasksWithLPT(tasks, map[string]bool{}, 1, pkgP75, canRunTogether)
+	if len(readyLPT) != 1 || tasks[readyLPT[0]].ID != "T-SLOW" {
+		t.Fatalf("expected SelectReadyDAGTasksWithLPT to pick T-SLOW first, got %v", readyLPT)
+	}
+}
