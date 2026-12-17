@@ -21,15 +21,28 @@ func LoadPlan(planPath string) (*Plan, error) {
 	return LoadPlanForRepo("", planPath)
 }
 
-// LoadPlanForRepo reads a plan JSON file and applies .agents/orchestrator.json and built-in defaults.
+// LoadPlanForRepo reads a plan file (.json/.jsonc or .yaml/.yml) and applies .agents/orchestrator.json and built-in defaults.
 func LoadPlanForRepo(repoRoot, planPath string) (*Plan, error) {
 	data, err := os.ReadFile(planPath)
 	if err != nil {
 		return nil, fmt.Errorf("read plan %q: %w", planPath, err)
 	}
 	var p Plan
-	if err := json.Unmarshal(data, &p); err != nil {
-		return nil, fmt.Errorf("parse plan %q: %w", planPath, err)
+	switch ext := strings.ToLower(filepath.Ext(planPath)); ext {
+	case ".yaml", ".yml":
+		yamlPlan, err := parsePlanYAML(data)
+		if err != nil {
+			return nil, fmt.Errorf("parse plan %q: %w", planPath, err)
+		}
+		p = *yamlPlan
+	default:
+		normalized, err := normalizeJSONC(data)
+		if err != nil {
+			return nil, fmt.Errorf("parse plan %q: %w", planPath, err)
+		}
+		if err := json.Unmarshal(normalized, &p); err != nil {
+			return nil, fmt.Errorf("parse plan %q: %w", planPath, err)
+		}
 	}
 	rc, err := LoadRepoConfig(repoRoot)
 	if err != nil {

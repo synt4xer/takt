@@ -1399,3 +1399,142 @@ func TestOrchestratorPolicyOverridesBranchCommitAndRules(t *testing.T) {
 		t.Fatalf("allow_main should pass: %v", err)
 	}
 }
+
+func TestLoadPlanJSONCCommentsAndTrailingCommas(t *testing.T) {
+	want := "https://example.com/a // kept /* intact */"
+	body := `{
+		// line comment
+		"feature_branch": "feat/jsonc",
+		"base_commit": "abc123",
+		"model": "m1",
+		/* block comment */
+		"final_checks": ["go test ./...",],
+		"tasks": [
+			{
+				"id": "T1",
+				"title": "Use url",
+				"requirements": ["` + want + `",], // trailing comma in list
+				"writable_files": ["a.go"],
+				"acceptance_criteria": ["ac"],
+				"context_files": [],
+				"targeted_checks": ["go vet ./..."],
+			},
+		],
+	}`
+	tmp := t.TempDir()
+	for _, name := range []string{"PLAN.jsonc", "PLAN.json"} {
+		path := filepath.Join(tmp, name)
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		p, err := LoadPlanForRepo("", path)
+		if err != nil {
+			t.Fatalf("%s: load: %v", name, err)
+		}
+		if p.FeatureBranch != "feat/jsonc" || len(p.Tasks) != 1 {
+			t.Fatalf("%s: unexpected plan %+v", name, p)
+		}
+		if len(p.Tasks[0].Requirements) != 1 || p.Tasks[0].Requirements[0] != want {
+			t.Errorf("%s: string literal mangled: %q", name, p.Tasks[0].Requirements)
+		}
+		if p.Tasks[0].Status != StatusTodo {
+			t.Errorf("%s: status default = %q, want %q", name, p.Tasks[0].Status, StatusTodo)
+		}
+	}
+}
+
+func TestNormalizeJSONCEscapedQuotes(t *testing.T) {
+	body := `{"model":"a\" // not a comment","final_checks":[],"tasks":[]}`
+	out, err := normalizeJSONC([]byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := LoadPlanForRepo("", writeTempPlan(t, body, "PLAN.jsonc"))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if p.Model != `a" // not a comment` {
+		t.Errorf("model = %q", p.Model)
+	}
+	if !strings.Contains(string(out), `// not a comment`) {
+		t.Errorf("normalized lost comment markers inside string: %s", out)
+	}
+}
+
+func writeTempPlan(t *testing.T, body, name string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+var planYAMLSample = `feature_branch: feat/yaml-plan
+base_commit: def456
+model: m-yaml
+final_checks:
+  - go test ./...
+tasks:
+  - id: T1
+    title: First task
+    writable_files:
+      - a.go
+    requirements:
+      - "keep # hash and // slashes"
+    acceptance_criteria: [works]
+    targeted_checks:
+      - go vet ./...
+  - id: T2
+    title: Second task
+    depends_on:
+      - T1
+    writable_files: [b.go]
+    requirements: [req2]
+    acceptance_criteria: [ac2]
+    targeted_checks: [go test ./...]
+`
+
+func TestLoadPlanYAMLTasksAndWaveInference(t *testing.T) {
+	for _, name := range []string{"PLAN.yaml", "PLAN.yml"} {
+		path := writeTempPlan(t, planYAMLSample, name)
+		p, err := LoadPlanForRepo("", path)
+		if err != nil {
+			t.Fatalf("%s: load: %v", name, err)
+		}
+		if p.FeatureBranch != "feat/yaml-plan" || p.Model != "m-yaml" || len(p.FinalChecks) != 1 {
+			t.Fatalf("%s: unexpected plan %+v", name, p)
+		}
+		if len(p.Tasks) != 2 {
+			t.Fatalf("%s: tasks = %d, want 2", name, len(p.Tasks))
+		}
+		t1, t2 := p.Tasks[0], p.Tasks[1]
+		if t1.ID != "T1" || t1.Wave != 1 || t1.Status != StatusTodo {
+			t.Errorf("%s: T1 = %+v", name, t1)
+		}
+		if len(t1.WritableFiles) != 1 || t1.WritableFiles[0] != "a.go" {
+			t.Errorf("%s: T1 writable_files = %v", name, t1.WritableFiles)
+		}
+		if len(t1.Requirements) != 1 || t1.Requirements[0] != "keep # hash and // slashes" {
+			t.Errorf("%s: T1 requirements = %v", name, t1.Requirements)
+		}
+		if t1.CommitMessage != "chore: First task" {
+			t.Errorf("%s: T1 commit_message = %q", name, t1.CommitMessage)
+		}
+		if t2.Wave != 2 || len(t2.DependsOn) != 1 || len(t2.WritableFiles) != 1 || t2.WritableFiles[0] != "b.go" {
+			t.Errorf("%s: T2 = %+v", name, t2)
+		}
+		if err := ValidateDAG(p.Tasks); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+func TestParsePlanYAMLRejectsInvalid(t *testing.T) {
+	if _, err := parsePlanYAML([]byte("- just\n- a list\n")); err == nil {
+		t.Error("top-level list should error")
+	}
+	if _, err := parsePlanYAML([]byte("")); err == nil {
+		t.Error("empty plan should error")
+	}
+}
