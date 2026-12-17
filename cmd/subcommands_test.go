@@ -24,6 +24,18 @@ func (w failWriter) Write(_ []byte) (int, error) {
 
 func TestLintAndPlanOptimizeHumanAndJSON(t *testing.T) {
 	dir := t.TempDir()
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chdir(origWD); err != nil {
+			t.Errorf("restore working directory: %v", err)
+		}
+	})
 	planPath := filepath.Join(dir, "PLAN.json")
 	p := &plan.Plan{
 		FeatureBranch: "feat/cov",

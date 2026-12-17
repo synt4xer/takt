@@ -938,6 +938,18 @@ func TestDryRun20DAGOverlapWorktreeCopiesAndRequirements(t *testing.T) {
 
 func TestControlPlaneSubcommands(t *testing.T) {
 	dir := t.TempDir()
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chdir(origWD); err != nil {
+			t.Errorf("restore working directory: %v", err)
+		}
+	})
 	planPath := filepath.Join(dir, ".agents", "PLAN.json")
 	if err := os.MkdirAll(filepath.Join(dir, ".agents", "logs"), 0o755); err != nil {
 		t.Fatal(err)
