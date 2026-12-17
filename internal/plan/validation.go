@@ -63,8 +63,8 @@ func ValidatePlan(strict *Plan) error {
 		if t.Wave < 1 {
 			return fmt.Errorf("%s: wave must be >= 1", label)
 		}
-		if t.Attempts < 0 || t.Attempts > MaxAttempts {
-			return fmt.Errorf("%s: attempts %d out of range [0,%d]", label, t.Attempts, MaxAttempts)
+		if t.Attempts < 0 {
+			return fmt.Errorf("%s: attempts %d must be >= 0", label, t.Attempts)
 		}
 		switch t.Status {
 		case StatusTodo, StatusInProgress, StatusGatePassed, StatusIntegrateFailed, StatusDone, StatusBlocked:

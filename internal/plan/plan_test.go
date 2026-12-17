@@ -486,6 +486,31 @@ func TestResolveTaskTimeout(t *testing.T) {
 	}
 }
 
+func TestValidatePlanAllowsAttemptsBeyondMaxAttempts(t *testing.T) {
+	for _, attempts := range []int{MaxAttempts + 1, 7} {
+		p := &Plan{
+			FeatureBranch: "feat/retry-no-reset",
+			Tasks: []Task{{
+				ID:       "T1",
+				Wave:     1,
+				Status:   StatusTodo,
+				Attempts: attempts,
+			}},
+		}
+		if err := ValidatePlan(p); err != nil {
+			t.Fatalf("ValidatePlan(attempts=%d) unexpected error: %v", attempts, err)
+		}
+	}
+
+	p := &Plan{
+		FeatureBranch: "feat/retry-no-reset",
+		Tasks:         []Task{{ID: "T1", Wave: 1, Status: StatusTodo, Attempts: -1}},
+	}
+	if err := ValidatePlan(p); err == nil {
+		t.Fatalf("expected ValidatePlan error for negative attempts")
+	}
+}
+
 func TestValidatePlanSchema(t *testing.T) {
 	tmp := t.TempDir()
 	validPath := filepath.Join(tmp, "valid.json")
