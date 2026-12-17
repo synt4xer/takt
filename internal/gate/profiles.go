@@ -78,13 +78,15 @@ func fileExists(p string) bool {
 // RunLanguageFormattersAndSyntax runs available formatters and syntax checks
 // for changed non-Go files, gracefully skipping tools that are not installed.
 func RunLanguageFormattersAndSyntax(ctx context.Context, wtDir string, changed []string, deleted map[string]bool) error {
-	var tsjsFiles, jsSyntaxFiles, pyFiles, rsFiles []string
+	var goFiles, tsjsFiles, jsSyntaxFiles, pyFiles, rsFiles []string
 	for _, f := range changed {
 		if deleted[f] {
 			continue
 		}
 		ext := strings.ToLower(filepath.Ext(f))
 		switch ext {
+		case ".go":
+			goFiles = append(goFiles, f)
 		case ".ts", ".tsx":
 			tsjsFiles = append(tsjsFiles, f)
 		case ".js", ".jsx", ".mjs", ".cjs":
@@ -96,6 +98,15 @@ func RunLanguageFormattersAndSyntax(ctx context.Context, wtDir string, changed [
 			pyFiles = append(pyFiles, f)
 		case ".rs":
 			rsFiles = append(rsFiles, f)
+		}
+	}
+
+	if len(goFiles) > 0 {
+		if goimports, err := exec.LookPath("goimports"); err == nil {
+			args := append([]string{"-w"}, goFiles...)
+			if err := runTool(ctx, wtDir, goimports, args...); err != nil {
+				return fmt.Errorf("goimports failed: %w", err)
+			}
 		}
 	}
 
@@ -118,9 +129,13 @@ func RunLanguageFormattersAndSyntax(ctx context.Context, wtDir string, changed [
 
 	if len(pyFiles) > 0 {
 		if ruff, err := exec.LookPath("ruff"); err == nil {
+			checkErr := runTool(ctx, wtDir, ruff, append([]string{"check", "--fix"}, pyFiles...)...)
 			args := append([]string{"format"}, pyFiles...)
 			if err := runTool(ctx, wtDir, ruff, args...); err != nil {
 				return fmt.Errorf("ruff format failed: %w", err)
+			}
+			if checkErr != nil {
+				return fmt.Errorf("ruff check --fix failed: %w", checkErr)
 			}
 		} else if black, err := exec.LookPath("black"); err == nil {
 			args := append([]string{"-q"}, pyFiles...)

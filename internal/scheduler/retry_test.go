@@ -69,6 +69,59 @@ func TestBuildRetryHandoffContext_TableDriven(t *testing.T) {
 	}
 }
 
+func TestClassifyRetryFailure(t *testing.T) {
+	cases := []struct {
+		name, category, prevErr, want string
+	}{
+		{name: "loop_detected", category: "loop_detected", want: "corrupted"},
+		{name: "timeout_with_no_progress", category: "timeout_with_no_progress", want: "corrupted"},
+		{name: "scope_thrash", category: "scope_thrash", want: "corrupted"},
+		{name: "corrupted via prevErr", category: "timeout", prevErr: "timeout_with_no_progress: no progress in 10m", want: "corrupted"},
+		{name: "loop via prevErr", category: "", prevErr: "loop detected: same edit repeated", want: "corrupted"},
+		{name: "compile", category: "compile", want: "surgical"},
+		{name: "test", category: "test", want: "surgical"},
+		{name: "semantic_missing_test", category: "semantic_missing_test", want: "surgical"},
+		{name: "audit", category: "audit", want: "surgical"},
+		{name: "unknown empty", category: "", want: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ClassifyRetryFailure(tc.category, tc.prevErr); got != tc.want {
+				t.Fatalf("ClassifyRetryFailure(%q, %q) = %q, want %q", tc.category, tc.prevErr, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestBuildRetryHandoffContextSurgicalExtractsFileLineErrors(t *testing.T) {
+	wt := initSchedulerTestGitRepo(t)
+	prevErr := strings.Join([]string{
+		"internal/foo.go:12:3: undefined: bar",
+		"noise line without location",
+		"pkg/baz_test.go:44: expected 1 got 2",
+		"a.go:1: first",
+		"b.go:2: second",
+		"c.go:3: third",
+		"d.go:4: fourth-overflow-should-be-cut",
+	}, "\n")
+	got := BuildRetryHandoffContextWithError(wt, 2, "compile", prevErr)
+	for _, want := range []string{"internal/foo.go:12:3: undefined: bar", "pkg/baz_test.go:44: expected 1 got 2", "Structured Diagnostics"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected %q in handoff:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "fourth-overflow-should-be-cut") {
+		// Previous Failure Summary includes raw text; the structured section is capped at 5.
+		section := got[strings.Index(got, "Structured Diagnostics"):]
+		if strings.Contains(section, "fourth-overflow-should-be-cut") {
+			t.Fatalf("structured diagnostics exceeded cap:\n%s", section)
+		}
+	}
+	if lines := ExtractStructuredErrorLines(prevErr, 5); len(lines) != 5 {
+		t.Fatalf("ExtractStructuredErrorLines len = %d, want 5: %v", len(lines), lines)
+	}
+}
+
 func TestResolveRunnerToolGuidance(t *testing.T) {
 	reg := worker.NewRegistryWithSpecs(map[string]worker.RunnerSpec{
 		"custom": {
