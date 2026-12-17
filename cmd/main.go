@@ -183,6 +183,7 @@ func newRootCmdWithRunner(ctx context.Context, runFn func(context.Context, Confi
 		newLintCmd(),
 		newPlanOptimizeCmd(),
 		newDoctorCmd(ctx),
+		newNewCmd(ctx),
 	)
 	return cmd
 }
