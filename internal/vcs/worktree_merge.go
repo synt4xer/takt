@@ -149,9 +149,27 @@ func hasConflictMarkers(absPath string) bool {
 	if err != nil {
 		return false
 	}
+	const (
+		markerNone = iota
+		markerStart
+		markerSeparator
+	)
+	state := markerNone
 	for _, line := range strings.Split(string(data), "\n") {
-		if strings.HasPrefix(line, "<<<<<<<") || strings.HasPrefix(line, "=======") || strings.HasPrefix(line, ">>>>>>>") {
-			return true
+		line = strings.TrimSuffix(line, "\r")
+		switch {
+		case strings.HasPrefix(line, "<<<<<<<"):
+			state = markerStart
+		case strings.HasPrefix(line, "|||||||"):
+			// diff3 base marker is optional and only valid inside a block.
+		case strings.HasPrefix(line, "======="):
+			if state == markerStart {
+				state = markerSeparator
+			}
+		case strings.HasPrefix(line, ">>>>>>>"):
+			if state == markerSeparator {
+				return true
+			}
 		}
 	}
 	return false

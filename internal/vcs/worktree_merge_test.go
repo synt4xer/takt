@@ -9,6 +9,46 @@ import (
 	"testing"
 )
 
+func TestHasConflictMarkers(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+		want    bool
+	}{
+		{
+			name:    "markdown setext underline only",
+			content: "Heading\n=======\n\nBody text\n",
+			want:    false,
+		},
+		{
+			name:    "standalone markers out of order",
+			content: "=======\n>>>>>>> branch\n<<<<<<< HEAD\n",
+			want:    false,
+		},
+		{
+			name:    "git conflict block",
+			content: "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> wt/T1\n",
+			want:    true,
+		},
+		{
+			name:    "diff3 conflict block",
+			content: "<<<<<<< HEAD\nours\n||||||| base\nbase\n=======\ntheirs\n>>>>>>> wt/T1\n",
+			want:    true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "file.txt")
+			if err := os.WriteFile(path, []byte(tc.content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if got := hasConflictMarkers(path); got != tc.want {
+				t.Fatalf("hasConflictMarkers() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestIntegrateAndPruneStaleWorktrees(t *testing.T) {
 	repo := initVCSTestRepo(t)
 	wtDir, err := PrepareWorktree(repo, WorktreeOptions{TaskID: "T1"})
