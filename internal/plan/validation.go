@@ -22,11 +22,8 @@ const (
 )
 
 var (
-	DefaultExcludeRules     = []string{"communication-protocol.md", "git-workflow.md"}
-	DefaultForceInlineRules = []string{"debugging-protocol.md", "engineering-preferences.md", "security-hygiene.md"}
-
-	branchNameRegex    = regexp.MustCompile(`^(feat|fix|refactor|docs|test|chore)/[a-z0-9-]+$`)
-	forbiddenTermRegex = regexp.MustCompile(`(?i)\b(plan|phase|p0|p1|p2|batch|sprint|wave|step)\b`)
+	DefaultExcludeRules     = []string(nil)
+	DefaultForceInlineRules = []string(nil)
 )
 
 // ValidatePlanSchema strictly validates a PLAN.json file against expected fields and ranges.
@@ -41,6 +38,7 @@ func ValidatePlanSchema(planPath string) error {
 	if err := dec.Decode(&strict); err != nil {
 		return fmt.Errorf("json schema mismatch: %w", err)
 	}
+	ApplyPlanDefaults(&strict)
 	return ValidatePlan(&strict)
 }
 
@@ -52,6 +50,22 @@ func ValidatePlan(strict *Plan) error {
 	if strings.TrimSpace(strict.FeatureBranch) == "" {
 		return errors.New("missing required field: feature_branch")
 	}
+	allowMain := strict.Policy != nil && strict.Policy.AllowMain
+	if err := ValidateBranchNameWithPolicy(strict.FeatureBranch, strict.Policy, allowMain); err != nil {
+		return fmt.Errorf("feature_branch: %w", err)
+	}
+	if strict.Policy != nil {
+		if strings.TrimSpace(strict.Policy.BranchPattern) != "" {
+			if _, err := compilePolicyPattern(strict.Policy.BranchPattern); err != nil {
+				return fmt.Errorf("policy.branch_pattern: %w", err)
+			}
+		}
+		if strings.TrimSpace(strict.Policy.CommitPattern) != "" {
+			if _, err := regexp.Compile(strict.Policy.CommitPattern); err != nil {
+				return fmt.Errorf("policy.commit_pattern: %w", err)
+			}
+		}
+	}
 	if len(strict.Tasks) == 0 {
 		return errors.New("tasks must contain at least 1 task")
 	}
@@ -60,14 +74,14 @@ func ValidatePlan(strict *Plan) error {
 		if strings.TrimSpace(label) == "" {
 			label = fmt.Sprintf("tasks[%d]", i)
 		}
-		if t.Wave < 1 {
+		if t.Wave < 0 {
 			return fmt.Errorf("%s: wave must be >= 1", label)
 		}
 		if t.Attempts < 0 {
 			return fmt.Errorf("%s: attempts %d must be >= 0", label, t.Attempts)
 		}
 		switch t.Status {
-		case StatusTodo, StatusInProgress, StatusGatePassed, StatusIntegrateFailed, StatusDone, StatusBlocked:
+		case "", StatusTodo, StatusInProgress, StatusGatePassed, StatusIntegrateFailed, StatusDone, StatusBlocked:
 		default:
 			return fmt.Errorf("%s: invalid status %q", label, t.Status)
 		}
@@ -79,29 +93,120 @@ func ValidatePlan(strict *Plan) error {
 		if _, err := ResolveTaskTimeout(t.Timeout, 6*time.Minute); err != nil {
 			return fmt.Errorf("%s: %w", label, err)
 		}
+		if len(t.TargetedChecks) == 0 && !t.NonTestable && !AllWritableFilesNonCode(t.WritableFiles) {
+			// only enforce when writable_files present (strict schema may omit)
+			if len(t.WritableFiles) > 0 {
+				return fmt.Errorf("%s: targeted_checks must not be empty (set non_testable=true to opt out)", label)
+			}
+		}
+		if t.CommitMessage != "" {
+			if err := ValidateCommitMessageWithPolicy(t.CommitMessage, strict.Policy); err != nil {
+				return fmt.Errorf("%s: commit_message: %w", label, err)
+			}
+		}
+		for _, chk := range t.TargetedChecks {
+			if strings.TrimSpace(chk) == "" {
+				return fmt.Errorf("%s: targeted_checks contains empty command", label)
+			}
+		}
 	}
+	_ = strict
 	return nil
 }
 
-// ValidateBranchName checks branch naming conventions and forbidden terms.
+// ValidateBranchName checks `git check-ref-format --branch` and rejects direct main/master unless allow_main.
 func ValidateBranchName(branch string) error {
-	if !branchNameRegex.MatchString(branch) {
-		return fmt.Errorf("%q must match ^(feat|fix|refactor|docs|test|chore)/[a-z0-9-]+$", branch)
+	return ValidateBranchNameWithPolicy(branch, nil, false)
+}
+
+// ValidateBranchNameWithPolicy validates branch with optional orchestrator policy patterns.
+func ValidateBranchNameWithPolicy(branch string, policy *BranchPolicy, allowMain bool) error {
+	if err := validateGitBranchFormat(branch); err != nil {
+		return err
 	}
-	if m := forbiddenTermRegex.FindString(branch); m != "" {
-		return fmt.Errorf("%q contains forbidden term %q", branch, m)
+	if !allowMain && (branch == "main" || branch == "master") {
+		return fmt.Errorf("%q: direct main/master branch not allowed", branch)
+	}
+	if policy != nil {
+		if strings.TrimSpace(policy.BranchPattern) != "" {
+			re, err := compilePolicyPattern(policy.BranchPattern)
+			if err != nil {
+				return fmt.Errorf("invalid policy.branch_pattern: %w", err)
+			}
+			if !re.MatchString(branch) {
+				return fmt.Errorf("%q does not match branch pattern %q", branch, policy.BranchPattern)
+			}
+		}
+		for _, term := range policy.ForbiddenTerms {
+			if term == "" {
+				continue
+			}
+			if strings.Contains(strings.ToLower(branch), strings.ToLower(term)) {
+				return fmt.Errorf("%q contains forbidden term %q", branch, term)
+			}
+		}
 	}
 	return nil
 }
 
-// ValidateCommitMessage checks that msg is non-empty and free of forbidden terms.
+func validateGitBranchFormat(branch string) error {
+	if strings.TrimSpace(branch) == "" {
+		return errors.New("branch name must not be empty")
+	}
+	b := branch
+	if strings.HasPrefix(b, "-") {
+		return fmt.Errorf("invalid branch %q", branch)
+	}
+	if strings.ContainsAny(b, " \t\n~^:?*[\\") || strings.Contains(b, "..") || strings.Contains(b, "@{") || b == "@" || strings.HasSuffix(b, "/") || strings.HasSuffix(b, ".") || strings.HasSuffix(b, ".lock") || strings.HasPrefix(b, "/") || strings.HasPrefix(b, ".") || strings.Contains(b, "//") {
+		return fmt.Errorf("invalid branch %q: fails git check-ref-format --branch", branch)
+	}
+	for _, seg := range strings.Split(b, "/") {
+		if seg == "" || strings.HasPrefix(seg, ".") || strings.HasSuffix(seg, ".lock") {
+			return fmt.Errorf("invalid branch %q: fails git check-ref-format --branch", branch)
+		}
+	}
+	for _, r := range b {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("invalid branch %q: fails git check-ref-format --branch", branch)
+		}
+	}
+	return nil
+}
+
+func compilePolicyPattern(pattern string) (*regexp.Regexp, error) {
+	re, err := regexp.Compile("^(?:" + pattern + ")$")
+	if err != nil {
+		return nil, err
+	}
+	return re, nil
+}
+
+// ValidateCommitMessage checks non-empty and, if policy.commit_pattern configured, matching it.
 func ValidateCommitMessage(msg string) error {
+	return ValidateCommitMessageWithPolicy(msg, nil)
+}
+
+// ValidateCommitMessageWithPolicy validates commit message against optional policy pattern/forbidden terms.
+func ValidateCommitMessageWithPolicy(msg string, policy *BranchPolicy) error {
 	trimmed := strings.TrimSpace(msg)
 	if trimmed == "" {
 		return errors.New("commit message must not be empty")
 	}
-	if m := forbiddenTermRegex.FindString(trimmed); m != "" {
-		return fmt.Errorf("commit message %q contains forbidden term %q", trimmed, m)
+	if policy != nil {
+		if strings.TrimSpace(policy.CommitPattern) != "" {
+			re, err := regexp.Compile("^(?:" + policy.CommitPattern + ")$")
+			if err != nil {
+				return fmt.Errorf("invalid policy.commit_pattern: %w", err)
+			}
+			if !re.MatchString(trimmed) {
+				return fmt.Errorf("commit message %q does not match commit pattern %q", trimmed, policy.CommitPattern)
+			}
+		}
+		for _, term := range policy.ForbiddenTerms {
+			if term != "" && strings.Contains(strings.ToLower(trimmed), strings.ToLower(term)) {
+				return fmt.Errorf("commit message %q contains forbidden term %q", trimmed, term)
+			}
+		}
 	}
 	return nil
 }

@@ -47,8 +47,10 @@ type Plan struct {
 	AuditorModel     string             `json:"auditor_model,omitempty"`
 	AuditorRunner    string             `json:"auditor_runner,omitempty"`
 	SharedContext    []string           `json:"shared_context,omitempty"`
-	ExcludeRules     []string           `json:"exclude_rules"`
-	ForceInlineRules []string           `json:"force_inline_rules"`
+	ExcludeRules     []string           `json:"exclude_rules,omitempty"`
+	ForceInlineRules []string           `json:"force_inline_rules,omitempty"`
+	Policy           *BranchPolicy      `json:"-"`
+	ContextPack      *ContextPackConfig `json:"-"`
 	WaveChecks       []string           `json:"wave_checks,omitempty"`
 	FinalChecks      []string           `json:"final_checks"`
 	WorktreeCopies   []string           `json:"worktree_copies,omitempty"`
@@ -56,7 +58,25 @@ type Plan struct {
 	Tasks            []Task             `json:"tasks"`
 }
 
+// BranchPolicy holds optional orchestrator.json policy rules (policy.*).
+type BranchPolicy struct {
+	BranchPattern  string   `json:"branch_pattern,omitempty"`
+	ForbiddenTerms []string `json:"forbidden_terms,omitempty"`
+	CommitPattern  string   `json:"commit_pattern,omitempty"`
+	AllowMain      bool     `json:"allow_main,omitempty"`
+}
+
+// ContextPackConfig holds optional orchestrator.json context_pack settings.
+type ContextPackConfig struct {
+	BudgetBytes int   `json:"budget_bytes,omitempty"`
+	Enabled     *bool `json:"enabled,omitempty"`
+	MaxFiles    int   `json:"max_files,omitempty"`
+}
+
 type RepoConfig struct {
+	Policy           *BranchPolicy         `json:"policy,omitempty"`
+	AllowMain        bool                  `json:"allow_main,omitempty"`
+	ContextPack      *ContextPackConfig    `json:"context_pack,omitempty"`
 	Model            string                `json:"model,omitempty"`
 	Runner           string                `json:"runner,omitempty"`
 	Runners          map[string]RunnerSpec `json:"runners,omitempty"`
@@ -105,6 +125,14 @@ type Task struct {
 	Usage              *UsageMetrics      `json:"usage,omitempty"`
 }
 
+// OrchestratorConfig is the .agents/orchestrator.json config (alias of RepoConfig).
+type OrchestratorConfig = RepoConfig
+
+// LoadOrchestratorConfig reads .agents/orchestrator.json if it exists.
+func LoadOrchestratorConfig(repoRoot string) (*OrchestratorConfig, error) {
+	return LoadRepoConfig(repoRoot)
+}
+
 // LoadRepoConfig reads .agents/orchestrator.json if it exists.
 func LoadRepoConfig(repoRoot string) (*RepoConfig, error) {
 	if strings.TrimSpace(repoRoot) == "" {
@@ -126,9 +154,120 @@ func LoadRepoConfig(repoRoot string) (*RepoConfig, error) {
 }
 
 // ApplyRepoConfigDefaults fills empty plan fields from RepoConfig.
+// IsNonCodeWritableFile reports whether path is a non-code file by extension.
+func IsNonCodeWritableFile(p string) bool {
+	lower := strings.ToLower(p)
+	for _, ext := range []string{".md", ".txt", ".json", ".yaml", ".yml", ".toml"} {
+		if strings.HasSuffix(lower, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+// AllWritableFilesNonCode reports whether all writable_files are non-code (and at least one exists).
+func AllWritableFilesNonCode(files []string) bool {
+	if len(files) == 0 {
+		return false
+	}
+	for _, f := range files {
+		if !IsNonCodeWritableFile(f) {
+			return false
+		}
+	}
+	return true
+}
+
+// DeriveCommitMessage derives "chore: " + title when omitted.
+func DeriveCommitMessage(t Task) string {
+	if strings.TrimSpace(t.CommitMessage) != "" {
+		return t.CommitMessage
+	}
+	title := strings.TrimSpace(t.Title)
+	if title == "" {
+		return ""
+	}
+	title = strings.TrimSuffix(title, ".")
+	return "chore: " + title
+}
+
+// InferTaskWaves topologically assigns wave = 1+max(dep wave) when omitted/zero, default 1.
+func InferTaskWaves(tasks []Task) []Task {
+	idx := make(map[string]int, len(tasks))
+	for i, t := range tasks {
+		idx[t.ID] = i
+	}
+	waves := make([]int, len(tasks))
+	_ = topoSortTasksOrNil(tasks, idx, waves)
+	out := make([]Task, len(tasks))
+	copy(out, tasks)
+	for i := range out {
+		if waves[i] > 0 {
+			out[i].Wave = waves[i]
+		} else if out[i].Wave == 0 {
+			out[i].Wave = 1
+		}
+	}
+	return out
+}
+
+func topoSortTasksOrNil(tasks []Task, idx map[string]int, waves []int) error {
+	order, err := topoSortTasks(tasks)
+	if err != nil {
+		return err
+	}
+	for _, i := range order {
+		w := 1
+		// preserve explicitly provided waves as lower bound via current task wave
+		if tasks[i].Wave > 0 {
+			w = tasks[i].Wave
+		}
+		for _, dep := range tasks[i].DependsOn {
+			if di, ok := idx[dep]; ok && waves[di]+1 > w {
+				w = waves[di] + 1
+			}
+		}
+		waves[i] = w
+	}
+	return nil
+}
+
+// ApplyPlanDefaults infers omitted status/wave/commit_message and allows omitted targeted_checks for non-code tasks.
+func ApplyPlanDefaults(p *Plan) {
+	if p == nil {
+		return
+	}
+	p.Tasks = InferTaskWaves(p.Tasks)
+	for i := range p.Tasks {
+		if strings.TrimSpace(p.Tasks[i].Status) == "" {
+			p.Tasks[i].Status = StatusTodo
+		}
+		if strings.TrimSpace(p.Tasks[i].CommitMessage) == "" {
+			p.Tasks[i].CommitMessage = DeriveCommitMessage(p.Tasks[i])
+		}
+	}
+}
+
+// ApplyTaskDefaults is an alias helper for a single plan.
+func ApplyTaskDefaults(p *Plan) { ApplyPlanDefaults(p) }
+
 func ApplyRepoConfigDefaults(p *Plan, rc *RepoConfig) {
 	if p == nil || rc == nil {
 		return
+	}
+	if rc.ContextPack != nil {
+		cp := *rc.ContextPack
+		p.ContextPack = &cp
+	}
+	if rc.Policy != nil {
+		pol := *rc.Policy
+		pol.ForbiddenTerms = append([]string(nil), rc.Policy.ForbiddenTerms...)
+		if rc.AllowMain && !pol.AllowMain {
+			pol.AllowMain = true
+		}
+		p.Policy = &pol
+	} else if rc.AllowMain {
+		p.Policy = &BranchPolicy{AllowMain: true}
 	}
 	if strings.TrimSpace(p.Model) == "" {
 		if strings.TrimSpace(rc.Model) != "" {

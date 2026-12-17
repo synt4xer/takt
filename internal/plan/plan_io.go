@@ -39,12 +39,13 @@ func LoadPlanForRepo(repoRoot, planPath string) (*Plan, error) {
 	if strings.TrimSpace(p.Model) == "" {
 		p.Model = DefaultModel
 	}
-	if len(p.ExcludeRules) == 0 {
+	if len(p.ExcludeRules) == 0 && len(DefaultExcludeRules) > 0 {
 		p.ExcludeRules = append([]string(nil), DefaultExcludeRules...)
 	}
-	if len(p.ForceInlineRules) == 0 {
+	if len(p.ForceInlineRules) == 0 && len(DefaultForceInlineRules) > 0 {
 		p.ForceInlineRules = append([]string(nil), DefaultForceInlineRules...)
 	}
+	ApplyPlanDefaults(&p)
 	return &p, nil
 }
 
