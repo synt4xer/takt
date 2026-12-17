@@ -1,8 +1,10 @@
 package scheduler
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -240,5 +242,47 @@ func TestExecuteTaskWithRetriesStableBaselineAndSingleError(t *testing.T) {
 	}
 	if got := strings.Count(retryPrompt, "unique_retry_err_token"); got != 1 {
 		t.Fatalf("error text count = %d, want 1:\n%s", got, retryPrompt)
+	}
+}
+
+func TestExecuteTaskWithRetriesLogsDefaultModelWhenEmpty(t *testing.T) {
+	repo := t.TempDir()
+	wt := initSchedulerTestGitRepo(t)
+	planPath := filepath.Join(repo, "PLAN.json")
+	var gotModel string
+	reg := worker.NewRegistry()
+	reg.Register(&stubWorkerAdapter{
+		name: "primary",
+		fn: func(ctx context.Context, req worker.RunRequest) (worker.RunResult, error) {
+			gotModel = req.Model
+			if err := os.WriteFile(filepath.Join(req.WorkDir, "a.txt"), []byte("ok\n"), 0o644); err != nil {
+				return worker.RunResult{}, err
+			}
+			return worker.RunResult{RawOutput: "done"}, nil
+		},
+	})
+	task := plan.Task{
+		ID:                 "T1",
+		Title:              "Default model log",
+		Wave:               1,
+		WritableFiles:      []string{"a.txt"},
+		Requirements:       []string{"create a.txt"},
+		AcceptanceCriteria: []string{"a.txt exists"},
+		TargetedChecks:     []string{"test -f a.txt"},
+	}
+	p := &plan.Plan{Runner: "primary", Tasks: []plan.Task{task}}
+	var mu sync.Mutex
+	var logBuf bytes.Buffer
+	tracker := ui.NewStatusTracker(filepath.Join(repo, "status.json"), "feat/test", []ui.TaskInit{{ID: "T1"}}, plan.MaxAttempts)
+	_, _, _, err := ExecuteTaskWithRetries(context.Background(), repo, wt, p, task, RunConfig{Runner: "primary", LogWriter: &logBuf}, "", &mu, planPath, 0, nil, tracker, reg)
+	if err != nil {
+		t.Fatalf("expected task to succeed, got %v", err)
+	}
+	if gotModel != "" {
+		t.Fatalf("expected empty req.Model when unconfigured, got %q", gotModel)
+	}
+	wantLog := fmt.Sprintf("[T1] attempt 1/%d (runner=primary, model=default, thinking=low)", plan.MaxAttempts)
+	if !strings.Contains(logBuf.String(), wantLog) {
+		t.Fatalf("expected log to contain %q, got:\n%s", wantLog, logBuf.String())
 	}
 }

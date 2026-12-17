@@ -160,6 +160,14 @@ func (c *CommandAdapter) buildWorkerEnv(reqEnv, excludeRules, forceInlineRules [
 	return MergeWorkerEnv(sanitized, c.Spec.Env)
 }
 
+// DisplayModel returns the model label for logs, falling back to "default" when empty.
+func DisplayModel(model string) string {
+	if m := strings.TrimSpace(model); m != "" {
+		return m
+	}
+	return "default"
+}
+
 func (c *CommandAdapter) openRunLog(req RunRequest) *os.File {
 	if req.LogPath == "" {
 		return nil
@@ -171,7 +179,7 @@ func (c *CommandAdapter) openRunLog(req RunRequest) *os.File {
 		return nil
 	}
 	if req.Attempt > 0 && req.MaxAttempts > 0 {
-		_, _ = fmt.Fprintf(f, "=== Attempt %d/%d (runner=%s, model=%s, thinking=%s) ===\n", req.Attempt, req.MaxAttempts, c.AdapterName, req.Model, req.Thinking)
+		_, _ = fmt.Fprintf(f, "=== Attempt %d/%d (runner=%s, model=%s, thinking=%s) ===\n", req.Attempt, req.MaxAttempts, c.AdapterName, DisplayModel(req.Model), req.Thinking)
 	}
 	return f
 }
