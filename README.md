@@ -45,10 +45,10 @@ When `--runner` and `runner` are omitted, `takt` picks the first installed built
 
 ## How it works
 
-- Schedules ready DAG or wave tasks by critical-path depth and downstream fan-out up to `--concurrency`, skipping tasks whose `writable_files` overlap active workers.
-- Escalates `thinking` (`low` to `medium` to `high`), switches models or runners on retry while keeping prompt prefixes cache-friendly, and backs off automatically on HTTP `429` or quota errors.
-- Verifies every diff before merge: blocks `.agents/` edits and out-of-scope files, rejects unreferenced Go functions or missing `*_test.go` updates, and skips redundant `wave_checks` when changes are already covered.
-- Validates and optimizes plans ahead of execution with `takt doctor`, `takt check`, `takt lint`, `takt plan-optimize`, and `--dry-run` (using `.agents/history.jsonl` to flag risky scopes and timeouts).
+1. **Preflight & optimize:** Validate runners, scopes, and DAGs before execution with `takt doctor`, `takt check`, `takt lint`, `takt plan-optimize`, and `--dry-run` (using `.agents/history.jsonl` to recommend timeouts, models, and bottlenecks).
+2. **Schedule & isolate:** Rank ready DAG or wave tasks by critical-path depth and downstream fan-out up to `--concurrency`, skipping `writable_files` overlaps and running each task in its own `.worktrees/<id>` sandbox.
+3. **Execute & recover:** Escalate `thinking` (`low` to `medium` to `high`) and switch models or runners on retry with cache-friendly prompt prefixes, while backing off automatically on HTTP `429` or quota errors.
+4. **Gate & integrate:** Before merging onto `feature_branch`, block `.agents/` edits and out-of-scope files, run auto-detected formatters, test-diff checks (Go, TS/JS, Python, Rust), `targeted_checks`, and optional `auditor_runner` reviews—then run `wave_checks` (skipping redundant ones) and `final_checks` after integration.
 
 ## Quick start
 
