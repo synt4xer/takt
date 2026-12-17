@@ -7,16 +7,31 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
 const checkCacheVersion = 1
+
+var (
+	cacheRootCache           = sync.Map{}
+	manifestFingerprintFiles = []string{
+		"go.mod",
+		"go.sum",
+		"package.json",
+		"package-lock.json",
+		"pnpm-lock.yaml",
+		"yarn.lock",
+	}
+)
 
 type cachedCheckResult struct {
 	Version     int    `json:"version"`
@@ -50,6 +65,16 @@ func ResolveCacheRoot(dir string) string {
 	if err != nil {
 		absDir = dir
 	}
+	absDir = filepath.Clean(absDir)
+	if cached, ok := cacheRootCache.Load(absDir); ok {
+		return cached.(string)
+	}
+	root := resolveCacheRootUncached(absDir)
+	cacheRootCache.Store(absDir, root)
+	return root
+}
+
+func resolveCacheRootUncached(absDir string) string {
 	out, err := runBoundedGit(absDir, "rev-parse", "--git-common-dir")
 	if err == nil {
 		commonDir := strings.TrimSpace(string(out))
@@ -71,7 +96,7 @@ func ResolveCacheRoot(dir string) string {
 			}
 		}
 	}
-	sum := sha256.Sum256([]byte(filepath.Clean(absDir)))
+	sum := sha256.Sum256([]byte(absDir))
 	return filepath.Join(os.TempDir(), "takt-cache-"+hex.EncodeToString(sum[:8]))
 }
 
@@ -98,6 +123,11 @@ func ComputeCheckFingerprint(dir string) string {
 
 	h := sha256.New()
 	_, _ = fmt.Fprintf(h, "HEAD:%s\n", headSHA)
+	writePorcelainFingerprint(h, dir, entries)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func writePorcelainFingerprint(h hash.Hash, dir string, entries []string) {
 	for _, entry := range entries {
 		if len(entry) < 4 {
 			continue
@@ -130,7 +160,176 @@ func ComputeCheckFingerprint(dir string) string {
 		_ = f.Close()
 		_, _ = fmt.Fprintf(h, "%x\n", fh.Sum(nil))
 	}
-	return hex.EncodeToString(h.Sum(nil))
+}
+
+// ComputeCheckFingerprintForCommand returns a package-scoped fingerprint when
+// cmd is a scoped `go test` invocation (for example `go test ./internal/foo/...`),
+// falling back to ComputeCheckFingerprint for unscoped or unresolvable commands.
+func ComputeCheckFingerprintForCommand(dir, cmd string) string {
+	scopes := extractGoTestScopes(cmd)
+	if len(scopes) == 0 {
+		return ComputeCheckFingerprint(dir)
+	}
+	if fp, ok := computeScopedCheckFingerprint(dir, scopes); ok {
+		return fp
+	}
+	return ComputeCheckFingerprint(dir)
+}
+
+func extractGoTestScopes(cmd string) []string {
+	fields := strings.Fields(cmd)
+	start := -1
+	for i := 0; i+1 < len(fields); i++ {
+		if fields[i] == "go" && fields[i+1] == "test" {
+			start = i + 2
+			break
+		}
+	}
+	if start < 0 {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var scopes []string
+	for i := start; i < len(fields); i++ {
+		token := fields[i]
+		if token == "&&" || token == "||" || token == ";" || token == "|" {
+			break
+		}
+		if strings.HasPrefix(token, "-") {
+			if !strings.Contains(token, "=") && goTestFlagTakesValue[token] && i+1 < len(fields) {
+				i++
+			}
+			continue
+		}
+		if !strings.HasPrefix(token, ".") {
+			continue
+		}
+		scope, ok := normalizeScopePath(token)
+		if !ok {
+			return nil
+		}
+		if !seen[scope] {
+			seen[scope] = true
+			scopes = append(scopes, scope)
+		}
+	}
+	sort.Strings(scopes)
+	return scopes
+}
+
+var goTestFlagTakesValue = map[string]bool{
+	"-run":          true,
+	"-bench":        true,
+	"-tags":         true,
+	"-timeout":      true,
+	"-coverprofile": true,
+	"-covermode":    true,
+	"-cpu":          true,
+	"-parallel":     true,
+	"-p":            true,
+	"-o":            true,
+	"-exec":         true,
+	"-ldflags":      true,
+	"-gcflags":      true,
+	"-asmflags":     true,
+	"-mod":          true,
+	"-modfile":      true,
+	"-skip":         true,
+	"-vet":          true,
+	"-count":        true,
+	"-benchtime":    true,
+	"-benchmem":     false,
+	"-list":         true,
+	"-outputdir":    true,
+}
+
+func normalizeScopePath(arg string) (string, bool) {
+	trimmed := strings.TrimSuffix(arg, "/")
+	if strings.HasSuffix(arg, "/...") {
+		base := strings.TrimSuffix(arg, "/...")
+		if base == "" || base == "." || base == "./" || base == "..." {
+			return "", false
+		}
+		trimmed = base
+	}
+	if trimmed == "..." || trimmed == "./..." {
+		return "", false
+	}
+	trimmed = strings.TrimPrefix(trimmed, "./")
+	trimmed = strings.TrimSuffix(trimmed, "/")
+	if trimmed == "" || trimmed == "." {
+		return ".", true
+	}
+	cleaned := path.Clean(trimmed)
+	if cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return "", false
+	}
+	return cleaned, true
+}
+
+func computeScopedCheckFingerprint(dir string, scopes []string) (string, bool) {
+	if len(scopes) == 0 {
+		return "", false
+	}
+	revArgs := []string{"rev-parse"}
+	for _, scope := range scopes {
+		spec := "HEAD:" + scope
+		if scope == "." {
+			spec = "HEAD:"
+		}
+		revArgs = append(revArgs, spec)
+	}
+	revOut, err := runBoundedGit(dir, revArgs...)
+	if err != nil {
+		return "", false
+	}
+	lines := strings.Split(strings.TrimSpace(string(revOut)), "\n")
+	if len(lines) != len(scopes) {
+		return "", false
+	}
+
+	h := sha256.New()
+	for i, scope := range scopes {
+		treeSHA := strings.TrimSpace(lines[i])
+		if treeSHA == "" {
+			return "", false
+		}
+		_, _ = fmt.Fprintf(h, "TREE:%s:%s\n", scope, treeSHA)
+	}
+	for _, name := range manifestFingerprintFiles {
+		absPath := filepath.Join(dir, filepath.FromSlash(name))
+		info, statErr := os.Lstat(absPath)
+		if statErr != nil || info.IsDir() {
+			_, _ = fmt.Fprintf(h, "MANIFEST:%s:<missing>\n", name)
+			continue
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			target, _ := os.Readlink(absPath)
+			_, _ = fmt.Fprintf(h, "MANIFEST:%s:<symlink:%s>\n", name, target)
+			continue
+		}
+		f, openErr := os.Open(absPath)
+		if openErr != nil {
+			_, _ = fmt.Fprintf(h, "MANIFEST:%s:<unreadable>\n", name)
+			continue
+		}
+		fh := sha256.New()
+		_, _ = io.Copy(fh, f)
+		_ = f.Close()
+		_, _ = fmt.Fprintf(h, "MANIFEST:%s:%x\n", name, fh.Sum(nil))
+	}
+
+	statusArgs := []string{"status", "--porcelain", "-z", "--untracked-files=all", "--"}
+	statusArgs = append(statusArgs, scopes...)
+	statusArgs = append(statusArgs, ":!.takt")
+	statusOut, err := runBoundedGit(dir, statusArgs...)
+	if err != nil {
+		return "", false
+	}
+	entries := parsePorcelainZEntries(statusOut)
+	sort.Strings(entries)
+	writePorcelainFingerprint(h, dir, entries)
+	return hex.EncodeToString(h.Sum(nil)), true
 }
 
 func parsePorcelainZEntries(raw []byte) []string {

@@ -12,7 +12,7 @@ import (
 	"github.com/synt4xer/takt/internal/plan"
 )
 
-func initTempGitRepo(t *testing.T) string {
+func initTempGitRepo(t testing.TB) string {
 	t.Helper()
 	repo := t.TempDir()
 	run := func(args ...string) {
@@ -155,5 +155,96 @@ func TestCheckCacheResolvesWorktreeToMainRepoRoot(t *testing.T) {
 	matches, err := filepath.Glob(filepath.Join(repo, ".takt", "cache", "check_*.json"))
 	if err != nil || len(matches) != 1 {
 		t.Fatalf("expected cache file under main repo .takt/cache, got %v (err=%v)", matches, err)
+	}
+}
+
+func TestResolveCacheRootCachesPerCleanedDir(t *testing.T) {
+	repo := initTempGitRepo(t)
+	absRepo, err := filepath.Abs(repo)
+	if err != nil {
+		t.Fatalf("abs repo: %v", err)
+	}
+	key := filepath.Clean(absRepo)
+	cacheRootCache.Delete(key)
+	t.Cleanup(func() { cacheRootCache.Delete(key) })
+
+	first := ResolveCacheRoot(repo)
+	cached, ok := cacheRootCache.Load(key)
+	if !ok {
+		t.Fatalf("expected ResolveCacheRoot to populate cache for %q", key)
+	}
+	if cached.(string) != first {
+		t.Fatalf("cache entry %q != returned %q", cached.(string), first)
+	}
+	second := ResolveCacheRoot(filepath.Join(repo, "."))
+	if second != first {
+		t.Fatalf("expected cached root %q, got %q", first, second)
+	}
+}
+
+func TestComputeCheckFingerprintForCommandScopedStability(t *testing.T) {
+	repo := initTempGitRepo(t)
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	mustWrite := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+	mustWrite("go.mod", "module example.com/testrepo\n\ngo 1.22\n")
+	mustWrite("internal/foo/foo.go", "package foo\n\nfunc Add(a, b int) int { return a + b }\n")
+	mustWrite("internal/bar/bar.go", "package bar\n\nfunc Mul(a, b int) int { return a * b }\n")
+	runGit("add", "go.mod", "internal/foo/foo.go", "internal/bar/bar.go")
+	runGit("commit", "-q", "-m", "add packages")
+
+	scopedCmd := "go test ./internal/foo/..."
+	base := ComputeCheckFingerprintForCommand(repo, scopedCmd)
+	if base == "" {
+		t.Fatal("expected non-empty scoped fingerprint")
+	}
+
+	// Unrelated dirty change in internal/bar must not change the foo package fingerprint.
+	mustWrite("internal/bar/bar.go", "package bar\n\nfunc Mul(a, b int) int { return a * b * 2 }\n")
+	if got := ComputeCheckFingerprintForCommand(repo, scopedCmd); got != base {
+		t.Fatalf("scoped fingerprint changed for unrelated dirty file: %q != %q", got, base)
+	}
+
+	// Committing unrelated package changes must also leave the scoped fingerprint stable.
+	runGit("add", "internal/bar/bar.go")
+	runGit("commit", "-q", "-m", "update bar")
+	if got := ComputeCheckFingerprintForCommand(repo, scopedCmd); got != base {
+		t.Fatalf("scoped fingerprint changed after unrelated commit: %q != %q", got, base)
+	}
+
+	// Changing a file inside the scoped package must invalidate the fingerprint.
+	mustWrite("internal/foo/foo.go", "package foo\n\nfunc Add(a, b int) int { return a + b + 1 }\n")
+	if got := ComputeCheckFingerprintForCommand(repo, scopedCmd); got == base {
+		t.Fatalf("scoped fingerprint did not change after scoped file edit: %q", got)
+	}
+
+	// Unscoped commands fall back to the repo-wide fingerprint.
+	unscoped := ComputeCheckFingerprintForCommand(repo, "go test ./...")
+	if unscoped != ComputeCheckFingerprint(repo) {
+		t.Fatalf("expected repo-wide fallback fingerprint")
+	}
+}
+
+func BenchmarkComputeCheckFingerprint(b *testing.B) {
+	repo := initTempGitRepo(b)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if got := ComputeCheckFingerprint(repo); got == "" {
+			b.Fatal("empty fingerprint")
+		}
 	}
 }
