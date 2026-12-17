@@ -4,11 +4,14 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sort"
 	"sync"
 
 	"github.com/synt4xer/takt/internal/plan"
 	"github.com/synt4xer/takt/internal/vcs"
 )
+
+const minPrewarmDependencyRatio = 0.5
 
 type prewarmResult struct {
 	dir string
@@ -17,6 +20,15 @@ type prewarmResult struct {
 
 type prewarmEntry struct {
 	ch chan prewarmResult
+}
+
+type prewarmCandidate struct {
+	index     int
+	task      plan.Task
+	ready     bool
+	doneRatio float64
+	critDepth int
+	fanOut    int
 }
 
 type worktreePrewarmer struct {
@@ -59,38 +71,127 @@ func (w *worktreePrewarmer) worktreeOptions(snap plan.Task) vcs.WorktreeOptions 
 	}
 }
 
-// PrewarmCandidates speculatively prepares worktrees for up to limit upcoming TODO tasks.
+func (w *worktreePrewarmer) withWtLock(fn func()) {
+	if w.wtMu != nil {
+		w.wtMu.Lock()
+		defer w.wtMu.Unlock()
+	}
+	fn()
+}
+
+func taskDependencyReadiness(t plan.Task, statusByID map[string]string) (bool, float64) {
+	if len(t.DependsOn) == 0 {
+		return true, 1
+	}
+	done := 0
+	for _, dep := range t.DependsOn {
+		if statusByID[dep] == plan.StatusDone {
+			done++
+		}
+	}
+	ratio := float64(done) / float64(len(t.DependsOn))
+	return done == len(t.DependsOn), ratio
+}
+
+func selectPrewarmCandidates(tasks []plan.Task, running map[int]bool, existing map[string]bool, limit int) []prewarmCandidate {
+	if limit <= 0 {
+		return nil
+	}
+	statusByID := make(map[string]string, len(tasks))
+	for _, t := range tasks {
+		statusByID[t.ID] = t.Status
+	}
+	critDepth, fanOut := ComputeDAGPriorityScores(tasks)
+
+	candidates := make([]prewarmCandidate, 0, len(tasks))
+	for i, t := range tasks {
+		if running[i] || t.Status != plan.StatusTodo {
+			continue
+		}
+		if existing[t.ID] {
+			continue
+		}
+		ready, ratio := taskDependencyReadiness(t, statusByID)
+		if !ready && ratio < minPrewarmDependencyRatio {
+			continue
+		}
+		candidates = append(candidates, prewarmCandidate{
+			index:     i,
+			task:      t,
+			ready:     ready,
+			doneRatio: ratio,
+			critDepth: critDepth[t.ID],
+			fanOut:    fanOut[t.ID],
+		})
+	}
+
+	sort.Slice(candidates, func(a, b int) bool {
+		ca, cb := candidates[a], candidates[b]
+		if ca.ready != cb.ready {
+			return ca.ready
+		}
+		if ca.doneRatio != cb.doneRatio {
+			return ca.doneRatio > cb.doneRatio
+		}
+		if ca.critDepth != cb.critDepth {
+			return ca.critDepth > cb.critDepth
+		}
+		if ca.fanOut != cb.fanOut {
+			return ca.fanOut > cb.fanOut
+		}
+		if ca.task.Wave != cb.task.Wave {
+			return ca.task.Wave < cb.task.Wave
+		}
+		if ca.task.ID != cb.task.ID {
+			return ca.task.ID < cb.task.ID
+		}
+		return ca.index < cb.index
+	})
+
+	if len(candidates) > limit {
+		candidates = candidates[:limit]
+	}
+	return candidates
+}
+
+// PrewarmCandidates speculatively prepares worktrees for up to limit upcoming TODO tasks
+// that are immediately ready or have at least half of their dependencies DONE.
 func (w *worktreePrewarmer) PrewarmCandidates(tasks []plan.Task, running map[int]bool, limit int) {
 	if w.cfg.SkipWorker || limit <= 0 {
 		return
 	}
+
+	type launch struct {
+		task  plan.Task
+		entry *prewarmEntry
+	}
+
 	w.mu.Lock()
-	active := len(w.entries)
-	var toLaunch []plan.Task
-	for i, t := range tasks {
-		if active+len(toLaunch) >= limit {
+	existing := make(map[string]bool, len(w.entries))
+	for id := range w.entries {
+		existing[id] = true
+	}
+	remaining := limit - len(w.entries)
+	candidates := selectPrewarmCandidates(tasks, running, existing, remaining)
+	launches := make([]launch, 0, len(candidates))
+	for _, c := range candidates {
+		if len(w.entries) >= limit {
 			break
 		}
-		if running[i] || t.Status != plan.StatusTodo {
-			continue
-		}
-		if _, exists := w.entries[t.ID]; exists {
+		if _, exists := w.entries[c.task.ID]; exists {
 			continue
 		}
 		entry := &prewarmEntry{ch: make(chan prewarmResult, 1)}
-		w.entries[t.ID] = entry
-		toLaunch = append(toLaunch, t)
+		w.entries[c.task.ID] = entry
+		launches = append(launches, launch{task: c.task, entry: entry})
 	}
 	w.mu.Unlock()
 
-	for _, snap := range toLaunch {
-		w.mu.Lock()
-		entry := w.entries[snap.ID]
-		w.mu.Unlock()
+	for _, l := range launches {
 		go func(task plan.Task, e *prewarmEntry) {
 			dir, err := vcs.PrepareWorktree(w.repoRoot, w.worktreeOptions(task))
 			e.ch <- prewarmResult{dir: dir, err: err}
-		}(snap, entry)
+		}(l.task, l.entry)
 	}
 }
 
@@ -106,7 +207,9 @@ func (w *worktreePrewarmer) TakeOrPrepare(snap plan.Task) (string, error) {
 	if ok {
 		res := <-entry.ch
 		if res.err == nil && res.dir != "" {
-			vcs.AutoRebaseWorktreeIfStale(w.repoRoot, res.dir)
+			w.withWtLock(func() {
+				vcs.AutoRebaseWorktreeIfStale(w.repoRoot, res.dir)
+			})
 			return res.dir, nil
 		}
 	}
