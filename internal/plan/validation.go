@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"regexp"
 	"sort"
 	"strings"
@@ -105,8 +106,14 @@ func ValidateCommitMessage(msg string) error {
 	return nil
 }
 
-// PathsOverlap reports whether two normalized allowlist entries overlap.
+// PathsOverlap reports whether two allowlist entries overlap after normalization,
+// including directory containment and glob patterns.
 func PathsOverlap(a, b string) bool {
+	a = vcs.NormalizeAllowlistEntry(a)
+	b = vcs.NormalizeAllowlistEntry(b)
+	if a == "" || b == "" {
+		return false
+	}
 	if a == b {
 		return true
 	}
@@ -116,7 +123,97 @@ func PathsOverlap(a, b string) bool {
 	if strings.HasSuffix(b, "/") && strings.HasPrefix(a, b) {
 		return true
 	}
+	if hasGlobMeta(a) || hasGlobMeta(b) {
+		return globPathPatternsOverlap(a, b)
+	}
 	return false
+}
+
+func hasGlobMeta(p string) bool {
+	return strings.ContainsAny(p, "*?[")
+}
+
+func globPathPatternsOverlap(a, b string) bool {
+	if strings.HasSuffix(a, "/") {
+		a += "**"
+	}
+	if strings.HasSuffix(b, "/") {
+		b += "**"
+	}
+	aSegs := strings.Split(a, "/")
+	bSegs := strings.Split(b, "/")
+	memo := make(map[[2]int]bool)
+	seen := make(map[[2]int]bool)
+	var match func(i, j int) bool
+	match = func(i, j int) bool {
+		key := [2]int{i, j}
+		if seen[key] {
+			return memo[key]
+		}
+		seen[key] = true
+		var ok bool
+		switch {
+		case i == len(aSegs) && j == len(bSegs):
+			ok = true
+		case i < len(aSegs) && aSegs[i] == "**":
+			ok = match(i+1, j) || (j < len(bSegs) && match(i, j+1))
+		case j < len(bSegs) && bSegs[j] == "**":
+			ok = match(i, j+1) || (i < len(aSegs) && match(i+1, j))
+		case i == len(aSegs) || j == len(bSegs):
+			ok = false
+		default:
+			ok = globSegmentsOverlap(aSegs[i], bSegs[j]) && match(i+1, j+1)
+		}
+		memo[key] = ok
+		return ok
+	}
+	return match(0, 0)
+}
+
+func globSegmentsOverlap(a, b string) bool {
+	if a == b {
+		return true
+	}
+	aGlob := hasGlobMeta(a)
+	bGlob := hasGlobMeta(b)
+	if !aGlob && !bGlob {
+		return false
+	}
+	if !aGlob {
+		ok, err := path.Match(b, a)
+		return err == nil && ok
+	}
+	if !bGlob {
+		ok, err := path.Match(a, b)
+		return err == nil && ok
+	}
+	if a == "*" || b == "*" {
+		return true
+	}
+	aPrefix, aSuffix := globLiteralAffixes(a)
+	bPrefix, bSuffix := globLiteralAffixes(b)
+	if !strings.HasPrefix(aPrefix, bPrefix) && !strings.HasPrefix(bPrefix, aPrefix) {
+		return false
+	}
+	if !strings.HasSuffix(aSuffix, bSuffix) && !strings.HasSuffix(bSuffix, aSuffix) {
+		return false
+	}
+	return true
+}
+
+func globLiteralAffixes(p string) (prefix, suffix string) {
+	const meta = "*?["
+	i := 0
+	for i < len(p) && !strings.ContainsRune(meta, rune(p[i])) {
+		i++
+	}
+	prefix = p[:i]
+	j := len(p)
+	for j > i && !strings.ContainsRune("*?[]", rune(p[j-1])) {
+		j--
+	}
+	suffix = p[j:]
+	return prefix, suffix
 }
 
 // OverlapsAnyTask reports whether candidate's writable_files overlap any task in others.

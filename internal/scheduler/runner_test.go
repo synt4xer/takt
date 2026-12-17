@@ -382,6 +382,118 @@ func TestRunDAGIntegrateFailedDoesNotInfiniteLoop(t *testing.T) {
 	}
 }
 
+func TestRunDAGDefersOverlappingTaskUntilRunningTaskFinishes(t *testing.T) {
+	repo := initSchedulerTestGitRepo(t)
+	planPath := filepath.Join(repo, "PLAN.json")
+	p := &plan.Plan{
+		Runner: "stub",
+		Tasks: []plan.Task{
+			{ID: "T1", Title: "Slow task one", Wave: 1, Status: plan.StatusTodo, CommitMessage: "feat: slow task one", WritableFiles: []string{"shared.go"}, TargetedChecks: []string{"test -f shared.go"}},
+			{ID: "T2", Title: "Overlapping task two", Wave: 1, Status: plan.StatusTodo, CommitMessage: "feat: overlapping task two", WritableFiles: []string{"./shared.go"}, TargetedChecks: []string{"test -f shared.go"}},
+			{ID: "T3", Title: "Fast disjoint task", Wave: 1, Status: plan.StatusTodo, CommitMessage: "feat: fast disjoint task", WritableFiles: []string{"other.go"}, TargetedChecks: []string{"test -f other.go"}},
+		},
+	}
+	if err := plan.SavePlan(planPath, p); err != nil {
+		t.Fatalf("SavePlan: %v", err)
+	}
+
+	t1Started := make(chan struct{})
+	t2Started := make(chan struct{})
+	t3Done := make(chan struct{})
+	releaseT1 := make(chan struct{})
+	reg := worker.NewRegistry()
+	reg.Register(&stubWorkerAdapter{
+		name: "stub",
+		fn: func(ctx context.Context, req worker.RunRequest) (worker.RunResult, error) {
+			switch req.TaskID {
+			case "T1":
+				if err := os.WriteFile(filepath.Join(req.WorkDir, "shared.go"), []byte("package main\n// T1\n"), 0o644); err != nil {
+					return worker.RunResult{}, err
+				}
+				close(t1Started)
+				<-releaseT1
+			case "T2":
+				close(t2Started)
+				if err := os.WriteFile(filepath.Join(req.WorkDir, "shared.go"), []byte("package main\n// T2\n"), 0o644); err != nil {
+					return worker.RunResult{}, err
+				}
+			case "T3":
+				if err := os.WriteFile(filepath.Join(req.WorkDir, "other.go"), []byte("package main\n// T3\n"), 0o644); err != nil {
+					return worker.RunResult{}, err
+				}
+				close(t3Done)
+			}
+			return worker.RunResult{}, nil
+		},
+	})
+
+	cfg := RunConfig{
+		PlanPath:    planPath,
+		ReviewPath:  filepath.Join(repo, ".agents", "REVIEW.md"),
+		Concurrency: 2,
+		Runner:      "stub",
+		Timeout:     10 * time.Second,
+	}
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- RunDAG(context.Background(), repo, cfg, p, "", map[string]telemetry.TaskExecStats{}, nil, "run-overlap-defer", reg)
+	}()
+
+	waitFor := func(name string, ch <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for %s", name)
+		}
+	}
+	waitFor("T1 start", t1Started)
+	waitFor("T3 completion", t3Done)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(repo, "other.go")); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for T3 integration")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Give the DAG loop a chance to process T3 completion and schedule the next tick.
+	time.Sleep(250 * time.Millisecond)
+
+	earlyT2 := false
+	select {
+	case <-t2Started:
+		earlyT2 = true
+	default:
+	}
+	close(releaseT1)
+
+	select {
+	case err := <-doneCh:
+		if err != nil {
+			t.Fatalf("RunDAG failed: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for RunDAG to finish")
+	}
+	if earlyT2 {
+		t.Fatal("T2 started while overlapping T1 was still running")
+	}
+	select {
+	case <-t2Started:
+	default:
+		t.Fatal("expected T2 to run after T1 finished")
+	}
+	for _, task := range p.Tasks {
+		if task.Status != plan.StatusDone {
+			t.Fatalf("expected %s DONE, got %s", task.ID, task.Status)
+		}
+	}
+}
+
 func TestRunDAGIntegrateFailedResumeWithExistingCommit(t *testing.T) {
 	repo := initSchedulerTestGitRepo(t)
 

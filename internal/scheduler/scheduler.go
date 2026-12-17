@@ -117,18 +117,28 @@ func SelectReadyDAGTasksWithScores(
 		return ta.ID < tb.ID
 	})
 
+	runningTasks := make([]plan.Task, 0, len(tasks))
+	for _, t := range tasks {
+		if running[t.ID] {
+			runningTasks = append(runningTasks, t)
+		}
+	}
+	activeTasks := append([]plan.Task(nil), runningTasks...)
+
 	var selected []int
-	var selectedTasks []plan.Task
 	for _, idx := range candidates {
 		if len(selected) >= maxSlots {
 			break
 		}
 		cand := tasks[idx]
-		if canRunTogether != nil && !canRunTogether(selectedTasks, cand) {
+		if plan.OverlapsAnyTask(cand, runningTasks) {
+			continue
+		}
+		if canRunTogether != nil && !canRunTogether(activeTasks, cand) {
 			continue
 		}
 		selected = append(selected, idx)
-		selectedTasks = append(selectedTasks, cand)
+		activeTasks = append(activeTasks, cand)
 	}
 	return selected
 }
