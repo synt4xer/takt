@@ -383,6 +383,9 @@ func runDryRun(repoRoot string, cfg Config, p *plan.Plan) error {
 	if model == "" {
 		model = plan.DefaultModel
 	}
+	if model == "" {
+		model = "(runner-default)"
+	}
 	waveCount := 0
 	if waveErr == nil {
 		waveCount = len(waves.Order)

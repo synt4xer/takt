@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	DefaultModel = "deepseek/deepseek-v4.1-flash"
+	DefaultModel = ""
 	MaxAttempts  = 3
 )
 

@@ -1096,8 +1096,8 @@ func TestResolveAuditorRunner(t *testing.T) {
 }
 
 func TestPlanSchemaAndValidationAlignment(t *testing.T) {
-	if DefaultModel != "deepseek/deepseek-v4.1-flash" {
-		t.Fatalf("DefaultModel = %q, want deepseek/deepseek-v4.1-flash", DefaultModel)
+	if DefaultModel != "" {
+		t.Fatalf("DefaultModel = %q, want empty string", DefaultModel)
 	}
 
 	tmp := t.TempDir()
