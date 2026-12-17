@@ -224,3 +224,112 @@ func TestRunWithDeps(t *testing.T) {
 		}
 	})
 }
+
+func TestPruneStaleTableDriven(t *testing.T) {
+	tests := []struct {
+		name       string
+		setup      func(t *testing.T) (repo, planPath string)
+		wantErrSub string
+		verify     func(t *testing.T, repo string)
+	}{
+		{
+			name: "missing plan warns and succeeds",
+			setup: func(t *testing.T) (string, string) {
+				t.Helper()
+				repo := initTestGitRepo(t)
+				return repo, filepath.Join(repo, ".agents", "missing-plan.json")
+			},
+		},
+		{
+			name: "invalid plan json returns error",
+			setup: func(t *testing.T) (string, string) {
+				t.Helper()
+				repo := initTestGitRepo(t)
+				planPath := filepath.Join(repo, ".agents", "PLAN.json")
+				if err := os.MkdirAll(filepath.Dir(planPath), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(planPath, []byte("{invalid"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return repo, planPath
+			},
+			wantErrSub: "parse plan",
+		},
+		{
+			name: "prunes done and orphan worktrees while keeping active",
+			setup: func(t *testing.T) (string, string) {
+				t.Helper()
+				repo := initTestGitRepo(t)
+				runTestGit(t, repo, "worktree", "add", "-b", "wt/T1", filepath.Join(repo, ".worktrees", "T1"))
+				runTestGit(t, repo, "worktree", "add", "-b", "wt/T2", filepath.Join(repo, ".worktrees", "T2"))
+				if err := os.MkdirAll(filepath.Join(repo, ".worktrees", "ORPHAN"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				logsDir := filepath.Join(repo, ".agents", "logs")
+				if err := os.MkdirAll(logsDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(logsDir, "ORPHAN.log"), []byte("stale"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(logsDir, "T2.log"), []byte("keep"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				planPath := filepath.Join(repo, ".agents", "PLAN.json")
+				pl := &plan.Plan{
+					FeatureBranch: "feat/prune-table",
+					Tasks: []plan.Task{
+						{ID: "", Wave: 1, Title: "Ignored task", Status: plan.StatusTodo},
+						{ID: "T1", Wave: 1, Title: "Done task", Status: plan.StatusDone, CommitMessage: "feat: t1", WritableFiles: []string{"a.go"}},
+						{ID: "T2", Wave: 1, Title: "Active task", Status: plan.StatusTodo, CommitMessage: "feat: t2", WritableFiles: []string{"b.go"}},
+					},
+				}
+				if err := plan.SavePlan(planPath, pl); err != nil {
+					t.Fatal(err)
+				}
+				return repo, planPath
+			},
+			verify: func(t *testing.T, repo string) {
+				t.Helper()
+				if _, err := os.Stat(filepath.Join(repo, ".worktrees", "T1")); !os.IsNotExist(err) {
+					t.Fatalf("expected DONE worktree T1 to be removed")
+				}
+				if _, err := os.Stat(filepath.Join(repo, ".worktrees", "ORPHAN")); !os.IsNotExist(err) {
+					t.Fatalf("expected orphan worktree ORPHAN to be removed")
+				}
+				if _, err := os.Stat(filepath.Join(repo, ".worktrees", "T2")); err != nil {
+					t.Fatalf("expected active worktree T2 to remain, got err: %v", err)
+				}
+				if _, err := os.Stat(filepath.Join(repo, ".agents", "logs", "ORPHAN.log")); !os.IsNotExist(err) {
+					t.Fatalf("expected ORPHAN.log to be pruned")
+				}
+				if _, err := os.Stat(filepath.Join(repo, ".agents", "logs", "T2.log")); err != nil {
+					t.Fatalf("expected active T2.log to remain, got err: %v", err)
+				}
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			repo, planPath := tc.setup(t)
+			err := pruneStale(repo, planPath)
+			if tc.wantErrSub != "" {
+				if err == nil {
+					t.Fatalf("expected error containing %q, got nil", tc.wantErrSub)
+				}
+				if !strings.Contains(err.Error(), tc.wantErrSub) {
+					t.Fatalf("error = %v, want substring %q", err, tc.wantErrSub)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("pruneStale failed: %v", err)
+			}
+			if tc.verify != nil {
+				tc.verify(t, repo)
+			}
+		})
+	}
+}

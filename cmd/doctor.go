@@ -75,6 +75,33 @@ type DoctorOptions struct {
 	AllRunners   bool
 	ProbeVersion bool
 	ProbeTimeout time.Duration
+
+	prober runnerProber
+}
+
+// runnerProber abstracts binary lookup and --version probing for testability.
+type runnerProber interface {
+	LookPath(name string) (string, error)
+	ProbeVersion(ctx context.Context, bin string, timeout time.Duration) (string, error)
+}
+
+type execRunnerProber struct{}
+
+func (execRunnerProber) LookPath(name string) (string, error) {
+	return exec.LookPath(name)
+}
+
+func (execRunnerProber) ProbeVersion(ctx context.Context, bin string, timeout time.Duration) (string, error) {
+	pCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cmd := exec.CommandContext(pCtx, bin, "--version")
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := cmd.Run(); err != nil {
+		return "", err
+	}
+	return out.String(), nil
 }
 
 func newDoctorCmd(ctx context.Context) *cobra.Command {
@@ -295,7 +322,7 @@ func RunDoctor(ctx context.Context, opts DoctorOptions) DoctorReport {
 			Status:   DoctorInfo,
 			Message:  fmt.Sprintf("plan file %s not found (skipped plan checks)", planPath),
 		})
-	} else if p, err := plan.LoadPlanForRepo(report.RepoRoot, planPath); err != nil {
+	} else if p, err := plan.LoadPlanForRepo(report.RepoRoot, absPlan); err != nil {
 		addCheck(DoctorCheck{
 			Category:   "plan",
 			Name:       "plan_file",
@@ -333,9 +360,13 @@ func RunDoctor(ctx context.Context, opts DoctorOptions) DoctorReport {
 	}
 
 	// 5. Runner diagnostics
+	prober := opts.prober
+	if prober == nil {
+		prober = execRunnerProber{}
+	}
 	targetRunners := selectDoctorRunners(opts, loadedPlan, registry)
 	for _, rName := range targetRunners {
-		diag := diagnoseRunner(ctx, registry, rName, opts.ProbeVersion, opts.ProbeTimeout)
+		diag := diagnoseRunnerWithProber(ctx, registry, rName, opts.ProbeVersion, opts.ProbeTimeout, prober)
 		report.Runners = append(report.Runners, diag)
 		switch diag.Status {
 		case DoctorOK:
@@ -382,6 +413,13 @@ func selectDoctorRunners(opts DoctorOptions, p *plan.Plan, registry *worker.Regi
 }
 
 func diagnoseRunner(ctx context.Context, registry *worker.Registry, name string, probeVersion bool, timeout time.Duration) RunnerDiagnostic {
+	return diagnoseRunnerWithProber(ctx, registry, name, probeVersion, timeout, execRunnerProber{})
+}
+
+func diagnoseRunnerWithProber(ctx context.Context, registry *worker.Registry, name string, probeVersion bool, timeout time.Duration, prober runnerProber) RunnerDiagnostic {
+	if prober == nil {
+		prober = execRunnerProber{}
+	}
 	diag := RunnerDiagnostic{
 		Name: name,
 	}
@@ -405,7 +443,7 @@ func diagnoseRunner(ctx context.Context, registry *worker.Registry, name string,
 		diag.Message = "empty binary name"
 		return diag
 	}
-	resolved, err := exec.LookPath(bin)
+	resolved, err := prober.LookPath(bin)
 	if err != nil {
 		diag.Status = DoctorError
 		diag.Message = fmt.Sprintf("binary %q not found in PATH", bin)
@@ -415,18 +453,13 @@ func diagnoseRunner(ctx context.Context, registry *worker.Registry, name string,
 	diag.Available = true
 
 	if probeVersion {
-		pCtx, cancel := context.WithTimeout(ctx, timeout)
-		defer cancel()
-		cmd := exec.CommandContext(pCtx, resolved, "--version")
-		var out bytes.Buffer
-		cmd.Stdout = &out
-		cmd.Stderr = &out
-		if runErr := cmd.Run(); runErr != nil {
+		out, runErr := prober.ProbeVersion(ctx, resolved, timeout)
+		if runErr != nil {
 			diag.Status = DoctorWarn
 			diag.Message = fmt.Sprintf("found at %s, but `--version` probe failed: %v", resolved, runErr)
 			return diag
 		}
-		ver := firstLineSummary(out.String(), 120)
+		ver := firstLineSummary(out, 120)
 		diag.Version = ver
 		diag.Status = DoctorOK
 		if ver != "" {
