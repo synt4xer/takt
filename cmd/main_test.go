@@ -14,6 +14,7 @@ import (
 	"github.com/synt4xer/takt/internal/scheduler"
 	"github.com/synt4xer/takt/internal/telemetry"
 	"github.com/synt4xer/takt/internal/vcs"
+	"github.com/synt4xer/takt/internal/worker"
 )
 
 func initTestGitRepo(t *testing.T) string {
@@ -63,18 +64,508 @@ func TestShouldRunFinalChecks(t *testing.T) {
 			{ID: "T2", Status: plan.StatusBlocked},
 		},
 	}
+	planNoFinalChecks := &plan.Plan{
+		Tasks: []plan.Task{
+			{ID: "T1", Status: plan.StatusDone},
+		},
+	}
 
-	if !shouldRunFinalChecks(Config{}, planAllDone) {
-		t.Fatalf("expected shouldRunFinalChecks=true when all tasks are DONE")
+	tests := []struct {
+		name string
+		cfg  Config
+		p    *plan.Plan
+		want bool
+	}{
+		{
+			name: "all tasks done runs final checks",
+			cfg:  Config{},
+			p:    planAllDone,
+			want: true,
+		},
+		{
+			name: "no final checks flag disables final checks",
+			cfg:  Config{NoFinalChecks: true},
+			p:    planAllDone,
+			want: false,
+		},
+		{
+			name: "skip final flag disables final checks",
+			cfg:  Config{SkipFinal: true},
+			p:    planAllDone,
+			want: false,
+		},
+		{
+			name: "partial completion skips final checks",
+			cfg:  Config{},
+			p:    planPartial,
+			want: false,
+		},
+		{
+			name: "empty final checks list skips final checks",
+			cfg:  Config{},
+			p:    planNoFinalChecks,
+			want: false,
+		},
 	}
-	if shouldRunFinalChecks(Config{NoFinalChecks: true}, planAllDone) {
-		t.Fatalf("expected shouldRunFinalChecks=false with -no-final-checks")
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shouldRunFinalChecks(tc.cfg, tc.p); got != tc.want {
+				t.Fatalf("shouldRunFinalChecks(%+v) = %v, want %v", tc.cfg, got, tc.want)
+			}
+		})
 	}
-	if shouldRunFinalChecks(Config{SkipFinal: true}, planAllDone) {
-		t.Fatalf("expected shouldRunFinalChecks=false with -skip-final")
+}
+
+func TestRunDryRunTableDriven(t *testing.T) {
+	tests := []struct {
+		name       string
+		setup      func(t *testing.T) (repo string, cfg Config, p *plan.Plan)
+		wantErrSub []string
+	}{
+		{
+			name: "aggregates schema branch dag task wave and final check errors",
+			setup: func(t *testing.T) (string, Config, *plan.Plan) {
+				t.Helper()
+				repo := initTestGitRepo(t)
+				p := &plan.Plan{
+					FeatureBranch:  "bad_branch",
+					SharedContext:  []string{"missing_shared.go"},
+					WorktreeCopies: []string{"missing/dist"},
+					WaveChecks:     []string{"if true; then echo bad"},
+					FinalChecks:    []string{"for"},
+					Tasks: []plan.Task{
+						{ID: "", Wave: 1, Title: "absent id", Status: plan.StatusTodo},
+						{
+							ID:             "T1",
+							Wave:           1,
+							Title:          "",
+							Status:         plan.StatusTodo,
+							CommitMessage:  "",
+							WritableFiles:  []string{""},
+							WorktreeCopies: []string{"missing/file"},
+							Requirements:   []string{"Update README.md"},
+							TargetedChecks: []string{"go test -run TestNothing ./...", "if true; then echo bad"},
+							ContextFiles:   []string{"missing_ctx.go:1-2"},
+							Thinking:       "extreme",
+							Timeout:        "bad-timeout",
+						},
+						{
+							ID:            "T2",
+							Wave:          1,
+							Title:         "Bad status",
+							Status:        "BOGUS",
+							CommitMessage: "feat: t2",
+							WritableFiles: []string{"a.go"},
+						},
+					},
+				}
+				return repo, Config{PlanPath: filepath.Join(repo, "missing-plan.json")}, p
+			},
+			wantErrSub: []string{
+				"schema:",
+				"feature_branch",
+				"shared_context",
+				"worktree_copies path",
+				"title must not be empty",
+				"writable_files contains empty path",
+				"invalid shell syntax",
+				"dummy no-op -run pattern",
+				"invalid thinking",
+				"invalid timeout",
+				"invalid status",
+				"wave_checks",
+				"final_checks",
+			},
+		},
+		{
+			name: "worktrees gitignore missing reports error",
+			setup: func(t *testing.T) (string, Config, *plan.Plan) {
+				t.Helper()
+				repo := initTestGitRepo(t)
+				if err := os.WriteFile(filepath.Join(repo, ".gitignore"), []byte(".agents/\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				runTestGit(t, repo, "add", ".gitignore")
+				runTestGit(t, repo, "commit", "-m", "chore: drop worktree ignore")
+				p := &plan.Plan{
+					FeatureBranch: "feat/no-ignore",
+					Tasks: []plan.Task{{
+						ID:            "T1",
+						Wave:          1,
+						Title:         "Task one",
+						Status:        plan.StatusTodo,
+						CommitMessage: "feat: task one",
+						WritableFiles: []string{"a.go"},
+					}},
+				}
+				return repo, Config{}, p
+			},
+			wantErrSub: []string{".worktrees/ is not ignored"},
+		},
+		{
+			name: "missing task filter reports wave selection error",
+			setup: func(t *testing.T) (string, Config, *plan.Plan) {
+				t.Helper()
+				repo := initTestGitRepo(t)
+				p := &plan.Plan{
+					FeatureBranch: "feat/missing-task",
+					Tasks: []plan.Task{{
+						ID:            "T1",
+						Wave:          1,
+						Title:         "Task one",
+						Status:        plan.StatusTodo,
+						CommitMessage: "feat: task one",
+						WritableFiles: []string{"a.go"},
+					}},
+				}
+				return repo, Config{TaskID: "NOPE"}, p
+			},
+			wantErrSub: []string{`task "NOPE" not found in plan`},
+		},
+		{
+			name: "valid plan passes with warnings wave auto-skip and history hints",
+			setup: func(t *testing.T) (string, Config, *plan.Plan) {
+				t.Helper()
+				repo := initTestGitRepo(t)
+				historyPath := filepath.Join(repo, ".agents", "history.jsonl")
+				if err := telemetry.AppendHistory(historyPath, telemetry.HistoryRecord{
+					TaskID:          "T1",
+					Status:          "DONE",
+					DurationSec:     30,
+					FailureCategory: "none",
+					Model:           "m1",
+					Thinking:        "low",
+					Phases:          &telemetry.PhaseDurations{Worker: 10, Gate: 1},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := telemetry.AppendHistory(historyPath, telemetry.HistoryRecord{
+					TaskID:          "T2",
+					Status:          "DONE",
+					DurationSec:     12,
+					FailureCategory: "none",
+					Model:           "m1",
+					Thinking:        "low",
+				}); err != nil {
+					t.Fatal(err)
+				}
+				p := &plan.Plan{
+					FeatureBranch: "feat/dry-ok",
+					WaveChecks:    []string{"go test ./..."},
+					FinalChecks:   []string{"go test ./..."},
+					Tasks: []plan.Task{
+						{
+							ID:             "T1",
+							Wave:           1,
+							Title:          "Task one",
+							Status:         plan.StatusTodo,
+							CommitMessage:  "feat: task one",
+							WritableFiles:  []string{"newdir/a.go"},
+							Requirements:   []string{"Update README.md"},
+							TargetedChecks: []string{"go test ./..."},
+						},
+						{
+							ID:             "T2",
+							Wave:           2,
+							Title:          "Task two",
+							Status:         plan.StatusTodo,
+							CommitMessage:  "feat: task two",
+							WritableFiles:  []string{"b.go"},
+							TargetedChecks: []string{"go test ./..."},
+						},
+					},
+				}
+				return repo, Config{}, p
+			},
+		},
+		{
+			name: "task filter limits validation and history to target task",
+			setup: func(t *testing.T) (string, Config, *plan.Plan) {
+				t.Helper()
+				repo := initTestGitRepo(t)
+				historyPath := filepath.Join(repo, ".agents", "history.jsonl")
+				if err := telemetry.AppendHistory(historyPath, telemetry.HistoryRecord{
+					TaskID:          "T1",
+					Status:          "DONE",
+					DurationSec:     15,
+					FailureCategory: "none",
+				}); err != nil {
+					t.Fatal(err)
+				}
+				p := &plan.Plan{
+					FeatureBranch: "feat/filter-ok",
+					Tasks: []plan.Task{
+						{
+							ID:            "T1",
+							Wave:          1,
+							Title:         "Task one",
+							Status:        plan.StatusTodo,
+							CommitMessage: "feat: task one",
+							WritableFiles: []string{"a.go"},
+						},
+						{
+							ID:            "T2",
+							Wave:          1,
+							Title:         "",
+							Status:        "BOGUS",
+							CommitMessage: "",
+							WritableFiles: nil,
+						},
+					},
+				}
+				return repo, Config{TaskID: "T1"}, p
+			},
+		},
 	}
-	if shouldRunFinalChecks(Config{}, planPartial) {
-		t.Fatalf("expected shouldRunFinalChecks=false when a task is not DONE")
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			repo, cfg, p := tc.setup(t)
+			err := runDryRun(repo, cfg, p)
+			if len(tc.wantErrSub) == 0 {
+				if err != nil {
+					t.Fatalf("unexpected dry-run error: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("expected dry-run error containing %v, got nil", tc.wantErrSub)
+			}
+			for _, sub := range tc.wantErrSub {
+				if !strings.Contains(err.Error(), sub) {
+					t.Fatalf("expected dry-run error to contain %q, got:\n%s", sub, err.Error())
+				}
+			}
+		})
+	}
+}
+
+func TestPreflightWithRegistryTableDriven(t *testing.T) {
+	okTasks := []plan.Task{{
+		ID:            "T1",
+		Wave:          1,
+		Title:         "Task one",
+		Status:        plan.StatusTodo,
+		CommitMessage: "feat: task one",
+		WritableFiles: []string{"a.go"},
+	}}
+
+	tests := []struct {
+		name       string
+		buildDeps  func(t *testing.T, repo string) (string, Config, *plan.Plan, *worker.Registry)
+		wantErrSub string
+		verify     func(t *testing.T, p *plan.Plan)
+	}{
+		{
+			name: "unknown runner adapter reports error",
+			buildDeps: func(t *testing.T, repo string) (string, Config, *plan.Plan, *worker.Registry) {
+				t.Helper()
+				return repo, Config{}, &plan.Plan{FeatureBranch: "feat/pf-unknown", Tasks: []plan.Task{{
+					ID:     "T1",
+					Wave:   1,
+					Runner: "ghost",
+				}}}, worker.NewRegistry()
+			},
+			wantErrSub: "unknown worker adapter",
+		},
+		{
+			name: "git status failure outside repository",
+			buildDeps: func(t *testing.T, _ string) (string, Config, *plan.Plan, *worker.Registry) {
+				t.Helper()
+				return t.TempDir(), Config{SkipWorker: true}, &plan.Plan{FeatureBranch: "feat/pf-nogit"}, nil
+			},
+			wantErrSub: "git status",
+		},
+		{
+			name: "dirty working tree reports files outside agents",
+			buildDeps: func(t *testing.T, repo string) (string, Config, *plan.Plan, *worker.Registry) {
+				t.Helper()
+				repo = initTestGitRepo(t)
+				if err := os.WriteFile(filepath.Join(repo, "dirty.txt"), []byte("dirty\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return repo, Config{SkipWorker: true}, &plan.Plan{FeatureBranch: "feat/pf-dirty"}, nil
+			},
+			wantErrSub: "dirty files outside .agents/: dirty.txt",
+		},
+		{
+			name: "missing worktrees gitignore reports error",
+			buildDeps: func(t *testing.T, _ string) (string, Config, *plan.Plan, *worker.Registry) {
+				t.Helper()
+				repo := initTestGitRepo(t)
+				if err := os.WriteFile(filepath.Join(repo, ".gitignore"), []byte(".agents/\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				runTestGit(t, repo, "add", ".gitignore")
+				runTestGit(t, repo, "commit", "-m", "chore: drop worktree ignore")
+				return repo, Config{SkipWorker: true}, &plan.Plan{FeatureBranch: "feat/pf-no-ignore"}, nil
+			},
+			wantErrSub: ".worktrees/ is not ignored",
+		},
+		{
+			name: "invalid feature branch name reports error",
+			buildDeps: func(t *testing.T, repo string) (string, Config, *plan.Plan, *worker.Registry) {
+				t.Helper()
+				return repo, Config{SkipWorker: true}, &plan.Plan{FeatureBranch: "bad_branch"}, nil
+			},
+			wantErrSub: "invalid feature_branch",
+		},
+		{
+			name: "creates feature branch from main and resolves base commit",
+			buildDeps: func(t *testing.T, repo string) (string, Config, *plan.Plan, *worker.Registry) {
+				t.Helper()
+				return repo, Config{SkipWorker: true}, &plan.Plan{FeatureBranch: "feat/pf-create", Tasks: okTasks}, nil
+			},
+			verify: func(t *testing.T, p *plan.Plan) {
+				t.Helper()
+				if strings.TrimSpace(p.BaseCommit) == "" {
+					t.Fatalf("expected BaseCommit to be resolved")
+				}
+			},
+		},
+		{
+			name: "validates task filtered runner escalation and fallback binaries",
+			buildDeps: func(t *testing.T, repo string) (string, Config, *plan.Plan, *worker.Registry) {
+				t.Helper()
+				runTestGit(t, repo, "checkout", "-b", "feat/pf-runners")
+				binDir := t.TempDir()
+				for _, bin := range []string{"r1bin", "r2bin", "r3bin"} {
+					if err := os.WriteFile(filepath.Join(binDir, bin), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+				reg := worker.NewRegistryWithSpecs(map[string]worker.RunnerSpec{
+					"r1": {Binary: "r1bin"},
+					"r2": {Binary: "r2bin"},
+					"r3": {Binary: "r3bin"},
+				})
+				p := &plan.Plan{
+					FeatureBranch: "feat/pf-runners",
+					BaseCommit:    "abc123",
+					Runner:        "r1",
+					Tasks: []plan.Task{
+						{
+							ID:              "T1",
+							Wave:            1,
+							Title:           "Task one",
+							Status:          plan.StatusTodo,
+							FallbackRunner:  "r2",
+							EscalationChain: []plan.EscalationTarget{{Runner: "r3"}},
+						},
+						{
+							ID:     "T2",
+							Wave:   1,
+							Runner: "ghost",
+						},
+					},
+				}
+				return repo, Config{TaskID: "T1", Runner: "r1"}, p, reg
+			},
+		},
+		{
+			name: "validates plan fallback escalation auditor and duplicate runners",
+			buildDeps: func(t *testing.T, repo string) (string, Config, *plan.Plan, *worker.Registry) {
+				t.Helper()
+				runTestGit(t, repo, "checkout", "-b", "feat/pf-fallbacks")
+				binDir := t.TempDir()
+				for _, bin := range []string{"r1bin", "r2bin", "r4bin", "r5bin"} {
+					if err := os.WriteFile(filepath.Join(binDir, bin), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+				reg := worker.NewRegistryWithSpecs(map[string]worker.RunnerSpec{
+					"r1": {Binary: "r1bin"},
+					"r2": {Binary: "r2bin"},
+					"r4": {Binary: "r4bin"},
+					"r5": {Binary: "r5bin"},
+				})
+				p := &plan.Plan{
+					FeatureBranch:   "feat/pf-fallbacks",
+					BaseCommit:      "abc123",
+					Runner:          "r1",
+					FallbackRunner:  "r4",
+					EscalationChain: []plan.EscalationTarget{{Runner: "r5"}},
+					AuditorModel:    "audit-model",
+					AuditorRunner:   "r2",
+					Tasks: []plan.Task{
+						{
+							ID:             "TD",
+							Wave:           1,
+							Status:         plan.StatusDone,
+							FallbackRunner: "ghost-done",
+						},
+						{
+							ID:             "TB",
+							Wave:           1,
+							Status:         plan.StatusBlocked,
+							FallbackRunner: "ghost-blocked",
+						},
+						{
+							ID:             "T1",
+							Wave:           1,
+							Title:          "Task one",
+							Status:         plan.StatusTodo,
+							FallbackRunner: "   ",
+						},
+						{
+							ID:             "T2",
+							Wave:           1,
+							Title:          "Task two",
+							Status:         plan.StatusTodo,
+							Runner:         "R1",
+							FallbackRunner: "r2",
+						},
+					},
+				}
+				return repo, Config{Runner: "r1"}, p, reg
+			},
+		},
+		{
+			name: "falls back to default runner when plan has no tasks",
+			buildDeps: func(t *testing.T, repo string) (string, Config, *plan.Plan, *worker.Registry) {
+				t.Helper()
+				runTestGit(t, repo, "checkout", "-b", "feat/pf-empty")
+				binDir := t.TempDir()
+				if err := os.WriteFile(filepath.Join(binDir, "r1bin"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+				reg := worker.NewRegistryWithSpecs(map[string]worker.RunnerSpec{
+					"r1": {Binary: "r1bin"},
+				})
+				return repo, Config{Runner: "r1"}, &plan.Plan{FeatureBranch: "feat/pf-empty"}, reg
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := initTestGitRepo(t)
+			var cfg Config
+			var p *plan.Plan
+			var reg *worker.Registry
+			gotRepo, gotCfg, gotP, gotReg := tc.buildDeps(t, repo)
+			repo, cfg, p, reg = gotRepo, gotCfg, gotP, gotReg
+			err := preflightWithRegistry(repo, cfg, p, reg)
+			if tc.wantErrSub != "" {
+				if err == nil {
+					t.Fatalf("expected error containing %q, got nil", tc.wantErrSub)
+				}
+				if !strings.Contains(err.Error(), tc.wantErrSub) {
+					t.Fatalf("error = %v, want substring %q", err, tc.wantErrSub)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected preflight error: %v", err)
+			}
+			if tc.verify != nil {
+				tc.verify(t, p)
+			}
+		})
 	}
 }
 

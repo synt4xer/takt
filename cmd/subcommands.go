@@ -16,6 +16,26 @@ import (
 	"github.com/synt4xer/takt/internal/vcs"
 )
 
+// subcommandDeps groups filesystem and orchestration hooks for subcommands so
+// tests can inject failures without touching process-global state.
+type subcommandDeps struct {
+	getwd    func() (string, error)
+	readFile func(string) ([]byte, error)
+	loadPlan func(repoRoot, planPath string) (*plan.Plan, error)
+	savePlan func(planPath string, p *plan.Plan) error
+	runCtx   func(context.Context, Config) error
+}
+
+func defaultSubcommandDeps() subcommandDeps {
+	return subcommandDeps{
+		getwd:    os.Getwd,
+		readFile: os.ReadFile,
+		loadPlan: plan.LoadPlanForRepo,
+		savePlan: plan.SavePlan,
+		runCtx:   runCtx,
+	}
+}
+
 func newRetryCmd() *cobra.Command {
 	var planPath string
 	var reset bool
@@ -34,9 +54,16 @@ func newRetryCmd() *cobra.Command {
 }
 
 func runRetry(out io.Writer, planPath string, reset bool, rawTaskID string) error {
+	return runRetryWithDeps(out, planPath, reset, rawTaskID, defaultSubcommandDeps())
+}
+
+func runRetryWithDeps(out io.Writer, planPath string, reset bool, rawTaskID string, deps subcommandDeps) error {
 	taskID := strings.TrimSpace(rawTaskID)
-	repoRoot, _ := os.Getwd()
-	p, err := plan.LoadPlanForRepo(repoRoot, planPath)
+	repoRoot, err := deps.getwd()
+	if err != nil {
+		return fmt.Errorf("getwd: %w", err)
+	}
+	p, err := deps.loadPlan(repoRoot, planPath)
 	if err != nil {
 		return err
 	}
@@ -56,7 +83,7 @@ func runRetry(out io.Writer, planPath string, reset bool, rawTaskID string) erro
 	if !found {
 		return fmt.Errorf("task %q not found in %s", taskID, planPath)
 	}
-	if err := plan.SavePlan(planPath, p); err != nil {
+	if err := deps.savePlan(planPath, p); err != nil {
 		return err
 	}
 	fmt.Fprintf(out, "[RETRY] %s reset to TODO in %s (reset=%v)\n", taskID, planPath, reset)
@@ -79,13 +106,20 @@ func newApproveScopeCmd() *cobra.Command {
 }
 
 func runApproveScope(out io.Writer, planPath, rawTaskID, rawFile string) error {
+	return runApproveScopeWithDeps(out, planPath, rawTaskID, rawFile, defaultSubcommandDeps())
+}
+
+func runApproveScopeWithDeps(out io.Writer, planPath, rawTaskID, rawFile string, deps subcommandDeps) error {
 	taskID := strings.TrimSpace(rawTaskID)
 	newFile := vcs.NormalizeRelPath(rawFile)
 	if newFile == "" {
 		return errors.New("approved file path must not be empty")
 	}
-	repoRoot, _ := os.Getwd()
-	p, err := plan.LoadPlanForRepo(repoRoot, planPath)
+	repoRoot, err := deps.getwd()
+	if err != nil {
+		return fmt.Errorf("getwd: %w", err)
+	}
+	p, err := deps.loadPlan(repoRoot, planPath)
 	if err != nil {
 		return err
 	}
@@ -113,7 +147,7 @@ func runApproveScope(out io.Writer, planPath, rawTaskID, rawFile string) error {
 	if !found {
 		return fmt.Errorf("task %q not found in %s", taskID, planPath)
 	}
-	if err := plan.SavePlan(planPath, p); err != nil {
+	if err := deps.savePlan(planPath, p); err != nil {
 		return err
 	}
 	fmt.Fprintf(out, "[APPROVE-SCOPE] %s: added %q and set status TODO in %s\n", taskID, newFile, planPath)
@@ -136,9 +170,16 @@ func newInspectCmd() *cobra.Command {
 }
 
 func runInspect(out io.Writer, planPath, rawTaskID string) error {
+	return runInspectWithDeps(out, planPath, rawTaskID, defaultSubcommandDeps())
+}
+
+func runInspectWithDeps(out io.Writer, planPath, rawTaskID string, deps subcommandDeps) error {
 	taskID := strings.TrimSpace(rawTaskID)
-	repoRoot, _ := os.Getwd()
-	p, err := plan.LoadPlanForRepo(repoRoot, planPath)
+	repoRoot, err := deps.getwd()
+	if err != nil {
+		return fmt.Errorf("getwd: %w", err)
+	}
+	p, err := deps.loadPlan(repoRoot, planPath)
 	if err != nil {
 		return err
 	}
@@ -158,7 +199,7 @@ func runInspect(out io.Writer, planPath, rawTaskID string) error {
 			fmt.Fprintf(out, "LastError:\n%s\n", t.LastError)
 		}
 		logPath := filepath.Join(filepath.Dir(planPath), "logs", fmt.Sprintf("%s.log", t.ID))
-		if data, readErr := os.ReadFile(logPath); readErr == nil {
+		if data, readErr := deps.readFile(logPath); readErr == nil {
 			fmt.Fprintf(out, "LogTail (%s):\n%s\n", logPath, gate.TrimTailLines(string(data), 15))
 		}
 		return nil
@@ -182,8 +223,15 @@ func newResumeCmd(ctx context.Context) *cobra.Command {
 }
 
 func runResume(ctx context.Context, out io.Writer, cfg Config) error {
-	repoRoot, _ := os.Getwd()
-	p, err := plan.LoadPlanForRepo(repoRoot, cfg.PlanPath)
+	return runResumeWithDeps(ctx, out, cfg, defaultSubcommandDeps())
+}
+
+func runResumeWithDeps(ctx context.Context, out io.Writer, cfg Config, deps subcommandDeps) error {
+	repoRoot, err := deps.getwd()
+	if err != nil {
+		return fmt.Errorf("getwd: %w", err)
+	}
+	p, err := deps.loadPlan(repoRoot, cfg.PlanPath)
 	if err != nil {
 		return err
 	}
@@ -195,12 +243,12 @@ func runResume(ctx context.Context, out io.Writer, cfg Config) error {
 		}
 	}
 	if resetCount > 0 {
-		if err := plan.SavePlan(cfg.PlanPath, p); err != nil {
+		if err := deps.savePlan(cfg.PlanPath, p); err != nil {
 			return err
 		}
 		fmt.Fprintf(out, "[RESUME] reset %d IN_PROGRESS task(s) to TODO in %s\n", resetCount, cfg.PlanPath)
 	}
-	return runCtx(ctx, cfg)
+	return deps.runCtx(ctx, cfg)
 }
 
 func newLintCmd() *cobra.Command {
@@ -221,8 +269,15 @@ func newLintCmd() *cobra.Command {
 }
 
 func runLint(out io.Writer, planPath string, asJSON bool) error {
-	repoRoot, _ := os.Getwd()
-	p, err := plan.LoadPlanForRepo(repoRoot, planPath)
+	return runLintWithDeps(out, planPath, asJSON, defaultSubcommandDeps())
+}
+
+func runLintWithDeps(out io.Writer, planPath string, asJSON bool, deps subcommandDeps) error {
+	repoRoot, err := deps.getwd()
+	if err != nil {
+		return fmt.Errorf("getwd: %w", err)
+	}
+	p, err := deps.loadPlan(repoRoot, planPath)
 	if err != nil {
 		return err
 	}
@@ -281,8 +336,15 @@ func newPlanOptimizeCmd() *cobra.Command {
 }
 
 func runPlanOptimize(out io.Writer, planPath string, writeOut, asJSON bool) error {
-	repoRoot, _ := os.Getwd()
-	p, err := plan.LoadPlanForRepo(repoRoot, planPath)
+	return runPlanOptimizeWithDeps(out, planPath, writeOut, asJSON, defaultSubcommandDeps())
+}
+
+func runPlanOptimizeWithDeps(out io.Writer, planPath string, writeOut, asJSON bool, deps subcommandDeps) error {
+	repoRoot, err := deps.getwd()
+	if err != nil {
+		return fmt.Errorf("getwd: %w", err)
+	}
+	p, err := deps.loadPlan(repoRoot, planPath)
 	if err != nil {
 		return err
 	}
@@ -291,7 +353,7 @@ func runPlanOptimize(out io.Writer, planPath string, writeOut, asJSON bool) erro
 		return err
 	}
 	if writeOut && res.Modified {
-		if err := plan.SavePlan(planPath, optPlan); err != nil {
+		if err := deps.savePlan(planPath, optPlan); err != nil {
 			return err
 		}
 	}

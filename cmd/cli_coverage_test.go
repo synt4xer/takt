@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +12,14 @@ import (
 
 	"github.com/synt4xer/takt/internal/plan"
 )
+
+type failWriter struct {
+	err error
+}
+
+func (w failWriter) Write(_ []byte) (int, error) {
+	return 0, w.err
+}
 
 func TestDoctorHumanOutput_TableDriven(t *testing.T) {
 	tests := []struct {
@@ -268,4 +278,142 @@ func TestResumeAndSubcommandErrors_TableDriven(t *testing.T) {
 			t.Fatalf("expected runners JSON field, got:\n%s", out.String())
 		}
 	})
+}
+
+func TestRunPlanOptimizeTableDriven(t *testing.T) {
+	optimalPlan := func() *plan.Plan {
+		return &plan.Plan{
+			FeatureBranch: "feat/opt-optimal",
+			Tasks: []plan.Task{{
+				ID:            "T1",
+				Wave:          1,
+				Title:         "Task one",
+				Status:        plan.StatusTodo,
+				CommitMessage: "feat: task one",
+				WritableFiles: []string{"a.go"},
+			}},
+		}
+	}
+	modifiedPlan := func() *plan.Plan {
+		p := optimalPlan()
+		p.Tasks[0].Wave = 3
+		return p
+	}
+
+	tests := []struct {
+		name       string
+		plan       *plan.Plan
+		loadErr    error
+		getwdErr   error
+		saveErr    error
+		writeOut   bool
+		asJSON     bool
+		failWriter bool
+		wantErrSub string
+		wantSaved  bool
+		wantOutSub string
+	}{
+		{
+			name:       "getwd error",
+			plan:       optimalPlan(),
+			getwdErr:   errors.New("getwd boom"),
+			wantErrSub: "getwd: getwd boom",
+		},
+		{
+			name:       "load plan error",
+			plan:       optimalPlan(),
+			loadErr:    errors.New("load boom"),
+			wantErrSub: "load boom",
+		},
+		{
+			name:       "optimize validation error",
+			plan:       &plan.Plan{},
+			wantErrSub: "missing required field: feature_branch",
+		},
+		{
+			name:       "save error when writing optimized plan",
+			plan:       modifiedPlan(),
+			writeOut:   true,
+			saveErr:    errors.New("save boom"),
+			wantErrSub: "save boom",
+			wantSaved:  true,
+		},
+		{
+			name:       "write out modified plan prints wrote message",
+			plan:       modifiedPlan(),
+			writeOut:   true,
+			wantSaved:  true,
+			wantOutSub: "Wrote optimized plan to PLAN.json",
+		},
+		{
+			name:       "modified plan without write prints dry run message",
+			plan:       modifiedPlan(),
+			wantOutSub: "Dry-run only; re-run with --write to persist changes.",
+		},
+		{
+			name:       "already optimal plan prints ok",
+			plan:       optimalPlan(),
+			wantOutSub: "plan is already optimal",
+		},
+		{
+			name:       "json output encodes optimization result",
+			plan:       modifiedPlan(),
+			asJSON:     true,
+			wantOutSub: `"modified": true`,
+		},
+		{
+			name:       "json encode error is returned",
+			plan:       optimalPlan(),
+			asJSON:     true,
+			failWriter: true,
+			wantErrSub: "write boom",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var saved int
+			deps := defaultSubcommandDeps()
+			deps.getwd = func() (string, error) {
+				if tc.getwdErr != nil {
+					return "", tc.getwdErr
+				}
+				return t.TempDir(), nil
+			}
+			deps.loadPlan = func(string, string) (*plan.Plan, error) {
+				if tc.loadErr != nil {
+					return nil, tc.loadErr
+				}
+				return tc.plan, nil
+			}
+			deps.savePlan = func(string, *plan.Plan) error {
+				saved++
+				return tc.saveErr
+			}
+
+			var buf bytes.Buffer
+			var out io.Writer = &buf
+			if tc.failWriter {
+				out = failWriter{err: errors.New("write boom")}
+			}
+
+			err := runPlanOptimizeWithDeps(out, "PLAN.json", tc.writeOut, tc.asJSON, deps)
+			if tc.wantErrSub != "" {
+				if err == nil {
+					t.Fatalf("expected error containing %q, got nil", tc.wantErrSub)
+				}
+				if !strings.Contains(err.Error(), tc.wantErrSub) {
+					t.Fatalf("error = %v, want substring %q", err, tc.wantErrSub)
+				}
+			} else if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if (saved > 0) != tc.wantSaved {
+				t.Fatalf("saved=%d, wantSaved=%v", saved, tc.wantSaved)
+			}
+			if tc.wantOutSub != "" && !strings.Contains(buf.String(), tc.wantOutSub) {
+				t.Fatalf("output %q does not contain %q", buf.String(), tc.wantOutSub)
+			}
+		})
+	}
 }
