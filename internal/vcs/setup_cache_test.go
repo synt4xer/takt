@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestCloneOrCopyPath(t *testing.T) {
@@ -135,5 +136,73 @@ func TestCloneOrCopyPath_TableDriven(t *testing.T) {
 				tc.verify(t, dst)
 			}
 		})
+	}
+}
+
+func TestSetupCacheParentAndEvictionKeepsNewest(t *testing.T) {
+	repo := t.TempDir()
+	parent := setupCacheParent(repo)
+	want := filepath.Join(repo, ".takt", "cache", "setup")
+	if parent != want {
+		t.Fatalf("setupCacheParent = %q, want %q", parent, want)
+	}
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	base := time.Now().Add(-time.Hour)
+	names := []string{"oldest", "older", "newer", "newest"}
+	for i, name := range names {
+		dir := filepath.Join(parent, name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		ts := base.Add(time.Duration(i) * time.Minute)
+		if err := os.Chtimes(dir, ts, ts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := evictSetupCacheEntries(parent, 3); err != nil {
+		t.Fatalf("evictSetupCacheEntries: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(parent, "oldest")); !os.IsNotExist(err) {
+		t.Fatalf("expected oldest entry evicted, stat err=%v", err)
+	}
+	for _, name := range names[1:] {
+		if _, err := os.Stat(filepath.Join(parent, name)); err != nil {
+			t.Fatalf("expected %s retained: %v", name, err)
+		}
+	}
+}
+
+func TestRestoreSetupCacheTouchesMtime(t *testing.T) {
+	root := t.TempDir()
+	cacheDir := filepath.Join(root, "cache-entry")
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cacheDir, "dep.txt"), []byte("cached"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(cacheDir, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	wtDir := filepath.Join(root, "wt")
+	if err := os.MkdirAll(wtDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := restoreSetupCache(cacheDir, wtDir)
+	if err != nil || !restored {
+		t.Fatalf("restoreSetupCache = (%v, %v), want (true, nil)", restored, err)
+	}
+	info, err := os.Stat(cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.ModTime().After(oldTime) {
+		t.Fatalf("expected cache hit to touch mtime, got %v (old %v)", info.ModTime(), oldTime)
+	}
+	if data, err := os.ReadFile(filepath.Join(wtDir, "dep.txt")); err != nil || string(data) != "cached" {
+		t.Fatalf("restored dep.txt = %q err=%v", string(data), err)
 	}
 }

@@ -30,10 +30,17 @@ var setupLockfiles = []string{
 	"composer.lock",
 }
 
+const maxSetupCacheEntries = 3
+
 var (
-	setupCacheMapMu sync.Mutex
-	setupCacheLocks = make(map[string]*sync.Mutex)
+	setupCacheMapMu  sync.Mutex
+	setupCacheLocks  = make(map[string]*sync.Mutex)
+	setupCacheDiskMu sync.Mutex
 )
+
+func setupCacheParent(repoRoot string) string {
+	return filepath.Join(repoRoot, ".takt", "cache", "setup")
+}
 
 func lockSetupCacheKey(key string) func() {
 	setupCacheMapMu.Lock()
@@ -80,10 +87,15 @@ func runCachedSetupCmd(ctx context.Context, repoRoot, wtDir string, opts Worktre
 	unlock := lockSetupCacheKey(key)
 	defer unlock()
 
-	cacheDir := filepath.Join(repoRoot, ".agents", "cache", key)
+	cacheParent := setupCacheParent(repoRoot)
+	cacheDir := filepath.Join(cacheParent, key)
+	setupCacheDiskMu.Lock()
 	if restored, err := restoreSetupCache(cacheDir, wtDir); err == nil && restored {
+		_ = evictSetupCacheEntries(cacheParent, maxSetupCacheEntries)
+		setupCacheDiskMu.Unlock()
 		return nil
 	}
+	setupCacheDiskMu.Unlock()
 
 	before := listTopLevelEntries(wtDir)
 	if err := execSetupCmd(ctx, wtDir, opts); err != nil {
@@ -93,7 +105,7 @@ func runCachedSetupCmd(ctx context.Context, repoRoot, wtDir string, opts Worktre
 	after := listTopLevelEntries(wtDir)
 	var created []string
 	for name := range after {
-		if name == ".git" || name == ".agents" || before[name] {
+		if name == ".git" || name == ".agents" || name == ".takt" || before[name] {
 			continue
 		}
 		created = append(created, name)
@@ -102,7 +114,8 @@ func runCachedSetupCmd(ctx context.Context, repoRoot, wtDir string, opts Worktre
 		return nil
 	}
 
-	cacheParent := filepath.Dir(cacheDir)
+	setupCacheDiskMu.Lock()
+	defer setupCacheDiskMu.Unlock()
 	if err := os.MkdirAll(cacheParent, 0o755); err != nil {
 		return nil
 	}
@@ -119,8 +132,14 @@ func runCachedSetupCmd(ctx context.Context, repoRoot, wtDir string, opts Worktre
 		}
 	}
 	if err := os.Rename(tmpDir, cacheDir); err != nil {
-		_ = os.RemoveAll(tmpDir)
+		_ = os.RemoveAll(cacheDir)
+		if retryErr := os.Rename(tmpDir, cacheDir); retryErr != nil {
+			_ = os.RemoveAll(tmpDir)
+			return nil
+		}
 	}
+	touchSetupCacheEntry(cacheDir)
+	_ = evictSetupCacheEntries(cacheParent, maxSetupCacheEntries)
 	return nil
 }
 
@@ -165,10 +184,91 @@ func restoreSetupCache(cacheDir, wtDir string) (bool, error) {
 			return false, err
 		}
 	}
+	touchSetupCacheEntry(cacheDir)
 	return true, nil
 }
 
+func touchSetupCacheEntry(dir string) {
+	now := time.Now()
+	_ = os.Chtimes(dir, now, now)
+}
+
+// evictSetupCacheEntries keeps the keep most recently modified cache directories.
+func evictSetupCacheEntries(cacheParent string, keep int) error {
+	if keep < 0 {
+		keep = 0
+	}
+	entries, err := os.ReadDir(cacheParent)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	type cacheEntry struct {
+		name    string
+		modTime time.Time
+	}
+	var dirs []cacheEntry
+	for _, e := range entries {
+		if !e.IsDir() || strings.Contains(e.Name(), ".tmp-") {
+			continue
+		}
+		info, infoErr := e.Info()
+		if infoErr != nil {
+			continue
+		}
+		dirs = append(dirs, cacheEntry{name: e.Name(), modTime: info.ModTime()})
+	}
+	if len(dirs) <= keep {
+		return nil
+	}
+	for i := 1; i < len(dirs); i++ {
+		for j := i; j > 0 && dirs[j].modTime.Before(dirs[j-1].modTime); j-- {
+			dirs[j], dirs[j-1] = dirs[j-1], dirs[j]
+		}
+	}
+	var firstErr error
+	for _, old := range dirs[:len(dirs)-keep] {
+		if rmErr := os.RemoveAll(filepath.Join(cacheParent, old.name)); rmErr != nil && firstErr == nil {
+			firstErr = rmErr
+		}
+	}
+	return firstErr
+}
+
 func cloneOrCopyPath(src, dst string) error {
+	info, err := os.Lstat(src)
+	if err != nil {
+		return err
+	}
+	if dstInfo, statErr := os.Lstat(dst); statErr == nil {
+		if info.IsDir() {
+			if !dstInfo.IsDir() {
+				if rmErr := os.Remove(dst); rmErr != nil {
+					return rmErr
+				}
+			} else {
+				entries, readErr := os.ReadDir(src)
+				if readErr != nil {
+					return readErr
+				}
+				for _, e := range entries {
+					if err := cloneOrCopyPath(filepath.Join(src, e.Name()), filepath.Join(dst, e.Name())); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+		} else {
+			return nil
+		}
+	} else if !os.IsNotExist(statErr) {
+		return statErr
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), defaultGitTimeout)
 	defer cancel()
 	switch runtime.GOOS {
@@ -180,10 +280,6 @@ func cloneOrCopyPath(src, dst string) error {
 		if err := exec.CommandContext(ctx, "cp", "-a", "--reflink=auto", src, dst).Run(); err == nil {
 			return nil
 		}
-	}
-	info, err := os.Stat(src)
-	if err != nil {
-		return err
 	}
 	return CopyPathRecursive(src, dst, info)
 }

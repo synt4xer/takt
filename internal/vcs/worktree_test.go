@@ -340,3 +340,25 @@ func TestCopyPathRecursiveDepth_TableDriven(t *testing.T) {
 		})
 	}
 }
+
+func TestCopyWorktreeAssetsRejectsSymlinkEscape(t *testing.T) {
+	repo := t.TempDir()
+	wt := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(outside, []byte("secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	assets := filepath.Join(repo, "assets")
+	if err := os.MkdirAll(assets, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(assets, "escape.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := CopyWorktreeAssets(repo, wt, []string{"assets"}); err == nil || !strings.Contains(err.Error(), "escapes repository boundary") {
+		t.Fatalf("expected symlink escape error, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(wt, "assets", "escape.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected escaping asset not copied, stat err=%v", err)
+	}
+}
