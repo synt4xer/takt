@@ -38,6 +38,45 @@ func initTestGitRepo(t *testing.T) string {
 	return repo
 }
 
+func initVCSTestRepo(t *testing.T) string {
+	t.Helper()
+	repo := t.TempDir()
+	for _, args := range [][]string{
+		{"git", "-C", repo, "init"},
+		{"git", "-C", repo, "config", "user.email", "test@example.com"},
+		{"git", "-C", repo, "config", "user.name", "Test User"},
+	} {
+		if out, err := exec.Command(args[0], args[1:]...).CombinedOutput(); err != nil {
+			t.Fatalf("%v failed: %v (%s)", args, err, string(out))
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repo, "base.txt"), []byte("base\n"), 0o644); err != nil {
+		t.Fatalf("write base.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".gitignore"), []byte(".agents/\n.worktrees/\ndist/\n"), 0o644); err != nil {
+		t.Fatalf("write .gitignore: %v", err)
+	}
+	for _, args := range [][]string{
+		{"git", "-C", repo, "add", "base.txt", ".gitignore"},
+		{"git", "-C", repo, "commit", "-m", "init"},
+	} {
+		if out, err := exec.Command(args[0], args[1:]...).CombinedOutput(); err != nil {
+			t.Fatalf("%v failed: %v (%s)", args, err, string(out))
+		}
+	}
+	return repo
+}
+
+func TestCurrentHead(t *testing.T) {
+	repo := initVCSTestRepo(t)
+	if head := CurrentHead(repo); head == "" {
+		t.Fatal("expected non-empty CurrentHead for initialized git repo")
+	}
+	if head := CurrentHead(t.TempDir()); head != "" {
+		t.Fatalf("expected empty CurrentHead for non-git dir, got %q", head)
+	}
+}
+
 func TestMatchesAllowlist(t *testing.T) {
 	allow := []string{"internal/auth/token.go", "web/components/"}
 	cases := []struct {
