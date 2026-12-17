@@ -460,3 +460,231 @@ func TestRunPlanOptimizeTableDriven(t *testing.T) {
 		})
 	}
 }
+
+func TestInspectArchivedLogFallbackAndLines(t *testing.T) {
+	repo := initDoctorTestRepo(t, ".worktrees/\n")
+	agentsDir := filepath.Join(repo, ".agents")
+	planPath := filepath.Join(agentsDir, "PLAN.json")
+	p := &plan.Plan{
+		FeatureBranch: "feat/inspect",
+		Model:         plan.DefaultModel,
+		Tasks: []plan.Task{{
+			ID:                 "T1",
+			Wave:               1,
+			Title:              "Done task",
+			Status:             plan.StatusDone,
+			CommitMessage:      "feat: done task",
+			WritableFiles:      []string{"a.go"},
+			Requirements:       []string{"req"},
+			AcceptanceCriteria: []string{"ac"},
+			TargetedChecks:     []string{"go test ./..."},
+		}},
+	}
+	if err := plan.SavePlan(planPath, p); err != nil {
+		t.Fatal(err)
+	}
+
+	oldLog := filepath.Join(agentsDir, "runs", "20260101T000000Z", "logs", "T1.log")
+	if err := os.MkdirAll(filepath.Dir(oldLog), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(oldLog, []byte("stale-archive-marker\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	latestDir := filepath.Join(agentsDir, "runs", "20260102T000000Z", "logs")
+	if err := os.MkdirAll(latestDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var content strings.Builder
+	for i := 1; i <= 25; i++ {
+		content.WriteString("line-")
+		content.WriteString(string(rune('0' + i/10)))
+		content.WriteString(string(rune('0' + i%10)))
+		content.WriteString("\n")
+	}
+	latestLog := filepath.Join(latestDir, "T1.log")
+	if err := os.WriteFile(latestLog, []byte(content.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	deps := defaultSubcommandDeps()
+	deps.getwd = func() (string, error) { return repo, nil }
+
+	t.Run("default lines uses latest archived log", func(t *testing.T) {
+		var out bytes.Buffer
+		if err := runInspectWithDeps(&out, planPath, "T1", deps); err != nil {
+			t.Fatalf("inspect failed: %v", err)
+		}
+		got := out.String()
+		if !strings.Contains(got, "LogTail ("+latestLog+")") {
+			t.Fatalf("expected latest archived log path %q, got:\n%s", latestLog, got)
+		}
+		if strings.Contains(got, "stale-archive-marker") {
+			t.Fatalf("expected latest archive only, got stale marker:\n%s", got)
+		}
+		if !strings.Contains(got, "line-06") || !strings.Contains(got, "line-25") {
+			t.Fatalf("expected lines 06..25 in default 20-line tail, got:\n%s", got)
+		}
+		if strings.Contains(got, "line-05") {
+			t.Fatalf("expected line-05 trimmed by default 20-line tail, got:\n%s", got)
+		}
+	})
+
+	t.Run("lines option limits tail", func(t *testing.T) {
+		var out bytes.Buffer
+		if err := runInspectWithOptions(&out, planPath, "T1", inspectOptions{lines: 3}, deps); err != nil {
+			t.Fatalf("inspect failed: %v", err)
+		}
+		got := out.String()
+		if !strings.Contains(got, "line-23") || !strings.Contains(got, "line-25") {
+			t.Fatalf("expected lines 23..25, got:\n%s", got)
+		}
+		if strings.Contains(got, "line-22") {
+			t.Fatalf("expected line-22 excluded by --lines 3, got:\n%s", got)
+		}
+	})
+
+	t.Run("cli lines flag", func(t *testing.T) {
+		origWD, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chdir(repo); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+		var out bytes.Buffer
+		cmd := newInspectCmd()
+		cmd.SetOut(&out)
+		cmd.SetArgs([]string{"T1", "--plan", planPath, "--lines", "2"})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("inspect CLI failed: %v", err)
+		}
+		got := out.String()
+		if !strings.Contains(got, "line-24") || !strings.Contains(got, "line-25") {
+			t.Fatalf("expected lines 24..25, got:\n%s", got)
+		}
+		if strings.Contains(got, "line-23") {
+			t.Fatalf("expected line-23 excluded by --lines 2, got:\n%s", got)
+		}
+	})
+}
+
+func TestInspectDiffForCommitAndWorktree(t *testing.T) {
+	repo := initDoctorTestRepo(t, ".worktrees/\n")
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("commit-diff-marker\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := vcs.GitRun(repo, "add", "README.md"); err != nil {
+		t.Fatal(err)
+	}
+	if err := vcs.GitRun(repo, "commit", "-m", "feat: add marker"); err != nil {
+		t.Fatal(err)
+	}
+	head, err := vcs.GitOutput(repo, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	commitHash := strings.TrimSpace(head)
+
+	planPath := filepath.Join(repo, ".agents", "PLAN.json")
+	p := &plan.Plan{
+		FeatureBranch: "feat/inspect-diff",
+		Model:         plan.DefaultModel,
+		Tasks: []plan.Task{
+			{
+				ID:                 "T1",
+				Wave:               1,
+				Title:              "Done task",
+				Status:             plan.StatusDone,
+				CommitHash:         commitHash,
+				CommitMessage:      "feat: done",
+				WritableFiles:      []string{"a.go"},
+				Requirements:       []string{"req"},
+				AcceptanceCriteria: []string{"ac"},
+				TargetedChecks:     []string{"go test ./..."},
+			},
+			{
+				ID:                 "T2",
+				Wave:               1,
+				Title:              "Active task",
+				Status:             plan.StatusInProgress,
+				CommitMessage:      "feat: active",
+				WritableFiles:      []string{"b.go"},
+				Requirements:       []string{"req"},
+				AcceptanceCriteria: []string{"ac"},
+				TargetedChecks:     []string{"go test ./..."},
+			},
+		},
+	}
+	if err := plan.SavePlan(planPath, p); err != nil {
+		t.Fatal(err)
+	}
+
+	worktree := filepath.Join(repo, ".worktrees", "T2")
+	if err := os.MkdirAll(filepath.Join(repo, ".worktrees"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := vcs.GitRun(repo, "worktree", "add", "-b", "wt/T2", worktree, "HEAD"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(worktree, "README.md"), []byte("worktree-diff-marker\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	deps := defaultSubcommandDeps()
+	deps.getwd = func() (string, error) { return repo, nil }
+
+	t.Run("commit hash uses git show", func(t *testing.T) {
+		var out bytes.Buffer
+		if err := runInspectWithOptions(&out, planPath, "T1", inspectOptions{lines: 5, showDiff: true}, deps); err != nil {
+			t.Fatalf("inspect diff failed: %v", err)
+		}
+		got := out.String()
+		if !strings.Contains(got, "Diff (commit "+commitHash+")") {
+			t.Fatalf("expected commit diff header, got:\n%s", got)
+		}
+		if !strings.Contains(got, "commit-diff-marker") {
+			t.Fatalf("expected git show output with marker, got:\n%s", got)
+		}
+	})
+
+	t.Run("active worktree uses git diff", func(t *testing.T) {
+		var out bytes.Buffer
+		if err := runInspectWithOptions(&out, planPath, "T2", inspectOptions{lines: 5, showDiff: true}, deps); err != nil {
+			t.Fatalf("inspect diff failed: %v", err)
+		}
+		got := out.String()
+		if !strings.Contains(got, "Diff (worktree "+worktree+")") {
+			t.Fatalf("expected worktree diff header, got:\n%s", got)
+		}
+		if !strings.Contains(got, "worktree-diff-marker") {
+			t.Fatalf("expected worktree diff output with marker, got:\n%s", got)
+		}
+	})
+
+	t.Run("cli diff flag", func(t *testing.T) {
+		origWD, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chdir(repo); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+		var out bytes.Buffer
+		cmd := newInspectCmd()
+		cmd.SetOut(&out)
+		cmd.SetArgs([]string{"T1", "--plan", planPath, "--diff", "--lines", "1"})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("inspect --diff CLI failed: %v", err)
+		}
+		got := out.String()
+		if !strings.Contains(got, "commit-diff-marker") {
+			t.Fatalf("expected cli diff output with marker, got:\n%s", got)
+		}
+	})
+}
