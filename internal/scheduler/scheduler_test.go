@@ -9,11 +9,24 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/synt4xer/takt/internal/plan"
+	"github.com/synt4xer/takt/internal/telemetry"
 	"github.com/synt4xer/takt/internal/ui"
 	"github.com/synt4xer/takt/internal/worker"
 )
+
+// TestMain defaults context packing off for this package's tests unless the
+// caller sets TAKT_CONTEXT_PACK_MODE explicitly: packed/writable preloads
+// re-read files from disk on every attempt, which breaks the stable-baseline
+// prompt contract asserted by TestExecuteTaskWithRetriesStableBaselineAndSingleError.
+func TestMain(m *testing.M) {
+	if _, ok := os.LookupEnv("TAKT_CONTEXT_PACK_MODE"); !ok {
+		os.Setenv("TAKT_CONTEXT_PACK_MODE", "off")
+	}
+	os.Exit(m.Run())
+}
 
 func TestSelectReadyDAGTasks(t *testing.T) {
 	tasks := []plan.Task{
@@ -436,5 +449,165 @@ func TestSelectReadyDAGTasksWithScoresLPTTieBreak(t *testing.T) {
 	readyLPT := SelectReadyDAGTasksWithLPT(tasks, map[string]bool{}, 1, pkgP75, canRunTogether)
 	if len(readyLPT) != 1 || tasks[readyLPT[0]].ID != "T-SLOW" {
 		t.Fatalf("expected SelectReadyDAGTasksWithLPT to pick T-SLOW first, got %v", readyLPT)
+	}
+}
+
+func TestControlPollerOffsetAndIncompleteLine(t *testing.T) {
+	repo := t.TempDir()
+	if err := AppendControlCommand(repo, ControlCommand{Action: "pause"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := AppendControlCommand(repo, ControlCommand{Action: "approve-scope", TaskID: "T1", File: "./b.go"}); err != nil {
+		t.Fatal(err)
+	}
+	poller := newControlPoller(repo)
+	cmds, err := poller.Poll()
+	if err != nil || len(cmds) != 2 {
+		t.Fatalf("poll=%v %+v", err, cmds)
+	}
+	// incomplete line not consumed
+	f, _ := os.OpenFile(ControlFilePath(repo), os.O_APPEND|os.O_WRONLY, 0644)
+	_, _ = f.WriteString(`{"action":"resume"`)
+	_ = f.Close()
+	cmds, _ = poller.Poll()
+	if len(cmds) != 0 {
+		t.Fatalf("incomplete consumed: %+v", cmds)
+	}
+	f, _ = os.OpenFile(ControlFilePath(repo), os.O_APPEND|os.O_WRONLY, 0644)
+	_, _ = f.WriteString("}\n")
+	_ = f.Close()
+	cmds, _ = poller.Poll()
+	if len(cmds) != 1 || cmds[0].Action != "resume" {
+		t.Fatalf("resume poll=%+v", cmds)
+	}
+	cmds, _ = poller.Poll()
+	if len(cmds) != 0 {
+		t.Fatalf("duplicate poll: %+v", cmds)
+	}
+}
+
+func TestApplyControlCommandsApproveAndRetry(t *testing.T) {
+	p := &plan.Plan{Tasks: []plan.Task{
+		{ID: "T1", Status: plan.StatusBlocked, WritableFiles: []string{"a.go"}},
+		{ID: "T2", Status: plan.StatusBlocked, WritableFiles: []string{"c.go"}},
+	}}
+	state := &controlState{}
+	applyControlCommands(p, []ControlCommand{
+		{Action: "approve-scope", TaskID: "T1", File: "./b.go"},
+		{Action: "retry", TaskID: "T2"},
+		{Action: "pause"},
+	}, map[int]bool{}, state)
+	if p.Tasks[0].Status != plan.StatusTodo || len(p.Tasks[0].WritableFiles) != 2 || p.Tasks[0].WritableFiles[1] != "b.go" {
+		t.Fatalf("approve: %+v", p.Tasks[0])
+	}
+	if p.Tasks[1].Status != plan.StatusTodo {
+		t.Fatalf("retry: %+v", p.Tasks[1])
+	}
+	if !state.isPaused() {
+		t.Fatal("expected paused")
+	}
+	applyControlCommands(p, []ControlCommand{{Action: "resume"}}, map[int]bool{}, state)
+	if state.isPaused() {
+		t.Fatal("expected resumed")
+	}
+}
+
+func TestRunDAGControlPauseResumeAndApproveScopeLive(t *testing.T) {
+	t.Setenv("TAKT_NO_CHECK_CACHE", "1")
+	repo := initSchedulerTestGitRepo(t)
+	planPath := filepath.Join(repo, "PLAN.json")
+	p := &plan.Plan{Runner: "stub", Tasks: []plan.Task{
+		{ID: "T1", Title: "Task 1", Wave: 1, Status: plan.StatusTodo, CommitMessage: "feat: task 1", WritableFiles: []string{"f1.txt"}, TargetedChecks: []string{"true"}},
+		{ID: "T2", Title: "Task 2", Wave: 1, DependsOn: []string{"T1"}, Status: plan.StatusBlocked, CommitMessage: "feat: task 2", WritableFiles: []string{"f2.txt"}, TargetedChecks: []string{"true"}},
+	}}
+	if err := plan.SavePlan(planPath, p); err != nil {
+		t.Fatal(err)
+	}
+	reg := worker.NewRegistry()
+	started := make(chan string, 4)
+	reg.Register(&stubWorkerAdapter{name: "stub", fn: func(ctx context.Context, req worker.RunRequest) (worker.RunResult, error) {
+		started <- req.TaskID
+		target := "f1.txt"
+		if req.TaskID == "T2" {
+			target = "f2.txt"
+		}
+		if err := os.WriteFile(filepath.Join(req.WorkDir, target), []byte("x\n"), 0644); err != nil {
+			return worker.RunResult{}, err
+		}
+		return worker.RunResult{Usage: worker.UsageMetrics{Input: 10}}, nil
+	}})
+	cfg := RunConfig{PlanPath: planPath, ReviewPath: filepath.Join(repo, ".agents", "REVIEW.md"), Concurrency: 1, Runner: "stub", Timeout: 10 * time.Second}
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- RunDAG(context.Background(), repo, cfg, p, "", map[string]telemetry.TaskExecStats{}, nil, "run-control", reg)
+	}()
+	// wait T1 started then pause + approve T2 live
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("T1 not started")
+	}
+	if err := AppendControlCommand(repo, ControlCommand{Action: "pause"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := AppendControlCommand(repo, ControlCommand{Action: "approve-scope", TaskID: "T2", File: "f2extra.txt"}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if err := AppendControlCommand(repo, ControlCommand{Action: "resume"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("RunDAG: %v", err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("RunDAG timed out")
+	}
+	if p.Tasks[1].Status != plan.StatusDone {
+		t.Fatalf("T2 status=%s", p.Tasks[1].Status)
+	}
+	found := false
+	for _, f := range p.Tasks[1].WritableFiles {
+		if f == "f2extra.txt" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("approve-scope file missing: %v", p.Tasks[1].WritableFiles)
+	}
+}
+
+func TestRunDAGMaxTokensCircuitBreaker(t *testing.T) {
+	t.Setenv("TAKT_NO_CHECK_CACHE", "1")
+	repo := initSchedulerTestGitRepo(t)
+	planPath := filepath.Join(repo, "PLAN.json")
+	p := &plan.Plan{Runner: "stub", Tasks: []plan.Task{
+		{ID: "T1", Title: "Task 1", Wave: 1, Status: plan.StatusTodo, CommitMessage: "feat: task 1", WritableFiles: []string{"f1.txt"}, TargetedChecks: []string{"true"}},
+		{ID: "T2", Title: "Task 2", Wave: 1, DependsOn: []string{"T1"}, Status: plan.StatusTodo, CommitMessage: "feat: task 2", WritableFiles: []string{"f2.txt"}, TargetedChecks: []string{"true"}},
+	}}
+	if err := plan.SavePlan(planPath, p); err != nil {
+		t.Fatal(err)
+	}
+	reg := worker.NewRegistry()
+	reg.Register(&stubWorkerAdapter{name: "stub", fn: func(ctx context.Context, req worker.RunRequest) (worker.RunResult, error) {
+		target := "f1.txt"
+		if req.TaskID == "T2" {
+			target = "f2.txt"
+		}
+		if err := os.WriteFile(filepath.Join(req.WorkDir, target), []byte("x\n"), 0644); err != nil {
+			return worker.RunResult{}, err
+		}
+		return worker.RunResult{Usage: worker.UsageMetrics{Input: 100, Output: 50}}, nil
+	}})
+	cfg := RunConfig{PlanPath: planPath, ReviewPath: filepath.Join(repo, ".agents", "REVIEW.md"), Concurrency: 1, Runner: "stub", Timeout: 10 * time.Second}
+	ctx := WithMaxTokens(context.Background(), 100)
+	err := RunDAG(ctx, repo, cfg, p, "", map[string]telemetry.TaskExecStats{}, nil, "run-maxtokens", reg)
+	if err == nil || !strings.Contains(err.Error(), "max tokens") {
+		t.Fatalf("expected max-tokens error, got %v", err)
+	}
+	if p.Tasks[1].Status != plan.StatusTodo {
+		t.Fatalf("T2 should not launch, status=%s", p.Tasks[1].Status)
 	}
 }
