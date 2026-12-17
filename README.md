@@ -10,20 +10,20 @@
 
 </div>
 
-`takt` is a runner-agnostic Go CLI orchestrator that executes multi-task coding plans from `.agents/PLAN.json` across any supported CLI coding agent. Each task runs in an isolated `git worktree`, passes deterministic verification gates, and merges onto your feature branch.
+**One orchestrator. Any coding agent. Verified before merge.**
+
+`takt` is a *runner-agnostic orchestrator*. Executes multi-task plans from `.agents/PLAN.json` using the CLI coding agents you already have installed. Every task runs in an isolated `git worktree`, passes deterministic checks, and merges onto your feature branch.
 
 ## Why takt
 
-Most agent orchestrators lock you into one CLI vendor, let parallel workers collide in the same working tree, or treat an agent's exit code as proof of correctness. `takt` separates scheduling, isolation, execution, and verification into deterministic stages:
-
-| Capability | Typical orchestrator | `takt` |
-| --- | --- | --- |
-| Agent lock-in | Tied to one CLI or SDK | 9 built-in adapters plus custom `runners.json` (`output_parser` dot-paths), per-task `runner` overrides, `fallback_runner`, and `escalation_chain` |
-| Parallel isolation | Shared working directory or ad-hoc branches | Lazy `.worktrees/<id>` sandboxes on `wt/<id>`, critical-path DAG scheduling, and disjoint `writable_files` enforcement |
-| Verification | Trusts agent self-report or runs one final test | `writable_files` allowlist, `gofmt`, Go semantic diff checks, `targeted_checks` with SHA-256 check cache, and cross-runner `auditor_runner` diff audits |
-| Failure recovery | Restarts from scratch or loses state | Resumable state machine (`GATE_PASSED` / `INTEGRATE_FAILED` retry without re-running the worker), tool-loop and `NEED_FILE` early aborts, and `retry` / `approve-scope` / `resume` |
-| Runtime safety | Inherits full host environment | Strips host secrets (`DATABASE_URL`, `AWS_*`, `*_SECRET`, `GITHUB_TOKEN`), plus optional `--sandbox` (`sandbox-exec` on macOS, `bwrap` on Linux) |
-| Observability | Opaque stdout logs | Atomic `.agents/status.json`, `--watch` TUI, `--events json` NDJSON stream, `.agents/last-run.json`, and `takt inspect` |
+| Without `takt` | With `takt` |
+| --- | --- |
+| Tied to a single agent CLI | Works with 9 built-in runners plus custom `runners.json`, per-task overrides, and automatic fallbacks |
+| Parallel workers collide in one repo | Isolated `.worktrees/<id>` sandboxes with DAG scheduling and `writable_files` lock checks |
+| Merge relies on agent self-reports | Deterministic gates: `writable_files` allowlists, auto-detected formatters & test-diff checks (Go, TS/JS, Python, Rust, etc.), cached `targeted_checks`, and `auditor_runner` |
+| Crash means starting over | Resumable runs (`retry`, `approve-scope`, `resume`) plus automatic `429` backoff and escalation |
+| Full host env exposed to agents | Strips common host secrets and supports `--sandbox` (`sandbox-exec` / `bwrap`) |
+| Unreadable mixed stdout logs | Live `--watch` TUI, `takt inspect`, and structured JSON status/event outputs |
 
 ## Supported runners
 
@@ -31,7 +31,7 @@ Most agent orchestrators lock you into one CLI vendor, let parallel workers coll
 
 | Runner | CLI binary | Notes |
 | --- | --- | --- |
-| `pi` | `pi` | Default runner |
+| `pi` | `pi` | Pi CLI (first in auto-detection order) |
 | `opencode` | `opencode` | OpenCode CLI |
 | `commandcode` | `cmd` | CommandCode CLI |
 | `kiro` | `kiro-cli` | Kiro CLI |
@@ -41,14 +41,14 @@ Most agent orchestrators lock you into one CLI vendor, let parallel workers coll
 | `claude` | `claude` | Claude Code CLI |
 | `codex` | `codex` | OpenAI Codex CLI |
 
-You can also define custom runners with `output_parser` dot-path extraction for `json_lines` in `.agents/orchestrator.json` or `~/.config/takt/runners.json` (overridable with `$TAKT_RUNNERS_CONFIG`).
+When `--runner` and `runner` are omitted, `takt` picks the first installed built-in binary in this order: `pi`, `opencode`, `claude`, `codex`, `cursor`, `copilot`, `kiro`, `kilo`, `commandcode`. You can also define custom runners with `output_parser` dot-path extraction for `json_lines` in `.agents/orchestrator.json` or `~/.config/takt/runners.json` (overridable with `$TAKT_RUNNERS_CONFIG`).
 
 ## How it works
 
 - Schedules ready DAG or wave tasks by critical-path depth and downstream fan-out up to `--concurrency`, skipping tasks whose `writable_files` overlap active workers.
 - Escalates `thinking` (`low` to `medium` to `high`), switches models or runners on retry while keeping prompt prefixes cache-friendly, and backs off automatically on HTTP `429` or quota errors.
 - Verifies every diff before merge: blocks `.agents/` edits and out-of-scope files, rejects unreferenced Go functions or missing `*_test.go` updates, and skips redundant `wave_checks` when changes are already covered.
-- Validates and optimizes plans ahead of execution with `takt doctor`, `takt lint`, `takt plan-optimize`, and `--dry-run` (using `.agents/history.jsonl` to flag risky scopes and timeouts).
+- Validates and optimizes plans ahead of execution with `takt doctor`, `takt check`, `takt lint`, `takt plan-optimize`, and `--dry-run` (using `.agents/history.jsonl` to flag risky scopes and timeouts).
 
 ## Quick start
 
@@ -67,14 +67,22 @@ make build    # builds ./takt
 make install  # installs into $(go env GOPATH)/bin
 ```
 
-Check available runners and run a plan:
+Initialize `.agents/orchestrator.json`, check available runners, and run a plan:
 
 ```bash
+takt init
 takt doctor --all-runners
-takt lint
-takt --dry-run
+takt check
 takt --runner opencode --concurrency 3
 takt --watch
+```
+
+Inspect progress, task logs, or clean up worktrees:
+
+```bash
+takt status
+takt inspect <task-id> --diff
+takt clean
 ```
 
 ## Documentation
@@ -85,4 +93,4 @@ takt --watch
 
 ## License
 
-MIT License — see [`LICENSE`](./LICENSE) for details.
+MIT License. See [`LICENSE`](./LICENSE) for details.
