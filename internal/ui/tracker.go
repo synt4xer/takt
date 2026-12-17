@@ -6,7 +6,11 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/synt4xer/takt/internal/worker"
 )
+
+const statusFlushDebounce = 150 * time.Millisecond
 
 // StatusTracker maintains an atomic JSON snapshot of live task progress.
 type StatusTracker struct {
@@ -18,6 +22,10 @@ type StatusTracker struct {
 	tasks         map[string]TaskLiveStatus
 	maxAttempts   int
 	emitter       *EventEmitter
+	flushTimer    *time.Timer
+	flushGen      uint64
+	dirty         bool
+	closed        bool
 }
 
 // TaskInit describes a task's initial status for StatusTracker.
@@ -44,6 +52,9 @@ func NewStatusTrackerWithEvents(statusPath, featureBranch string, tasks []TaskIn
 		maxAttempts = 3
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
+	if statusPath != "" {
+		_ = os.MkdirAll(filepath.Dir(statusPath), 0o755)
+	}
 	st := &StatusTracker{
 		path:          statusPath,
 		featureBranch: featureBranch,
@@ -85,6 +96,7 @@ func (st *StatusTracker) MarkStarted(id string, wave int) {
 	}
 	cur.UpdatedAt = now
 	st.tasks[id] = cur
+	st.flushNowLocked(now)
 	emitter := st.emitter
 	st.mu.Unlock()
 
@@ -119,7 +131,7 @@ func (st *StatusTracker) MarkRunning(id string, attempt int, thinking string) {
 	}
 	cur.UpdatedAt = now
 	st.tasks[id] = cur
-	st.flushLocked(now)
+	st.flushNowLocked(now)
 	emitter := st.emitter
 	st.mu.Unlock()
 
@@ -150,7 +162,7 @@ func (st *StatusTracker) UpdatePhase(id, phase string) {
 	cur.Phase = phase
 	cur.UpdatedAt = now
 	st.tasks[id] = cur
-	st.flushLocked(now)
+	st.scheduleFlushLocked(now)
 	emitter := st.emitter
 	st.mu.Unlock()
 
@@ -182,7 +194,7 @@ func (st *StatusTracker) RecordPhaseDuration(id, phase string, seconds float64) 
 	cur.PhaseElapsed[phase] += seconds
 	cur.UpdatedAt = now
 	st.tasks[id] = cur
-	st.flushLocked(now)
+	st.scheduleFlushLocked(now)
 	st.mu.Unlock()
 }
 
@@ -199,7 +211,7 @@ func (st *StatusTracker) UpdateMilestone(id, milestone string) {
 	cur.LastMilestone = milestone
 	cur.UpdatedAt = now
 	st.tasks[id] = cur
-	st.flushLocked(now)
+	st.scheduleFlushLocked(now)
 	emitter := st.emitter
 	st.mu.Unlock()
 
@@ -226,7 +238,7 @@ func (st *StatusTracker) MarkFinished(id, status string) {
 	cur.Status = status
 	cur.UpdatedAt = now
 	st.tasks[id] = cur
-	st.flushLocked(now)
+	st.flushNowLocked(now)
 	emitter := st.emitter
 	st.mu.Unlock()
 
@@ -242,11 +254,104 @@ func (st *StatusTracker) MarkFinished(id, status string) {
 	}
 }
 
-func (st *StatusTracker) flushLocked(now string) {
-	if st.path == "" {
+// UpdateUsage records the latest usage metrics for task id.
+func (st *StatusTracker) UpdateUsage(id string, usage *worker.UsageMetrics) {
+	if st == nil {
 		return
 	}
-	if err := os.MkdirAll(filepath.Dir(st.path), 0o755); err != nil {
+	st.mu.Lock()
+	now := time.Now().UTC().Format(time.RFC3339)
+	cur := st.tasks[id]
+	cur.ID = id
+	if usage == nil {
+		cur.Usage = nil
+	} else {
+		copied := *usage
+		cur.Usage = &copied
+	}
+	cur.UpdatedAt = now
+	st.tasks[id] = cur
+	st.scheduleFlushLocked(now)
+	st.mu.Unlock()
+}
+
+// Flush writes any pending debounced snapshot to disk immediately.
+func (st *StatusTracker) Flush() {
+	if st == nil {
+		return
+	}
+	st.mu.Lock()
+	st.flushGen++
+	if st.flushTimer != nil {
+		st.flushTimer.Stop()
+		st.flushTimer = nil
+	}
+	st.dirty = false
+	st.flushLocked(time.Now().UTC().Format(time.RFC3339))
+	st.mu.Unlock()
+}
+
+// Close cancels pending debounce timers and flushes any remaining updates.
+func (st *StatusTracker) Close() {
+	if st == nil {
+		return
+	}
+	st.mu.Lock()
+	if st.closed {
+		st.mu.Unlock()
+		return
+	}
+	st.closed = true
+	st.flushGen++
+	if st.flushTimer != nil {
+		st.flushTimer.Stop()
+		st.flushTimer = nil
+	}
+	if st.dirty {
+		st.dirty = false
+		st.flushLocked(time.Now().UTC().Format(time.RFC3339))
+	}
+	st.mu.Unlock()
+}
+
+func (st *StatusTracker) scheduleFlushLocked(now string) {
+	if st.path == "" || st.closed {
+		return
+	}
+	st.dirty = true
+	if st.flushTimer != nil {
+		return
+	}
+	st.flushGen++
+	gen := st.flushGen
+	st.flushTimer = time.AfterFunc(statusFlushDebounce, func() {
+		st.onFlushTimer(gen)
+	})
+}
+
+func (st *StatusTracker) onFlushTimer(gen uint64) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.closed || gen != st.flushGen || !st.dirty {
+		return
+	}
+	st.flushTimer = nil
+	st.dirty = false
+	st.flushLocked(time.Now().UTC().Format(time.RFC3339))
+}
+
+func (st *StatusTracker) flushNowLocked(now string) {
+	st.flushGen++
+	if st.flushTimer != nil {
+		st.flushTimer.Stop()
+		st.flushTimer = nil
+	}
+	st.dirty = false
+	st.flushLocked(now)
+}
+
+func (st *StatusTracker) flushLocked(now string) {
+	if st.path == "" {
 		return
 	}
 	snapshot := LiveStatus{

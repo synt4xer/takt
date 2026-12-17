@@ -1,11 +1,11 @@
 package ui
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -122,13 +122,22 @@ func FormatLiveStatusTable(live LiveStatus) string {
 		if phase == "" {
 			phase = "-"
 		}
-		elapsed := formatTaskElapsed(t.StartedAt, t.UpdatedAt)
+		elapsed := formatLiveTaskElapsed(t)
 		fmt.Fprintf(tw, "%s\t%d\t%s\t%s\t%d\t%s\t%s\t%s\n",
 			t.ID, t.Wave, t.Status, phase, t.Attempt, thinking, elapsed, milestone)
 	}
 	_ = tw.Flush()
 	fmt.Fprintln(&buf, "Controls: takt retry <id> | approve-scope <id> <file> | inspect <id> | Ctrl+C exit")
 	return buf.String()
+}
+
+func formatLiveTaskElapsed(t TaskLiveStatus) string {
+	if t.Status == "IN_PROGRESS" && t.StartedAt != "" {
+		if start, err := time.Parse(time.RFC3339, t.StartedAt); err == nil {
+			return time.Since(start).Round(time.Second).String()
+		}
+	}
+	return formatTaskElapsed(t.StartedAt, t.UpdatedAt)
 }
 
 func formatTaskElapsed(startedAt, updatedAt string) string {
@@ -156,23 +165,60 @@ func AllStatusTasksTerminal(tasks []TaskLiveStatus) bool {
 	return true
 }
 
-// ReadLastLogLine reads the last non-empty line from path, returning "" if unavailable.
+const logTailWindowBytes = 8 * 1024
+
+// ReadLastLogLine reads the last non-empty line from path using a bounded tail seek.
 func ReadLastLogLine(path string) string {
-	f, err := os.Open(path)
-	if err != nil {
+	lines := ReadLastLogLines(path, 1)
+	if len(lines) == 0 {
 		return ""
 	}
+	return lines[len(lines)-1]
+}
+
+// ReadLastLogLines returns up to the last n non-empty lines from path in file order,
+// reading only an O(1) tail window of at most 8KB.
+func ReadLastLogLines(path string, n int) []string {
+	if n <= 0 {
+		return nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
 	defer func() { _ = f.Close() }()
-	var last string
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 16*1024), 512*1024)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
+
+	info, err := f.Stat()
+	if err != nil || info.Size() <= 0 {
+		return nil
+	}
+	offset := info.Size() - logTailWindowBytes
+	if offset < 0 {
+		offset = 0
+	}
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+		return nil
+	}
+	data, err := io.ReadAll(io.LimitReader(f, logTailWindowBytes))
+	if err != nil || len(data) == 0 {
+		return nil
+	}
+
+	parts := strings.Split(string(data), "\n")
+	if offset > 0 && len(parts) > 1 {
+		parts = parts[1:]
+	}
+	lines := make([]string, 0, n)
+	for i := len(parts) - 1; i >= 0 && len(lines) < n; i-- {
+		line := strings.TrimSpace(parts[i])
 		if line != "" {
-			last = line
+			lines = append(lines, line)
 		}
 	}
-	return last
+	for i, j := 0, len(lines)-1; i < j; i, j = i+1, j-1 {
+		lines[i], lines[j] = lines[j], lines[i]
+	}
+	return lines
 }
 
 // WatchStatus polls statusPath and prints updated TUI snapshots until all tasks are terminal or ctx is cancelled.
