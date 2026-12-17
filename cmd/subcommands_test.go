@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/synt4xer/takt/internal/plan"
+	"github.com/synt4xer/takt/internal/vcs"
 )
 
 type failWriter struct {
@@ -215,6 +216,111 @@ func TestResumeAndSubcommandErrors_TableDriven(t *testing.T) {
 			t.Fatalf("expected runners JSON field, got:\n%s", out.String())
 		}
 	})
+}
+
+func TestMutatingSubcommandsAcquireOrchestratorLock(t *testing.T) {
+	basePlan := func() *plan.Plan {
+		return &plan.Plan{
+			FeatureBranch: "feat/lock",
+			Tasks: []plan.Task{{
+				ID:                 "T1",
+				Wave:               3,
+				Title:              "Task one",
+				Status:             plan.StatusBlocked,
+				LastError:          "scope violation",
+				CommitMessage:      "feat: task one",
+				WritableFiles:      []string{"a.go"},
+				Requirements:       []string{"req"},
+				AcceptanceCriteria: []string{"ac"},
+				TargetedChecks:     []string{"go test ./..."},
+			}},
+		}
+	}
+
+	type runner struct {
+		name string
+		run  func(t *testing.T, deps subcommandDeps, out io.Writer) error
+	}
+	runners := []runner{
+		{
+			name: "retry",
+			run: func(t *testing.T, deps subcommandDeps, out io.Writer) error {
+				t.Helper()
+				return runRetryWithDeps(out, "PLAN.json", true, "T1", deps)
+			},
+		},
+		{
+			name: "approve-scope",
+			run: func(t *testing.T, deps subcommandDeps, out io.Writer) error {
+				t.Helper()
+				return runApproveScopeWithDeps(out, "PLAN.json", "T1", "b.go", deps)
+			},
+		},
+		{
+			name: "plan-optimize-write",
+			run: func(t *testing.T, deps subcommandDeps, out io.Writer) error {
+				t.Helper()
+				return runPlanOptimizeWithDeps(out, "PLAN.json", true, false, deps)
+			},
+		},
+	}
+
+	for _, r := range runners {
+		t.Run(r.name+" fails when lock held", func(t *testing.T) {
+			repo := t.TempDir()
+			unlock, err := vcs.AcquireOrchestratorLock(repo)
+			if err != nil {
+				t.Fatalf("AcquireOrchestratorLock: %v", err)
+			}
+			defer unlock()
+
+			var saved int
+			deps := defaultSubcommandDeps()
+			deps.getwd = func() (string, error) { return repo, nil }
+			deps.loadPlan = func(string, string) (*plan.Plan, error) { return basePlan(), nil }
+			deps.savePlan = func(string, *plan.Plan) error {
+				saved++
+				return nil
+			}
+
+			var out bytes.Buffer
+			err = r.run(t, deps, &out)
+			if err == nil {
+				t.Fatal("expected error while orchestrator lock is held")
+			}
+			if !strings.Contains(err.Error(), "orchestrator lock already held by another running takt process") {
+				t.Fatalf("error = %v, want orchestrator lock message", err)
+			}
+			if saved != 0 {
+				t.Fatalf("savePlan called %d times while lock held, want 0", saved)
+			}
+		})
+
+		t.Run(r.name+" succeeds unlocked and releases lock", func(t *testing.T) {
+			repo := t.TempDir()
+			var saved int
+			deps := defaultSubcommandDeps()
+			deps.getwd = func() (string, error) { return repo, nil }
+			deps.loadPlan = func(string, string) (*plan.Plan, error) { return basePlan(), nil }
+			deps.savePlan = func(string, *plan.Plan) error {
+				saved++
+				return nil
+			}
+
+			var out bytes.Buffer
+			if err := r.run(t, deps, &out); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if saved != 1 {
+				t.Fatalf("savePlan called %d times, want 1", saved)
+			}
+			unlock, err := vcs.AcquireOrchestratorLock(repo)
+			if err != nil {
+				t.Fatalf("lock was not released: %v", err)
+			}
+			unlock()
+		})
+	}
 }
 
 func TestRunPlanOptimizeTableDriven(t *testing.T) {
