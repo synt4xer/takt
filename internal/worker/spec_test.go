@@ -195,3 +195,90 @@ func TestBuiltinStructuredPresetsParseAndAuditArgs(t *testing.T) {
 		})
 	}
 }
+
+func containsArg(args []string, want string) bool {
+	for _, arg := range args {
+		if arg == want {
+			return true
+		}
+	}
+	return false
+}
+
+func TestBuiltinRunnerPermissionAndThinkingArgs(t *testing.T) {
+	specs := DefaultRunnerSpecs()
+
+	claudeArgs, claudeStdin := specs["claude"].BuildArgs(RunRequest{Prompt: "fix bug", Model: "m1", Thinking: "high"}, false)
+	if claudeStdin {
+		t.Fatal("claude: expected arg prompt mode for small prompt")
+	}
+	for _, want := range []string{"--permission-mode", "acceptEdits", "--effort", "high"} {
+		if !containsArg(claudeArgs, want) {
+			t.Fatalf("claude args = %v, want %q", claudeArgs, want)
+		}
+	}
+
+	codexArgs, _ := specs["codex"].BuildArgs(RunRequest{Prompt: "fix bug", Model: "m1", Thinking: "medium"}, false)
+	for _, want := range []string{"--full-auto", "-c", "model_reasoning_effort=medium"} {
+		if !containsArg(codexArgs, want) {
+			t.Fatalf("codex args = %v, want %q", codexArgs, want)
+		}
+	}
+
+	kiroArgs, _ := specs["kiro"].BuildArgs(RunRequest{Prompt: "fix bug", Thinking: "low"}, false)
+	if !containsArg(kiroArgs, "--trust-all-tools") {
+		t.Fatalf("kiro args = %v, want --trust-all-tools", kiroArgs)
+	}
+
+	for name, spec := range specs {
+		if len(spec.ThinkingArgs) == 0 {
+			t.Fatalf("preset %q missing ThinkingArgs", name)
+		}
+		args, _ := spec.BuildArgs(RunRequest{Prompt: "fix bug", Model: "m1", Thinking: "high"}, false)
+		if !containsArg(args, "high") && !containsArg(args, "model_reasoning_effort=high") {
+			t.Fatalf("preset %q args = %v, want expanded thinking value", name, args)
+		}
+		for _, arg := range args {
+			if strings.Contains(arg, "{{thinking}}") || strings.Contains(arg, "{{model}}") {
+				t.Fatalf("preset %q left template placeholder in args: %v", name, args)
+			}
+		}
+	}
+}
+
+func TestBuildArgsStdinFallbackStripsPromptPairFlag(t *testing.T) {
+	largePrompt := strings.Repeat("x", LargePromptStdinThreshold+1)
+	specs := DefaultRunnerSpecs()
+
+	for _, name := range []string{"commandcode", "claude"} {
+		args, useStdin := specs[name].BuildArgs(RunRequest{Prompt: largePrompt, Model: "m1", Thinking: "high"}, false)
+		if !useStdin {
+			t.Fatalf("%s: expected stdin fallback for large prompt", name)
+		}
+		for _, arg := range args {
+			if arg == "-p" || arg == "{{prompt}}" || arg == largePrompt {
+				t.Fatalf("%s: dangling prompt flag or placeholder in stdin args: %v", name, args)
+			}
+		}
+		if name == "commandcode" && (len(args) == 0 || args[0] != "--skip-onboarding") {
+			t.Fatalf("commandcode: --skip-onboarding misplaced after stdin fallback: %v", args)
+		}
+	}
+
+	custom := RunnerSpec{
+		Binary:        "custom-cli",
+		Args:          []string{"-p", "{{prompt}}", "--verbose"},
+		ThinkingArgs:  []string{"--effort", "{{thinking}}"},
+		PromptMode:    PromptModeArg,
+		StdinFallback: true,
+		StdinArgs:     []string{"--stdin"},
+	}
+	args, useStdin := custom.BuildArgs(RunRequest{Prompt: largePrompt, Thinking: "medium"}, false)
+	if !useStdin {
+		t.Fatal("custom: expected stdin fallback")
+	}
+	want := []string{"--verbose", "--effort", "medium", "--stdin"}
+	if strings.Join(args, "|") != strings.Join(want, "|") {
+		t.Fatalf("custom stdin args = %v, want %v", args, want)
+	}
+}

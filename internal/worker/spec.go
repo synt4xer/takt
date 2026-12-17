@@ -105,6 +105,7 @@ func DefaultRunnerSpecs() map[string]RunnerSpec {
 			Binary:           "opencode",
 			Args:             []string{"run", "--auto", "--format", "json"},
 			ModelArgs:        []string{"--model", "{{model}}"},
+			ThinkingArgs:     []string{"--variant", "{{thinking}}"},
 			PromptMode:       PromptModeArg,
 			OutputFormat:     OutputFormatJSONLines,
 			OutputParser:     newStructuredParser("part.tokens"),
@@ -118,6 +119,7 @@ func DefaultRunnerSpecs() map[string]RunnerSpec {
 			Binary:           "cmd",
 			Args:             []string{"-p", "{{prompt}}", "--skip-onboarding", "--verbose", "--output-format", "json"},
 			ModelArgs:        []string{"--model", "{{model}}"},
+			ThinkingArgs:     []string{"--reasoning-effort", "{{thinking}}"},
 			PromptMode:       PromptModeArg,
 			OutputFormat:     OutputFormatJSONLines,
 			OutputParser:     newStructuredParser("usage"),
@@ -128,7 +130,8 @@ func DefaultRunnerSpecs() map[string]RunnerSpec {
 		},
 		"kiro": {
 			Binary:           "kiro-cli",
-			Args:             []string{"chat", "--no-interactive", "--v3", "--output-format", "stream-json"},
+			Args:             []string{"chat", "--no-interactive", "--v3", "--output-format", "stream-json", "--trust-all-tools"},
+			ThinkingArgs:     []string{"--reasoning-effort", "{{thinking}}"},
 			PromptMode:       PromptModeArg,
 			EnvAllow:         []string{"KIRO_API_KEY"},
 			OutputFormat:     OutputFormatJSONLines,
@@ -143,6 +146,7 @@ func DefaultRunnerSpecs() map[string]RunnerSpec {
 			Binary:           "kilo",
 			Args:             []string{"run", "--auto", "--format", "json"},
 			ModelArgs:        []string{"--model", "{{model}}"},
+			ThinkingArgs:     []string{"--variant", "{{thinking}}"},
 			PromptMode:       PromptModeArg,
 			OutputFormat:     OutputFormatJSONLines,
 			OutputParser:     newStructuredParser("part.tokens"),
@@ -156,6 +160,7 @@ func DefaultRunnerSpecs() map[string]RunnerSpec {
 			Binary:           "kilo",
 			Args:             []string{"run", "--auto", "--format", "json"},
 			ModelArgs:        []string{"--model", "{{model}}"},
+			ThinkingArgs:     []string{"--variant", "{{thinking}}"},
 			PromptMode:       PromptModeArg,
 			OutputFormat:     OutputFormatJSONLines,
 			OutputParser:     newStructuredParser("part.tokens"),
@@ -169,6 +174,7 @@ func DefaultRunnerSpecs() map[string]RunnerSpec {
 			Binary:           "cursor-agent",
 			Args:             []string{"-p", "--trust", "--force", "--output-format", "stream-json"},
 			ModelArgs:        []string{"--model", "{{model}}"},
+			ThinkingArgs:     []string{"--reasoning-effort", "{{thinking}}"},
 			PromptMode:       PromptModeArg,
 			OutputFormat:     OutputFormatJSONLines,
 			OutputParser:     newStructuredParser("usage"),
@@ -179,8 +185,9 @@ func DefaultRunnerSpecs() map[string]RunnerSpec {
 		},
 		"claude": {
 			Binary:           "claude",
-			Args:             []string{"-p", "{{prompt}}", "--output-format", "stream-json", "--verbose"},
+			Args:             []string{"-p", "{{prompt}}", "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits"},
 			ModelArgs:        []string{"--model", "{{model}}"},
+			ThinkingArgs:     []string{"--effort", "{{thinking}}"},
 			PromptMode:       PromptModeArg,
 			OutputFormat:     OutputFormatJSONLines,
 			OutputParser:     newStructuredParser("message.usage"),
@@ -191,8 +198,9 @@ func DefaultRunnerSpecs() map[string]RunnerSpec {
 		},
 		"codex": {
 			Binary:           "codex",
-			Args:             []string{"exec", "--json", "{{prompt}}"},
+			Args:             []string{"exec", "--json", "{{prompt}}", "--full-auto"},
 			ModelArgs:        []string{"--model", "{{model}}"},
+			ThinkingArgs:     []string{"-c", "model_reasoning_effort={{thinking}}"},
 			PromptMode:       PromptModeArg,
 			OutputFormat:     OutputFormatJSONLines,
 			OutputParser:     newStructuredParser("usage"),
@@ -206,6 +214,7 @@ func DefaultRunnerSpecs() map[string]RunnerSpec {
 			Binary:           "copilot",
 			Args:             []string{"-p", "{{prompt}}", "--allow-all-tools", "--output-format", "json"},
 			ModelArgs:        []string{"--model", "{{model}}"},
+			ThinkingArgs:     []string{"--reasoning-effort", "{{thinking}}"},
 			PromptMode:       PromptModeArg,
 			OutputFormat:     OutputFormatJSONLines,
 			OutputParser:     newStructuredParser("usage"),
@@ -220,6 +229,7 @@ func DefaultRunnerSpecs() map[string]RunnerSpec {
 			Binary:           "copilot",
 			Args:             []string{"-p", "{{prompt}}", "--allow-all-tools", "--output-format", "json"},
 			ModelArgs:        []string{"--model", "{{model}}"},
+			ThinkingArgs:     []string{"--reasoning-effort", "{{thinking}}"},
 			PromptMode:       PromptModeArg,
 			OutputFormat:     OutputFormatJSONLines,
 			OutputParser:     newStructuredParser("usage"),
@@ -280,36 +290,28 @@ func (s RunnerSpec) BuildArgs(req RunRequest, forAudit bool) ([]string, bool) {
 
 	var args []string
 	promptPlaced := false
-	for _, tok := range base {
-		if strings.Contains(tok, "{{prompt}}") {
-			if useStdin {
-				continue
-			}
-			promptPlaced = true
-		}
-		args = append(args, replacer.Replace(tok))
-	}
-	if strings.TrimSpace(req.Model) != "" {
-		for _, tok := range s.ModelArgs {
+	appendTokens := func(tokens []string) {
+		for _, tok := range tokens {
 			if strings.Contains(tok, "{{prompt}}") {
 				if useStdin {
+					// Drop a preceding `-p` prompt flag together with its value token so
+					// stdin fallback never leaves `-p` to consume the following flag.
+					if len(args) > 0 && args[len(args)-1] == "-p" {
+						args = args[:len(args)-1]
+					}
 					continue
 				}
 				promptPlaced = true
 			}
 			args = append(args, replacer.Replace(tok))
 		}
+	}
+	appendTokens(base)
+	if strings.TrimSpace(req.Model) != "" {
+		appendTokens(s.ModelArgs)
 	}
 	if strings.TrimSpace(req.Thinking) != "" {
-		for _, tok := range s.ThinkingArgs {
-			if strings.Contains(tok, "{{prompt}}") {
-				if useStdin {
-					continue
-				}
-				promptPlaced = true
-			}
-			args = append(args, replacer.Replace(tok))
-		}
+		appendTokens(s.ThinkingArgs)
 	}
 
 	if useStdin && len(s.StdinArgs) > 0 {
