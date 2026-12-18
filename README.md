@@ -12,14 +12,14 @@
 
 **One orchestrator. Any coding agent. Verified before merge.**
 
-`takt` is a *runner-agnostic orchestrator*. Executes multi-task plans (`.json`, `.jsonc`, `.yaml`/`.yml`) from `.agents/PLAN.json` using the CLI coding agents you already have installed. Every task runs in an isolated `git worktree`, passes deterministic checks, and merges onto your feature branch.
+`takt` is a *runner-agnostic orchestrator*. Executes multi-task plans from `.agents/PLAN.json` using the CLI coding agents you already have installed. Every task runs in an isolated `git worktree`, passes deterministic checks, and merges onto your feature branch.
 
 ## Why takt
 
 | Without `takt` | With `takt` |
 | --- | --- |
 | Tied to a single agent CLI | Works with 9 built-in runners plus custom `runners.json`, per-task overrides, and automatic fallbacks |
-| Parallel workers collide in one repo | Isolated `.worktrees/<id>` sandboxes with DAG scheduling and `writable_files` lock checks |
+| Parallel workers collide in one repo | Each task runs in its own `git worktree`, scheduled by dependencies and blocked from touching the same files |
 | Merge relies on agent self-reports | Deterministic gates: `writable_files` allowlists, auto-detected formatters & test-diff checks (Go, TS/JS, Python, Rust, etc.), cached `targeted_checks`, and `auditor_runner` |
 | Crash means starting over | Resumable runs (`retry`, `approve-scope`, `resume`) plus automatic `429` backoff and escalation |
 | Full host env exposed to agents | Strips common host secrets and supports `--sandbox` (`sandbox-exec` / `bwrap`) |
@@ -89,8 +89,8 @@ takt clean
 ## Documentation
 
 - Architecture, config schema, flags, subcommands, and guardrails: [`docs/REFERENCE.md`](./docs/REFERENCE.md)
-- Plan JSON Schema: [`plan.schema.json`](./plan.schema.json)
 - Agent skill for authoring and running plans: [`skills/takt/SKILL.md`](./skills/takt/SKILL.md)
+- Plan JSON Schema: [`plan.schema.json`](./plan.schema.json)
 
 ## License
 
