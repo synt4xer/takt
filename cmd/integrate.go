@@ -10,6 +10,7 @@ import (
 	"github.com/synt4xer/takt/internal/scheduler"
 	"github.com/synt4xer/takt/internal/telemetry"
 	"github.com/synt4xer/takt/internal/ui"
+	"github.com/synt4xer/takt/internal/vcs"
 )
 
 func newIntegrateCmd(ctx context.Context) *cobra.Command {
@@ -41,6 +42,9 @@ func runIntegrate(ctx context.Context, out interface{ Write([]byte) (int, error)
 	if err := ui.ValidateEventFormat(events); err != nil {
 		return err
 	}
+	if err := vcs.ValidateTaskID(taskID); err != nil {
+		return err
+	}
 	repoRoot, err := os.Getwd()
 	if err != nil {
 		return fmt.Errorf("getwd: %w", err)
@@ -50,13 +54,20 @@ func runIntegrate(ctx context.Context, out interface{ Write([]byte) (int, error)
 	} else if err := telemetry.ValidateRunID(runID); err != nil {
 		return err
 	}
+	unlockShared, err := vcs.AcquireSharedOrchestratorLock(repoRoot)
+	if err != nil {
+		return fmt.Errorf("acquire shared orchestrator lock: %w", err)
+	}
+	defer unlockShared()
+
 	emitter, err := ui.NewMultiEventEmitter(runID, os.Stdout, events, telemetry.RunEventsPath(repoRoot, runID), eventsFile)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = emitter.Close() }()
 
-	tracker := ui.NewStatusTrackerWithEvents("", "", []ui.TaskInit{{ID: taskID, Status: "GATE_PASSED"}}, 1, emitter)
+	// Defer creating tasks/<taskID>.json until IntegrateTask validates lock and status.
+	tracker := ui.NewStatusTrackerWithEvents("", "", nil, 1, emitter)
 	tracker.SetRunMeta(runID, "integrate", telemetry.RunTaskStateDir(repoRoot, runID))
 	defer tracker.Close()
 

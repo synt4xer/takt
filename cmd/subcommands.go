@@ -71,6 +71,33 @@ func runRetryWithDeps(out io.Writer, planPath string, reset bool, rawTaskID stri
 	}
 	unlock, err := vcs.AcquireOrchestratorLock(repoRoot)
 	if err != nil {
+		unlockShared, sharedErr := vcs.AcquireSharedOrchestratorLock(repoRoot)
+		if sharedErr == nil {
+			defer unlockShared()
+			unlockTask, taskErr := vcs.AcquireTaskLock(repoRoot, taskID)
+			if taskErr != nil {
+				return fmt.Errorf("task %s is currently locked: %w", taskID, taskErr)
+			}
+			defer unlockTask()
+			found := false
+			patchErr := plan.PatchTaskStatusWithLock(planPath, repoRoot, taskID, func(task *plan.Task) {
+				task.Status = plan.StatusTodo
+				task.LastError = ""
+				if reset {
+					task.Attempts = 0
+					task.CommitHash = ""
+				}
+				found = true
+			})
+			if patchErr != nil {
+				return patchErr
+			}
+			if !found {
+				return fmt.Errorf("task %q not found in %s", taskID, planPath)
+			}
+			fmt.Fprintf(out, "[RETRY] %s reset to TODO in %s (reset=%v)\n", taskID, planPath, reset)
+			return nil
+		}
 		if deps.appendControl == nil {
 			deps.appendControl = scheduler.AppendControlCommand
 		}
@@ -139,6 +166,41 @@ func runApproveScopeWithDeps(out io.Writer, planPath, rawTaskID, rawFile string,
 	}
 	unlock, err := vcs.AcquireOrchestratorLock(repoRoot)
 	if err != nil {
+		unlockShared, sharedErr := vcs.AcquireSharedOrchestratorLock(repoRoot)
+		if sharedErr == nil {
+			defer unlockShared()
+			unlockTask, taskErr := vcs.AcquireTaskLock(repoRoot, taskID)
+			if taskErr != nil {
+				return fmt.Errorf("task %s is currently locked: %w", taskID, taskErr)
+			}
+			defer unlockTask()
+			found := false
+			patchErr := plan.PatchTaskStatusWithLock(planPath, repoRoot, taskID, func(task *plan.Task) {
+				exists := false
+				for _, wf := range task.WritableFiles {
+					if vcs.NormalizeRelPath(wf) == newFile {
+						exists = true
+						break
+					}
+				}
+				if !exists {
+					task.WritableFiles = append(task.WritableFiles, newFile)
+				}
+				if task.Status == plan.StatusBlocked {
+					task.Status = plan.StatusTodo
+					task.LastError = ""
+				}
+				found = true
+			})
+			if patchErr != nil {
+				return patchErr
+			}
+			if !found {
+				return fmt.Errorf("task %q not found in %s", taskID, planPath)
+			}
+			fmt.Fprintf(out, "[APPROVE-SCOPE] %s: added %q and set status TODO in %s\n", taskID, newFile, planPath)
+			return nil
+		}
 		if deps.appendControl == nil {
 			deps.appendControl = scheduler.AppendControlCommand
 		}
