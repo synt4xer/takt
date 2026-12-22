@@ -51,6 +51,7 @@ type RunConfig struct {
 	SkipWorker         bool
 	SkipFinal          bool
 	NoFinalChecks      bool
+	NoIntegrate        bool
 	Feedback           string
 	CommitMsg          string
 	Sandbox            bool
@@ -332,7 +333,7 @@ func executeTaskWithRetriesPhases(
 			break
 		}
 		fmt.Fprintf(cfg.logWriter(), "[%s] attempt %d/%d (runner=%s, model=%s, thinking=%s)\n", t.ID, attempt, plan.MaxAttempts, runnerName, worker.DisplayModel(model), thinking)
-		tracker.MarkRunning(t.ID, attempt, thinking)
+		tracker.MarkRunningWithMeta(t.ID, attempt, thinking, runnerName, model)
 		ctx, cancel := context.WithTimeout(parentCtx, taskTimeout)
 		var (
 			workerOut    string
@@ -374,6 +375,9 @@ func executeTaskWithRetriesPhases(
 			limiter.ReleaseSlotForRunner(runnerName)
 		}
 		totalUsage.Add(attemptUsage)
+		if attemptUsage.HasData() {
+			tracker.UpdateUsage(t.ID, &totalUsage)
+		}
 
 		if runErr != nil {
 			if parentCtx.Err() != nil {
@@ -381,6 +385,7 @@ func executeTaskWithRetriesPhases(
 				return nil, t, totalUsage, phases, parentCtx.Err()
 			}
 			if worker.IsRateLimitError(workerOut, runErr) {
+				tracker.EmitRateLimited(t.ID, attempt, runErr.Error())
 				if rateLimitRunner != runnerName {
 					rateLimitRunner = runnerName
 					rateLimitStreak = 0

@@ -313,7 +313,7 @@ func RunDAG(
 			planMu.Unlock()
 			_ = telemetry.AppendRunLedgerWithPhases(repoRoot, runID, updatedBlocked, res.duration, res.phases, res.usage)
 			telemetry.RecordTaskHistoryWithPlanAndPhases(repoRoot, runID, p, cfg.Runner, updatedBlocked, res.duration, res.phases, res.usage, res.err.Error())
-			tracker.MarkFinished(t.ID, plan.StatusBlocked)
+			tracker.MarkFinishedWithDetail(t.ID, plan.StatusBlocked, "", p.Tasks[res.idx].LastError, ExtractScopeRequest(res.err.Error()))
 			fmt.Fprintf(cfg.logWriter(), "[BLOCKED] %s: %v\n", t.ID, res.err)
 			dagErrors = append(dagErrors, fmt.Sprintf("%s: %v", t.ID, res.err))
 			continue
@@ -345,7 +345,7 @@ func RunDAG(
 			updatedIntFailed := p.Tasks[res.idx]
 			planMu.Unlock()
 			_ = telemetry.AppendRunLedgerWithPhases(repoRoot, runID, updatedIntFailed, res.duration, res.phases, res.usage)
-			tracker.MarkFinished(t.ID, plan.StatusIntegrateFailed)
+			tracker.MarkFinishedWithDetail(t.ID, plan.StatusIntegrateFailed, "", p.Tasks[res.idx].LastError, "")
 			fmt.Fprintf(cfg.logWriter(), "[INTEGRATE_FAILED] %s: %v\n", t.ID, intErr)
 			dagErrors = append(dagErrors, fmt.Sprintf("%s integrate: %v", t.ID, intErr))
 			continue
@@ -377,7 +377,7 @@ func RunDAG(
 		}(t.ID)
 		_ = telemetry.AppendRunLedgerWithPhases(repoRoot, runID, updatedDoneTask, res.duration, res.phases, res.usage)
 		telemetry.RecordTaskHistoryWithPlanAndPhases(repoRoot, runID, p, cfg.Runner, updatedDoneTask, res.duration, res.phases, res.usage, "")
-		tracker.MarkFinished(t.ID, plan.StatusDone)
+		tracker.MarkFinishedWithDetail(t.ID, plan.StatusDone, hash, "", "")
 
 		if err := telemetry.AppendReviewEntry(cfg.ReviewPath, updatedDoneTask, t.CommitMessage, hash, res.changedFiles, res.usage); err != nil {
 			return err
@@ -408,12 +408,15 @@ func RunDAG(
 				defer waveCheckWg.Done()
 				err := gate.RunWaveChecksWithWriter(dagCtx, repoRoot, waveNum, p.WaveChecks, waveTasks, changedSnap, cfg.logWriter())
 				if err != nil {
+					tracker.EmitWaveCheck(waveNum, "wave_checks", false, err.Error())
 					if waveMarker != "" {
 						waveErrCh <- fmt.Sprintf("%v (bisect marker HEAD=%s)", err, waveMarker)
 					} else {
 						waveErrCh <- err.Error()
 					}
 					cancelDAG()
+				} else {
+					tracker.EmitWaveCheck(waveNum, "wave_checks", true, "")
 				}
 				ch <- err
 				close(ch)
