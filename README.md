@@ -65,6 +65,19 @@ make build    # builds ./takt
 make install  # installs into $(go env GOPATH)/bin
 ```
 
+Or paste this prompt into your external orchestrator (Antigravity, Claude Code, Codex, Cursor, OpenCode, etc.) to install and wire `takt` using its own tool calls:
+
+```text
+Install and configure `takt` for this environment. Adapt every step to your harness's native tool calls (shell/command execution, file read/write/edit, parallel subagents or background tasks, and MCP tools) instead of assuming fixed tool names:
+
+1. Install the `takt` binary for this OS and CPU architecture (`darwin`/`linux`, `amd64`/`arm64`) from `https://github.com/synt4xer/takt/releases/latest/download/takt-<os>-<arch>` into `~/.local/bin/takt` with `chmod +x` (or run `make install` if we are inside the `takt` repo). Verify with `takt --version` and `takt doctor --all-runners`.
+2. If your harness supports agent skills, install `https://raw.githubusercontent.com/synt4xer/takt/main/skills/takt/SKILL.md` into your harness's skills directory as `takt/SKILL.md`.
+3. Configure integration for the current repository:
+   - MCP mode: run `takt mcp config --client <antigravity|claude|codex|cursor|opencode|generic> --repo <repo-path>` matching your harness, and register the stdio server in your harness's MCP config.
+   - Non-MCP mode (or fallback): map your shell and parallel subagent/background task tools to `takt ready --json`, `takt run --task <id> --run-id <run-id> --events json --no-integrate`, `takt events --run-id <run-id> --after <seq>`, and `takt integrate <id>`.
+4. Ask before editing shell profiles or overwriting existing MCP or skill config files, then report the installed path, detected runners, and which of your tools you will use to invoke `takt`.
+```
+
 Initialize `.agents/orchestrator.json`, scaffold a starter plan, check available runners, and run it:
 
 ```bash
