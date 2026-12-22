@@ -313,7 +313,7 @@ func RunDAG(
 			planMu.Unlock()
 			_ = telemetry.AppendRunLedgerWithPhases(repoRoot, runID, updatedBlocked, res.duration, res.phases, res.usage)
 			telemetry.RecordTaskHistoryWithPlanAndPhases(repoRoot, runID, p, cfg.Runner, updatedBlocked, res.duration, res.phases, res.usage, res.err.Error())
-			tracker.MarkFinishedWithDetail(t.ID, plan.StatusBlocked, "", p.Tasks[res.idx].LastError, ExtractScopeRequest(res.err.Error()))
+			tracker.MarkFinishedWithDetail(t.ID, plan.StatusBlocked, "", updatedBlocked.LastError, ExtractScopeRequest(res.err.Error()))
 			fmt.Fprintf(cfg.logWriter(), "[BLOCKED] %s: %v\n", t.ID, res.err)
 			dagErrors = append(dagErrors, fmt.Sprintf("%s: %v", t.ID, res.err))
 			continue
@@ -345,7 +345,7 @@ func RunDAG(
 			updatedIntFailed := p.Tasks[res.idx]
 			planMu.Unlock()
 			_ = telemetry.AppendRunLedgerWithPhases(repoRoot, runID, updatedIntFailed, res.duration, res.phases, res.usage)
-			tracker.MarkFinishedWithDetail(t.ID, plan.StatusIntegrateFailed, "", p.Tasks[res.idx].LastError, "")
+			tracker.MarkFinishedWithDetail(t.ID, plan.StatusIntegrateFailed, "", updatedIntFailed.LastError, "")
 			fmt.Fprintf(cfg.logWriter(), "[INTEGRATE_FAILED] %s: %v\n", t.ID, intErr)
 			dagErrors = append(dagErrors, fmt.Sprintf("%s integrate: %v", t.ID, intErr))
 			continue
