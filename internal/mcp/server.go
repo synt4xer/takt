@@ -18,11 +18,17 @@ import (
 type Server struct {
 	repoRoot string
 	version  string
+	lockRepo bool
 	sessions *SessionManager
 
 	writeMu sync.Mutex
 	subMu   sync.Mutex
 	subs    map[string]bool
+}
+
+// SetLockRepo configures strict repository containment for plan paths.
+func (s *Server) SetLockRepo(locked bool) {
+	s.lockRepo = locked
 }
 
 // NewServer creates an MCP server bound to repoRoot using exePath for subprocesses.
@@ -42,6 +48,8 @@ func NewServer(repoRoot, exePath, version string) *Server {
 func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 	scanner := bufio.NewScanner(in)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	var wg sync.WaitGroup
+	defer wg.Wait()
 
 	for scanner.Scan() {
 		if ctx.Err() != nil {
@@ -61,11 +69,17 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 			continue
 		}
 		if len(req.ID) == 0 {
-			// Notification; no response required.
 			continue
 		}
-		resp := s.handleRequest(ctx, req)
-		s.writeResponse(out, resp)
+		if req.Method == "initialize" {
+			s.writeResponse(out, s.handleRequest(ctx, req))
+			continue
+		}
+		wg.Add(1)
+		go func(r Request) {
+			defer wg.Done()
+			s.writeResponse(out, s.handleRequest(ctx, r))
+		}(req)
 	}
 	if err := scanner.Err(); err != nil && ctx.Err() == nil {
 		return err
@@ -87,7 +101,7 @@ func (s *Server) handleRequest(ctx context.Context, req Request) Response {
 				"protocolVersion": NegotiateProtocolVersion(params.ProtocolVersion),
 				"capabilities": map[string]any{
 					"tools":     map[string]any{},
-					"resources": map[string]any{"subscribe": true},
+					"resources": map[string]any{},
 				},
 				"serverInfo": map[string]any{
 					"name":    "takt",

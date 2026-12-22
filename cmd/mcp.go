@@ -31,12 +31,12 @@ func newMCPCmd(ctx context.Context) *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("abs repo root: %w", err)
 			}
-			_ = lockRepo
 			exe, err := os.Executable()
 			if err != nil {
 				exe = "takt"
 			}
 			srv := mcp.NewServer(absRoot, exe, resolveVersion(version, nil))
+			srv.SetLockRepo(lockRepo)
 			return srv.Serve(ctx, os.Stdin, os.Stdout)
 		},
 	}

@@ -10,6 +10,37 @@ import (
 	"time"
 )
 
+const maxStderrBytes = 64 * 1024
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+	max int
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n := len(p)
+	if b.max > 0 && b.buf.Len()+len(p) > b.max {
+		if len(p) >= b.max {
+			b.buf.Reset()
+			b.buf.Write(p[len(p)-b.max:])
+			return n, nil
+		}
+		drop := b.buf.Len() + len(p) - b.max
+		b.buf.Next(drop)
+	}
+	_, _ = b.buf.Write(p)
+	return n, nil
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 // Session tracks a subprocess takt invocation started by MCP.
 type Session struct {
 	RunID     string    `json:"run_id"`
@@ -21,7 +52,7 @@ type Session struct {
 	done     chan struct{}
 	exitCode int
 	err      error
-	stderr   bytes.Buffer
+	stderr   syncBuffer
 }
 
 // Done returns a channel closed when the subprocess exits.
@@ -32,11 +63,10 @@ func (s *Session) ExitInfo() (finished bool, code int, stderr string, err error)
 	select {
 	case <-s.done:
 		s.mu.Lock()
-		defer s.mu.Unlock()
-		return true, s.exitCode, s.stderr.String(), s.err
+		code, err = s.exitCode, s.err
+		s.mu.Unlock()
+		return true, code, s.stderr.String(), err
 	default:
-		s.mu.Lock()
-		defer s.mu.Unlock()
 		return false, 0, s.stderr.String(), nil
 	}
 }
@@ -47,7 +77,7 @@ type SessionManager struct {
 	repoRoot string
 
 	mu       sync.Mutex
-	sessions map[string]*Session
+	sessions map[string][]*Session
 	latest   string
 }
 
@@ -61,7 +91,7 @@ func NewSessionManager(exePath, repoRoot string) *SessionManager {
 	return &SessionManager{
 		exePath:  exePath,
 		repoRoot: repoRoot,
-		sessions: make(map[string]*Session),
+		sessions: make(map[string][]*Session),
 	}
 }
 
@@ -75,6 +105,7 @@ func (m *SessionManager) Start(ctx context.Context, runID, taskID string, args [
 		TaskID:    taskID,
 		StartedAt: time.Now().UTC(),
 		done:      make(chan struct{}),
+		stderr:    syncBuffer{max: maxStderrBytes},
 	}
 	cmd.Stderr = &sess.stderr
 	if err := cmd.Start(); err != nil {
@@ -83,7 +114,7 @@ func (m *SessionManager) Start(ctx context.Context, runID, taskID string, args [
 	sess.PID = cmd.Process.Pid
 
 	m.mu.Lock()
-	m.sessions[runID] = sess
+	m.sessions[runID] = append(m.sessions[runID], sess)
 	m.latest = runID
 	m.mu.Unlock()
 
@@ -106,12 +137,28 @@ func (m *SessionManager) Start(ctx context.Context, runID, taskID string, args [
 	return sess, nil
 }
 
-// Get returns the Session for runID if started by this server.
+// Get returns the most recently started Session for runID if tracked by this server.
 func (m *SessionManager) Get(runID string) (*Session, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	s, ok := m.sessions[runID]
-	return s, ok
+	list := m.sessions[runID]
+	if len(list) == 0 {
+		return nil, false
+	}
+	return list[len(list)-1], true
+}
+
+// All returns all Sessions started for runID in start order.
+func (m *SessionManager) All(runID string) []*Session {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	list := m.sessions[runID]
+	if len(list) == 0 {
+		return nil
+	}
+	out := make([]*Session, len(list))
+	copy(out, list)
+	return out
 }
 
 // LatestRunID returns the most recently started run ID tracked by this server.
