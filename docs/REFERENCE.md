@@ -180,7 +180,7 @@ Schema: [`plan.schema.json`](../plan.schema.json). Supports `.json`, `.jsonc` (`
 | `takt watch [--status path] [--interval sec]` | Watch `.agents/status.json` until completion (default `1s`) |
 | `takt clean [task-id] [--plan path] [--prune-stale]` | Clean worktree and `wt/<id>` branch, or prune stale worktrees |
 | `takt retry <id> [--reset] [--plan path]` | Reset `BLOCKED` or failed task to `TODO` (`--reset` clears `attempts` and `commit_hash`) |
-| `takt approve-scope <id> <file> [--plan path]` | Add `<file>` to `writable_files` and unblock to `TODO` (queues via `.agents/.control.jsonl` if locked) |
+| `takt approve-scope <id> <file> [--plan path]` | Add `<file>` to `writable_files` and unblock to `TODO` (queues via `.agents/control.jsonl` if exclusively locked) |
 | `takt inspect <id> [--plan path] [--lines N] [--diff] [--raw]` | Show task status, metadata, usage, `last_error`, readable/`--raw` log tail (default `20`), and `--diff` |
 | `takt resume [flags...]` | Reset `IN_PROGRESS` tasks to `TODO` and resume |
 | `takt help` | Print subcommand help |
@@ -207,7 +207,7 @@ External harnesses can drive `takt` concurrently in two ways:
 1. **Direct CLI + NDJSON (no MCP):** poll `takt ready --json`, spawn one `takt run --task <id> --run-id <run-id> --events json --no-integrate` per task, observe progress via stdout or `takt events --run-id <run-id> --follow`, and merge sequentially with `takt integrate <id>`.
 2. **Stdio MCP adapter:** run `takt mcp --repo <path> --lock-repo` (print client config with `takt mcp config --client antigravity|claude|codex|cursor|opencode|generic`). Exposes 8 tools (`takt_check`, `takt_start`, `takt_run`, `takt_status`, `takt_events`, `takt_wait`, `takt_inspect`, `takt_control`) and 5 resource patterns (`takt://status`, `takt://plan`, `takt://events`, `takt://tasks/{id}/log`, `takt://tasks/{id}/diff`).
 
-Deterministic exit codes for `takt run` and `takt integrate`:
+Deterministic exit codes for `takt run --task <id>` and `takt integrate` (full-DAG `takt run` returns `1` on failure):
 
 | Code | Meaning |
 | --- | --- |
