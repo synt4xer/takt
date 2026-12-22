@@ -10,8 +10,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
-	"time"
 )
 
 const maxCopyDepth = 32
@@ -31,31 +29,6 @@ type WorktreeOptions struct {
 	// GitLock, when non-nil, serializes only git worktree metadata operations
 	// so symlink, asset copies, and SetupCmd can run concurrently across tasks.
 	GitLock *sync.Mutex
-}
-
-// AcquireOrchestratorLock acquires an advisory exclusive flock on .agents/.orchestrator.lock.
-func AcquireOrchestratorLock(repoRoot string) (func(), error) {
-	agentsDir := filepath.Join(repoRoot, ".agents")
-	if err := os.MkdirAll(agentsDir, 0o755); err != nil {
-		return nil, fmt.Errorf("mkdir .agents for lock: %w", err)
-	}
-	lockPath := filepath.Join(agentsDir, ".orchestrator.lock")
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
-	if err != nil {
-		return nil, fmt.Errorf("open lock %s: %w", lockPath, err)
-	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("another takt instance is running (lock %s): %w", lockPath, err)
-	}
-	_ = f.Truncate(0)
-	_, _ = f.Seek(0, 0)
-	_, _ = fmt.Fprintf(f, "pid=%d\nstarted_at=%s\n", os.Getpid(), time.Now().UTC().Format(time.RFC3339))
-	_ = f.Sync()
-	return func() {
-		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-		_ = f.Close()
-	}, nil
 }
 
 // PrepareWorktree creates or reuses a task git worktree, symlinks node_modules if requested,
