@@ -25,6 +25,13 @@ Use when planning, validating, running, recovering, or auditing `.agents/PLAN.js
    - `--runner <adapter>` to override auto-detected or configured runner
    - `--events json` or `--plain` for non-TTY output; `--max-tokens <n>` for budget cap; `--skip-final` to skip `final_checks`
    - `--auto-clean` to remove `DONE` worktrees after run; `--watch` (or `takt status --json`) to monitor `.agents/status.json`
+4. **Concurrent external orchestration (non-MCP):**
+   - `takt ready --json` to list disjoint tasks safe to run in parallel.
+   - `takt run --task <id> --run-id <run-id> --events json --no-integrate` (uses shared orchestrator lock + per-task lock, writes `.agents/runs/<run-id>/events.jsonl` and `tasks/<id>.json`).
+   - Observe with `takt status --run-id <run-id> --json` or `takt events --run-id <run-id> --after <seq>`.
+   - Merge verified tasks under `.agents/.state.lock` with `takt integrate <id>`.
+   - Handle exit codes deterministically: `0` ok, `1` error, `2` blocked, `3` `NEED_FILE:` scope expansion, `4` integrate failed.
+5. **MCP server mode:** `takt mcp --repo <path> --lock-repo` (config snippets via `takt mcp config --client antigravity|claude|codex|cursor|opencode|generic`).
 
 ## 3. Recover & Clean Up
 

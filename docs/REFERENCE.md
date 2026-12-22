@@ -11,8 +11,12 @@ takt/
 │   ├── init.go              # Runner/check detection and .agents/orchestrator.json setup (`takt init`)
 │   ├── new.go               # Starter plan scaffolding from a goal (`takt new`)
 │   ├── preflight.go         # Environment, git, DAG, and context-budget checks
-│   ├── run.go               # Orchestration runner setup and execution loop
-│   ├── subcommands.go       # run, status, watch, clean, check, retry, approve-scope, inspect, resume, lint, plan-optimize
+│   ├── run.go               # Orchestration runner setup, two-tier locking, and event emitter
+│   ├── ready.go             # Disjoint ready-task selector (`takt ready`)
+│   ├── integrate.go         # Deferred worktree integration command (`takt integrate`)
+│   ├── events.go            # NDJSON event reader/follower (`takt events`)
+│   ├── mcp.go               # Stdio MCP server and config snippets (`takt mcp`)
+│   ├── subcommands.go       # run, status, watch, clean, check, retry, approve-scope, inspect, pause, resume, lint, plan-optimize
 │   └── doctor.go            # Runner, sandbox, git, and plan diagnostics (`takt doctor`)
 ├── plan.schema.json         # JSON Schema for .agents/PLAN.json
 ├── Makefile                 # Build, test, coverage, and release targets
@@ -20,13 +24,14 @@ takt/
 ├── skills/takt/SKILL.md     # Agent skill for authoring and running plans
 └── internal/
     ├── plan/                # Plan/RepoConfig loading (JSON/JSONC/YAML), schema, DAG checks, AST/context slicing, prompt builder
-    ├── vcs/                 # Git helpers, flock lock, worktree lifecycle, asset copy, allowlist inspection, rebase, prune
+    ├── vcs/                 # Git helpers, two-tier flock locks, worktree lifecycle, asset copy, allowlist inspection, rebase, prune
     ├── worker/              # WorkerAdapter registry, env sanitization, OS sandbox, rate limiter, loop detector
     ├── verifier/            # Cross-model read-only diff auditor and structured verdict parser
     ├── gate/                # Deterministic gate (multi-lang formatters, diff semantics, targeted_checks, wave_checks, shell syntax)
     ├── scheduler/           # Critical-path DAG priority scoring, retry/escalation loop, RunDAG and RunSingleTask
-    ├── telemetry/           # Execution summary, last-run.json, run ledger, log rotation/archiving, history.jsonl
-    └── ui/                  # Atomic status.json tracker and live --watch terminal table
+    ├── telemetry/           # Execution summary, last-run.json, run IDs, run ledger, log rotation/archiving, history.jsonl
+    ├── ui/                  # Event stream v2, tailer, atomic status.json, per-run task state aggregation, --watch table
+    └── mcp/                 # Stdlib JSON-RPC 2.0 MCP server adapter (tools, resources, client config snippets)
 ```
 
 ### Package dependencies
@@ -48,7 +53,7 @@ vcs (stdlib)          worker (stdlib)          verifier (vcs)
 ## 2. Execution lifecycle
 
 1. **Load config** (`plan.LoadPlanForRepo`): reads `.agents/PLAN.json` (supports `.json`, `.jsonc` with `//`/`/* */` comments and trailing commas, and `.yaml`/`.yml`; runtime updates write formatted JSON), merges defaults from `.agents/orchestrator.json`, and promotes `context_files` shared by 2+ tasks into `shared_context` (`plan.PromoteSharedContext`).
-2. **Lock** (`vcs.AcquireOrchestratorLock`): acquires a non-blocking `flock` on `.agents/.orchestrator.lock` to prevent concurrent runs from corrupting `PLAN.json` or `HEAD`.
+2. **Lock** (`internal/vcs/locks.go`): full-DAG runs hold `LOCK_EX|LOCK_NB` on `.agents/.orchestrator.lock`. Single-task runs (`--task <id>`) hold `LOCK_SH|LOCK_NB` on `.agents/.orchestrator.lock` plus `LOCK_EX|LOCK_NB` on `.agents/locks/task-<id>.lock` so multiple workers can run in parallel across processes. Short-lived `LOCK_EX` on `.agents/.state.lock` serializes `PLAN.json` patches, worktree creation, merges onto `feature_branch`, and `REVIEW.md` appends.
 3. **Preflight**: verifies runner availability (unless `--skip-worker`), clean working tree outside `.agents/`, `.worktrees/` ignored in git, valid `feature_branch`, `base_commit`, DAG validity, context budgets, and repo warnings (`.githooks/pre-commit`, missing `worktree_copies`, gitignored `//go:embed` assets when `go.mod` exists).
 4. **Schedule** (`scheduler.RunDAG` / `scheduler.RunSingleTask`): converts wave-only plans to a DAG (`plan.SynthesizeWaveDependencies`), ranks ready tasks by critical-path depth, fan-out, wave, and ID (`scheduler.SelectReadyDAGTasks`), skips tasks whose `writable_files` overlap active work, and lazily prepares worktrees (`vcs.PrepareWorktree` with `node_modules` symlinking and `worktree_copies`).
 5. **Execute & retry** (`scheduler.ExecuteTaskWithRetries`): runs up to 3 attempts with `thinking` escalation (`low` -> `medium` -> `high`) plus optional `escalation_model`, `fallback_runner`, or `escalation_chain`.
@@ -134,6 +139,9 @@ Schema: [`plan.schema.json`](../plan.schema.json). Supports `.json`, `.jsonc` (`
 | `--report` | `.agents/last-run.json` | Structured JSON run report path (empty disables) |
 | `--status` | `.agents/status.json` | Live atomic JSON progress path (empty disables) |
 | `--events` | `text` | Stdout progress format: `text` or `json` (NDJSON) |
+| `--run-id` | auto | Explicit run ID grouping concurrent single-task runs under `.agents/runs/<run-id>/` |
+| `--no-integrate` | `false` | Commit verified changes on `wt/<id>` without merging onto `feature_branch` |
+| `--events-file` | `""` | Optional extra NDJSON events output file path |
 | `--concurrency` | `3` | Max parallel tasks |
 | `--timeout` | `6m0s` | Default per-task timeout |
 | `--idle-timeout` | `2m0s` | Kill worker if no stdout JSON events arrive (`0` disables) |
@@ -163,7 +171,12 @@ Schema: [`plan.schema.json`](../plan.schema.json). Supports `.json`, `.jsonc` (`
 | `takt check [--plan path] [--task id] [--dry-run] [--json]` | Lint `PLAN.json` and run dry-run validation |
 | `takt lint [--plan path] [--json]` | Inspect schema, `writable_files` overlaps, missing checks, wide scopes, and critical path |
 | `takt plan-optimize [--plan path] [--write] [--json]` | Serialize overlapping `writable_files` via `depends_on` and compact waves |
-| `takt status [--status path] [--json]` | Print `.agents/status.json` snapshot |
+| `takt status [--status path] [--run-id id] [--json]` | Print `.agents/status.json` or aggregate `.agents/runs/<id>/tasks/*.json` with `process_alive` |
+| `takt ready [--plan path] [--concurrency N] [--json]` | List disjoint tasks eligible to dispatch concurrently |
+| `takt integrate <id> [--plan path] [--review path] [--commit-msg msg] [--run-id id] [--events fmt]` | Merge a `GATE_PASSED` task worktree under `.agents/.state.lock` |
+| `takt events [--run-id id] [--after seq] [--task id] [--limit N] [--follow] [--events-file path]` | Read or follow NDJSON events after a sequence cursor |
+| `takt pause` | Enqueue `pause` in `.agents/control.jsonl` |
+| `takt mcp [--repo path] [--lock-repo]` | Run `takt` as a stdlib stdio MCP server (`takt mcp config --client <name>`) |
 | `takt watch [--status path] [--interval sec]` | Watch `.agents/status.json` until completion (default `1s`) |
 | `takt clean [task-id] [--plan path] [--prune-stale]` | Clean worktree and `wt/<id>` branch, or prune stale worktrees |
 | `takt retry <id> [--reset] [--plan path]` | Reset `BLOCKED` or failed task to `TODO` (`--reset` clears `attempts` and `commit_hash`) |
@@ -181,6 +194,25 @@ Schema: [`plan.schema.json`](../plan.schema.json). Supports `.json`, `.jsonc` (`
 - **`.agents/` artifacts**:
   - `status.json`: live atomic snapshot for `--watch`.
   - `logs/<id>.log`: active worker JSONL logs (5 MB rotation).
+  - `runs/<run-id>/events.jsonl` & `tasks/<id>.json`: sequenced NDJSON event stream and per-task live state for concurrent single-task runs.
   - `runs/<run-id>/ledger.jsonl` & `logs/`: append-only run ledger and archived logs (retains last 20 runs).
+  - `locks/task-<id>.lock` & `.state.lock`: per-task exclusive locks and short-lived state/git critical-section lock.
   - `last-run.json`: latest run summary.
   - `history.jsonl`: cross-run history used by `--dry-run` (`[HIST]`) for `timeout`, `thinking`, `model`, and fail-fast hints.
+
+## 6. External orchestration and exit codes
+
+External harnesses can drive `takt` concurrently in two ways:
+
+1. **Direct CLI + NDJSON (no MCP):** poll `takt ready --json`, spawn one `takt run --task <id> --run-id <run-id> --events json --no-integrate` per task, observe progress via stdout or `takt events --run-id <run-id> --follow`, and merge sequentially with `takt integrate <id>`.
+2. **Stdio MCP adapter:** run `takt mcp --repo <path> --lock-repo` (print client config with `takt mcp config --client antigravity|claude|codex|cursor|opencode|generic`). Exposes 8 tools (`takt_check`, `takt_start`, `takt_run`, `takt_status`, `takt_events`, `takt_wait`, `takt_inspect`, `takt_control`) and 5 resource patterns (`takt://status`, `takt://plan`, `takt://events`, `takt://tasks/{id}/log`, `takt://tasks/{id}/diff`).
+
+Deterministic exit codes for `takt run` and `takt integrate`:
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Success (`DONE` or `GATE_PASSED`) |
+| `1` | Generic error |
+| `2` | Task reached `BLOCKED` |
+| `3` | Worker requested scope expansion (`NEED_FILE: <path>`) |
+| `4` | Integration failed (`INTEGRATE_FAILED`) |
