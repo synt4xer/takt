@@ -15,8 +15,6 @@ type ReadyTaskInfo struct {
 	DependsOn     []string `json:"depends_on,omitempty"`
 	Runner        string   `json:"runner,omitempty"`
 	Model         string   `json:"model,omitempty"`
-	Locked        bool     `json:"locked,omitempty"`
-	PID           int      `json:"pid,omitempty"`
 }
 
 // ReadyReport summarizes which tasks can start concurrently without overlapping writable_files.

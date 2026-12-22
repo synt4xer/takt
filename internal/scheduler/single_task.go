@@ -37,8 +37,6 @@ func RunSingleTask(
 	}
 
 	var planMu sync.Mutex
-	saver := plan.NewPlanSaver(cfg.PlanPath, 150*time.Millisecond)
-	defer func() { _ = saver.Close(nil) }()
 	limiter := worker.NewRateLimiter(cfg.Concurrency)
 	onClean := func(id string) {
 		if runID != "" {
@@ -316,7 +314,13 @@ func RunSingleTask(
 		}
 		if !cfg.NoIntegrate && len(p.WaveChecks) > 0 {
 			if err := gate.RunWaveChecksWithWriter(ctx, repoRoot, waveNum, p.WaveChecks, waveTasks, nil, cfg.logWriter()); err != nil {
+				if tracker != nil {
+					tracker.EmitWaveCheck(waveNum, "wave_checks", false, err.Error())
+				}
 				return err
+			}
+			if tracker != nil {
+				tracker.EmitWaveCheck(waveNum, "wave_checks", true, "")
 			}
 		}
 	}

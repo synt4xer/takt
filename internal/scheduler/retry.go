@@ -277,8 +277,17 @@ func executeTaskWithRetriesPhases(
 		planMu.Lock()
 		p.Tasks[taskIdx].Attempts = t.Attempts
 		p.Tasks[taskIdx].LastError = t.LastError
-		_ = markPlanDirty(saver, planPath, p)
+		attempts, lastErrText := t.Attempts, t.LastError
+		if cfg.TaskID == "" {
+			_ = markPlanDirty(saver, planPath, p)
+		}
 		planMu.Unlock()
+		if cfg.TaskID != "" {
+			_ = plan.PatchTaskStatusWithLock(planPath, repoRoot, t.ID, func(task *plan.Task) {
+				task.Attempts = attempts
+				task.LastError = lastErrText
+			})
+		}
 
 		var retryCtx string
 		if attempt >= 2 {
