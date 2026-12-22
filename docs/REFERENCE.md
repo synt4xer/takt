@@ -66,7 +66,7 @@ vcs (stdlib)          worker (stdlib)          verifier (vcs)
    - Auto-formats and syntax-checks changed files across Go (`gofmt -w`, `goimports -w`), TS/JS (`prettier`, `node --check`), Python (`ruff check --fix` + `ruff format` / `black`, `py_compile`), and Rust (`rustfmt`) via `gate.RunLanguageFormattersAndSyntax`.
    - Verifies test-diff coverage for Go, TS/JS, Python, and Rust (`gate.VerifyMultiLangDiffSemantics`, plus unreferenced new-function checks for Go) unless `non_testable: true`.
    - Runs `targeted_checks` (rejecting empty `go test` runs unless `non_testable: true`) and optional `verifier.RunCrossModelAudit` when `auditor_model` is set.
-7. **Integrate** (`vcs.IntegrateWorktree`): commits staged `changedFiles` in `.worktrees/<id>` (rolling back staged index on hook failure), merges `--ff-only` or cherry-picks onto `feature_branch`, archives logs, and cleans the worktree. On cherry-pick conflicts, `scheduler.ResolveMergeConflicts` snapshots conflicted files, runs a bounded `<id>-merge` micro-task (`thinking: "medium"`, capped at `2m`), verifies zero remaining markers, rejects out-of-scope edits/untracked files, and runs `targeted_checks`—rolling back on any failure.
+7. **Integrate** (`vcs.IntegrateWorktree`): commits staged `changedFiles` in `.worktrees/<id>` (rolling back staged index on hook failure), merges `--ff-only` or cherry-picks onto `feature_branch`, archives logs, and cleans the worktree. On cherry-pick conflicts, `scheduler.ResolveMergeConflicts` snapshots conflicted files, runs a bounded `<id>-merge` micro-task (`thinking: "medium"`, capped at `2m`), verifies zero remaining markers, rejects out-of-scope edits and untracked files, and runs `targeted_checks`. Any failure rolls back the merge.
 8. **Wave & final checks**: `gate.RunWaveChecks` runs asynchronously per completed wave (skipped when changes are non-code or covered by single-task `targeted_checks`). `final_checks` run sequentially after all tasks reach `DONE` unless `--skip-final` is set.
 
 ### Task statuses
@@ -113,9 +113,9 @@ Optional repo defaults merged when top-level `PLAN.json` fields are empty (gener
 }
 ```
 
-- **Extra repo fields**: `model`, `fallback_runner`, `fallback_model`, `escalation_chain`, `allow_main`, `policy` (`branch_pattern`, `forbidden_terms`, `commit_pattern`, `allow_main`), `context_pack` (`enabled`, `budget_bytes`, `max_files`).
-- **Custom runners**: user-level in `~/.config/takt/runners.json` (or `$TAKT_RUNNERS_CONFIG`), overridden by repo `runners`. `RunnerSpec` also supports `thinking_args`, `env`, `audit_args`, `sandbox_write_dirs`, `stdin_fallback`, `stdin_args`, `output_parser` (`text_paths`, `tool_paths`, `file_paths`, `error_paths`, `usage_path`), and `tool_guidance`.
-- **Built-in runners**: `pi`, `opencode`, `commandcode` (`cmd`), `kiro` (`kiro-cli`), `kilo` / `kilocode` (`kilo`), `cursor` (`cursor-agent`), `copilot` / `github-copilot` (`copilot`), `claude`, `codex`.
+- Extra repo fields: `model`, `fallback_runner`, `fallback_model`, `escalation_chain`, `allow_main`, `policy` (`branch_pattern`, `forbidden_terms`, `commit_pattern`, `allow_main`), `context_pack` (`enabled`, `budget_bytes`, `max_files`).
+- Custom runners: user-level config lives in `~/.config/takt/runners.json` (or `$TAKT_RUNNERS_CONFIG`) and is overridden by repo `runners`. `RunnerSpec` also supports `thinking_args`, `env`, `audit_args`, `sandbox_write_dirs`, `stdin_fallback`, `stdin_args`, `output_parser` (`text_paths`, `tool_paths`, `file_paths`, `error_paths`, `usage_path`), and `tool_guidance`.
+- Built-in runners: `pi`, `opencode`, `commandcode` (`cmd`), `kiro` (`kiro-cli`), `kilo` / `kilocode` (`kilo`), `cursor` (`cursor-agent`), `copilot` / `github-copilot` (`copilot`), `claude`, `codex`.
 
 ### `.agents/PLAN.json`
 
@@ -176,7 +176,7 @@ Schema: [`plan.schema.json`](../plan.schema.json). Supports `.json`, `.jsonc` (`
 | `takt integrate <id> [--plan path] [--review path] [--commit-msg msg] [--run-id id] [--events fmt]` | Merge a `GATE_PASSED` task worktree under `.agents/.state.lock` |
 | `takt events [--run-id id] [--after seq] [--task id] [--limit N] [--follow] [--events-file path]` | Read or follow NDJSON events after a sequence cursor |
 | `takt pause` | Enqueue `pause` in `.agents/control.jsonl` |
-| `takt mcp [--repo path] [--lock-repo]` | Run `takt` as a stdlib stdio MCP server (`takt mcp config --client <name>`) |
+| `takt mcp [--repo path] [--lock-repo]` | Run `takt` as a stdlib stdio MCP server (`--repo` pinning is always enforced; `--lock-repo` is a compatibility no-op; config snippets via `takt mcp config --client <name>`) |
 | `takt watch [--status path] [--interval sec]` | Watch `.agents/status.json` until completion (default `1s`) |
 | `takt clean [task-id] [--plan path] [--prune-stale]` | Clean worktree and `wt/<id>` branch, or prune stale worktrees |
 | `takt retry <id> [--reset] [--plan path]` | Reset `BLOCKED` or failed task to `TODO` (`--reset` clears `attempts` and `commit_hash`) |
@@ -187,11 +187,11 @@ Schema: [`plan.schema.json`](../plan.schema.json). Supports `.json`, `.jsonc` (`
 
 ## 5. Security, sandboxing, and artifacts
 
-- **Env hygiene** (`worker.SanitizeWorkerEnv`): strips host secrets (`DATABASE_URL`, `AWS_*`, `GCP_*`, `AZURE_*`, `STRIPE_*`, `*_SECRET`, `*_PASSWORD`, `*_PRIVATE_KEY`, `GITHUB_TOKEN`, `SSH_AUTH_SOCK`, etc.); passes only allowlisted toolchain/provider vars plus `AGY_RULES_EXCLUDE` and `AGY_RULES_FORCE_INLINE`.
-- **Symlink guard** (`vcs.CopyPathRecursive`): uses `os.Lstat`, caps depth at `32`, and rejects symlinks escaping source root.
-- **OS sandbox** (`worker.WrapSandboxCmd`): restricts writes to the worktree, temp dirs, and toolchain caches via `sandbox-exec` (macOS) or `bwrap` (Linux).
-- **Check cache** (`.takt/cache/`): caches passing `targeted_checks` and `wave_checks` by git `HEAD` + dirty/untracked SHA-256 + command (never caches failures; set `TAKT_NO_CHECK_CACHE=1` to bypass).
-- **`.agents/` artifacts**:
+- Env hygiene (`worker.SanitizeWorkerEnv`): strips host secrets (`DATABASE_URL`, `AWS_*`, `GCP_*`, `AZURE_*`, `STRIPE_*`, `*_SECRET`, `*_PASSWORD`, `*_PRIVATE_KEY`, `GITHUB_TOKEN`, `SSH_AUTH_SOCK`, etc.) and passes only allowlisted toolchain/provider vars plus `AGY_RULES_EXCLUDE` and `AGY_RULES_FORCE_INLINE`.
+- Symlink guard (`vcs.CopyPathRecursive`): uses `os.Lstat`, caps depth at `32`, and rejects symlinks escaping the source root.
+- OS sandbox (`worker.WrapSandboxCmd`): restricts writes to the worktree, temp dirs, and toolchain caches via `sandbox-exec` (macOS) or `bwrap` (Linux).
+- Check cache (`.takt/cache/`): caches passing `targeted_checks` and `wave_checks` by git `HEAD`, dirty/untracked SHA-256, and command. Failures are never cached; set `TAKT_NO_CHECK_CACHE=1` to bypass.
+- `.agents/` artifacts:
   - `status.json`: live atomic snapshot for `--watch`.
   - `logs/<id>.log`: active worker JSONL logs (5 MB rotation).
   - `runs/<run-id>/events.jsonl` & `tasks/<id>.json`: sequenced NDJSON event stream and per-task live state for concurrent single-task runs.
@@ -205,7 +205,10 @@ Schema: [`plan.schema.json`](../plan.schema.json). Supports `.json`, `.jsonc` (`
 External harnesses can drive `takt` concurrently in two ways:
 
 1. **Direct CLI + NDJSON (no MCP):** poll `takt ready --json`, spawn one `takt run --task <id> --run-id <run-id> --events json --no-integrate` per task, observe progress via stdout or `takt events --run-id <run-id> --follow`, and merge sequentially with `takt integrate <id>`.
-2. **Stdio MCP adapter:** run `takt mcp --repo <path> --lock-repo` (print client config with `takt mcp config --client antigravity|claude|codex|cursor|opencode|generic`). Exposes 8 tools (`takt_check`, `takt_start`, `takt_run`, `takt_status`, `takt_events`, `takt_wait`, `takt_inspect`, `takt_control`) and 5 resource patterns (`takt://status`, `takt://plan`, `takt://events`, `takt://tasks/{id}/log`, `takt://tasks/{id}/diff`).
+2. **Stdio MCP adapter:** run `takt mcp --repo <path>` (print client config with `takt mcp config --client antigravity|claude|codex|cursor|opencode|generic`). Repository pinning to `--repo` is always enforced; `--lock-repo` is kept as a compatibility no-op. It exposes 8 tools (`takt_check`, `takt_start`, `takt_run`, `takt_status`, `takt_events`, `takt_wait`, `takt_inspect`, `takt_control`) and 5 resource patterns (`takt://status`, `takt://plan`, `takt://events`, `takt://tasks/{id}/log`, `takt://tasks/{id}/diff`).
+   - On stdin EOF or read error, `Serve` cancels in-flight RPCs and background `takt_start` subprocesses.
+   - `resources/subscribe` and `resources/unsubscribe` are not supported and return `CodeMethodNotFound`.
+   - `takt_wait` does not poll external runs (`len(sessions) == 0`). It snapshots `AggregateRunStatus` immediately and returns `finished: false` with `timed_out: false` when `live.State == "running"` or `live.ActiveWorkers > 0`.
 
 Deterministic exit codes for `takt run --task <id>` and `takt integrate` (full-DAG `takt run` returns `1` on failure):
 

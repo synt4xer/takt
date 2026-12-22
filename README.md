@@ -10,9 +10,7 @@
 
 </div>
 
-**One orchestrator. Any coding agent. Verified before merge.**
-
-`takt` is a *runner-agnostic orchestrator*. Executes multi-task plans from `.agents/PLAN.json` using the CLI coding agents you already have installed. Every task runs in an isolated `git worktree`, passes deterministic checks, and merges onto your feature branch.
+`takt` is a runner-agnostic orchestrator for multi-task plans in `.agents/PLAN.json`. It drives the CLI coding agents you already have installed, runs each task in an isolated `git worktree`, verifies changes with deterministic checks, and merges passing commits onto your feature branch.
 
 ## Why takt
 
@@ -20,7 +18,7 @@
 | --- | --- |
 | Tied to a single agent CLI | Works with 9 built-in runners plus custom `runners.json`, per-task overrides, and automatic fallbacks |
 | Parallel workers collide in one repo | Each task runs in its own `git worktree`, scheduled by dependencies and blocked from touching the same files |
-| Merge relies on agent self-reports | Deterministic gates: `writable_files` allowlists, auto-detected formatters & test-diff checks (Go, TS/JS, Python, Rust, etc.), cached `targeted_checks`, and `auditor_runner` |
+| Merge relies on agent self-reports | Deterministic gates: `writable_files` allowlists, formatters, test-diff checks (Go, TS/JS, Python, Rust, etc.), cached `targeted_checks`, and `auditor_runner` |
 | Crash means starting over | Resumable runs (`retry`, `approve-scope`, `resume`) plus automatic `429` backoff and escalation |
 | Full host env exposed to agents | Strips common host secrets and supports `--sandbox` (`sandbox-exec` / `bwrap`) |
 | Unreadable mixed stdout logs | Live `--watch` TUI, `takt inspect`, and structured JSON status/event outputs |
@@ -45,10 +43,10 @@ When `--runner` and `runner` are omitted, `takt` picks the first installed built
 
 ## How it works
 
-1. **Preflight & optimize:** Validate runners, scopes, and DAGs before execution with `takt doctor`, `takt check`, `takt lint`, `takt plan-optimize`, and `--dry-run` (using `.agents/history.jsonl` to recommend timeouts, models, and bottlenecks).
-2. **Schedule & isolate:** Rank ready DAG or wave tasks by critical-path depth and downstream fan-out up to `--concurrency`, skipping `writable_files` overlaps and running each task in its own `.worktrees/<id>` sandbox.
-3. **Execute & recover:** Escalate `thinking` (`low` to `medium` to `high`) and switch models or runners on retry with cache-friendly prompt prefixes, auto-reset corrupted worktrees or inject structured diagnostics, and back off automatically on HTTP `429` or quota errors.
-4. **Gate & integrate:** Before merging onto `feature_branch`, block `.agents/` edits and out-of-scope files, run auto-detected formatters, test-diff checks (Go, TS/JS, Python, Rust, etc.), `targeted_checks`, and optional `auditor_runner` reviews—then run `wave_checks` (skipping redundant ones) and `final_checks` after integration.
+1. **Preflight and optimize.** Before execution, validate runners, scopes, and DAGs with `takt doctor`, `takt check`, `takt lint`, `takt plan-optimize`, and `--dry-run`. Historical runs in `.agents/history.jsonl` inform timeout, model, and bottleneck hints.
+2. **Schedule and isolate.** Ready DAG or wave tasks are ranked by critical-path depth and downstream fan-out up to `--concurrency`. Tasks with overlapping `writable_files` are deferred, and each active task runs inside its own `.worktrees/<id>` sandbox.
+3. **Execute and recover.** Retries escalate `thinking` (`low` to `medium` to `high`) and switch models or runners using cache-friendly prompt prefixes. Corrupted worktrees are auto-reset, surgical failures receive structured diagnostics, and HTTP `429` or quota errors trigger automatic backoff.
+4. **Gate and integrate.** Before merging onto `feature_branch`, `takt` blocks `.agents/` edits and out-of-scope files, then runs auto-detected formatters, test-diff checks (Go, TS/JS, Python, Rust, etc.), `targeted_checks`, and optional `auditor_runner` reviews. After integration, it runs `wave_checks` (skipping redundant ones) and `final_checks`.
 
 ## Quick start
 
@@ -99,10 +97,10 @@ takt integrate T1
 
 # MCP: print client config snippet and run the stdio server
 takt mcp config --client antigravity --repo /path/to/repo
-takt mcp --repo /path/to/repo --lock-repo
+takt mcp --repo /path/to/repo
 ```
 
-See [`docs/REFERENCE.md`](./docs/REFERENCE.md) for Event Stream v2 fields, lock hierarchy, MCP tools, and exit codes (`0` ok, `1` error, `2` blocked, `3` scope expansion, `4` integrate failed).
+Repository pinning to `--repo` is always enforced (`--lock-repo` is a compatibility no-op). See [`docs/REFERENCE.md`](./docs/REFERENCE.md) for Event Stream v2 fields, lock hierarchy, MCP tools, and exit codes (`0` ok, `1` error, `2` blocked, `3` scope expansion, `4` integrate failed).
 
 ## Documentation
 
