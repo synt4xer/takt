@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"text/tabwriter"
@@ -16,15 +17,22 @@ import (
 	"github.com/synt4xer/takt/internal/worker"
 )
 
-// TaskLiveStatus captures per-task status for .agents/status.json and -watch TUI.
+// TaskLiveStatus captures per-task status for .agents/status.json, per-run task files, and -watch TUI.
 type TaskLiveStatus struct {
 	ID            string               `json:"id"`
+	RunID         string               `json:"run_id,omitempty"`
+	PID           int                  `json:"pid,omitempty"`
 	Wave          int                  `json:"wave"`
 	Status        string               `json:"status"`
 	Phase         string               `json:"phase,omitempty"`
 	Attempt       int                  `json:"attempt"`
 	MaxAttempts   int                  `json:"max_attempts"`
 	Thinking      string               `json:"thinking,omitempty"`
+	Runner        string               `json:"runner,omitempty"`
+	Model         string               `json:"model,omitempty"`
+	CommitHash    string               `json:"commit_hash,omitempty"`
+	LastError     string               `json:"last_error,omitempty"`
+	NeedFile      string               `json:"need_file,omitempty"`
 	LastMilestone string               `json:"last_milestone,omitempty"`
 	LogTail       string               `json:"log_tail,omitempty"`
 	Usage         *worker.UsageMetrics `json:"usage,omitempty"`
@@ -33,14 +41,108 @@ type TaskLiveStatus struct {
 	UpdatedAt     string               `json:"updated_at"`
 }
 
-// LiveStatus represents the full status snapshot written to .agents/status.json.
+// LiveStatus represents the full status snapshot written to .agents/status.json
+// or aggregated from .agents/runs/<run_id>/tasks/*.json.
 type LiveStatus struct {
+	RunID         string           `json:"run_id,omitempty"`
+	PID           int              `json:"pid,omitempty"`
+	Mode          string           `json:"mode,omitempty"`
+	State         string           `json:"state,omitempty"`
+	ActiveWorkers int              `json:"active_workers,omitempty"`
+	ProcessAlive  bool             `json:"process_alive,omitempty"`
 	FeatureBranch string           `json:"feature_branch"`
 	StartedAt     string           `json:"started_at"`
 	UpdatedAt     string           `json:"updated_at"`
 	Paused        bool             `json:"paused,omitempty"`
 	Bottleneck    string           `json:"bottleneck,omitempty"`
 	Tasks         []TaskLiveStatus `json:"tasks"`
+}
+
+// AggregateRunStatus builds a LiveStatus snapshot by reading every task JSON file
+// inside <runDir>/tasks.
+func AggregateRunStatus(runDir, featureBranch string) (LiveStatus, error) {
+	tasksDir := filepath.Join(runDir, "tasks")
+	entries, err := os.ReadDir(tasksDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return LiveStatus{
+				RunID:         filepath.Base(runDir),
+				FeatureBranch: featureBranch,
+				Tasks:         []TaskLiveStatus{},
+			}, nil
+		}
+		return LiveStatus{}, fmt.Errorf("read run tasks dir %q: %w", tasksDir, err)
+	}
+
+	var tasks []TaskLiveStatus
+	phaseTotals := make(map[string]float64)
+	var earliestStart, latestUpdate string
+	active := 0
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		data, readErr := os.ReadFile(filepath.Join(tasksDir, e.Name()))
+		if readErr != nil {
+			continue
+		}
+		var t TaskLiveStatus
+		if json.Unmarshal(data, &t) != nil {
+			continue
+		}
+		tasks = append(tasks, t)
+		if t.Status == "IN_PROGRESS" {
+			active++
+		}
+		if t.StartedAt != "" && (earliestStart == "" || t.StartedAt < earliestStart) {
+			earliestStart = t.StartedAt
+		}
+		if t.UpdatedAt != "" && (latestUpdate == "" || t.UpdatedAt > latestUpdate) {
+			latestUpdate = t.UpdatedAt
+		}
+		for ph, sec := range t.PhaseElapsed {
+			phaseTotals[ph] += sec
+		}
+	}
+	sort.Slice(tasks, func(i, j int) bool {
+		if tasks[i].Wave != tasks[j].Wave {
+			return tasks[i].Wave < tasks[j].Wave
+		}
+		return tasks[i].ID < tasks[j].ID
+	})
+
+	state := "running"
+	switch {
+	case len(tasks) == 0:
+		state = "unknown"
+	case active > 0:
+		state = "running"
+	case AllStatusTasksTerminal(tasks):
+		hasBlocked := false
+		for _, t := range tasks {
+			if t.Status == "BLOCKED" {
+				hasBlocked = true
+				break
+			}
+		}
+		if hasBlocked {
+			state = "blocked"
+		} else {
+			state = "completed"
+		}
+	}
+
+	return LiveStatus{
+		RunID:         filepath.Base(runDir),
+		Mode:          "single_task",
+		State:         state,
+		ActiveWorkers: active,
+		FeatureBranch: featureBranch,
+		StartedAt:     earliestStart,
+		UpdatedAt:     latestUpdate,
+		Bottleneck:    ComputePhaseBottleneck(phaseTotals),
+		Tasks:         tasks,
+	}, nil
 }
 
 // ComputePhaseBottleneck returns a concise "<phase> (<pct>%)" summary for the slowest phase.
