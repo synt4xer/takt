@@ -276,13 +276,19 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		live, _ := ui.AggregateRunStatus(telemetry.RunDir(s.repoRoot, runID), "")
 		exitCode := 0
 		finished := true
-		for _, sess := range sessions {
-			done, code, _, _ := sess.ExitInfo()
-			if !done {
+		if len(sessions) == 0 {
+			if live.State == "running" || live.ActiveWorkers > 0 {
 				finished = false
 			}
-			if exitCode == 0 && code != 0 {
-				exitCode = code
+		} else {
+			for _, sess := range sessions {
+				done, code, _, _ := sess.ExitInfo()
+				if !done {
+					finished = false
+				}
+				if exitCode == 0 && code != 0 {
+					exitCode = code
+				}
 			}
 		}
 		return JSONToolResult(map[string]any{

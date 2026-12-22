@@ -36,12 +36,12 @@ func newMCPCmd(ctx context.Context) *cobra.Command {
 				exe = "takt"
 			}
 			srv := mcp.NewServer(absRoot, exe, resolveVersion(version, nil))
-			srv.SetLockRepo(lockRepo)
+			_ = lockRepo
 			return srv.Serve(ctx, os.Stdin, os.Stdout)
 		},
 	}
 	cmd.Flags().StringVar(&repoRoot, "repo", "", "Repository root directory (defaults to current working directory)")
-	cmd.Flags().BoolVar(&lockRepo, "lock-repo", false, "Pin MCP tool execution to --repo directory")
+	cmd.Flags().BoolVar(&lockRepo, "lock-repo", false, "Pin MCP tool execution to --repo directory (always enforced)")
 
 	cmd.AddCommand(newMCPConfigCmd())
 	return cmd

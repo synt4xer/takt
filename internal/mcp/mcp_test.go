@@ -132,6 +132,12 @@ func TestMCPInitializeToolsResourcesAndEvents(t *testing.T) {
 		t.Fatalf("expected error for invalid task ID in resource URI")
 	}
 
+	send(`{"jsonrpc":"2.0","id":7,"method":"resources/subscribe","params":{"uri":"takt://status"}}`)
+	subRes := recv()
+	if subRes.Error == nil || subRes.Error.Code != CodeMethodNotFound {
+		t.Fatalf("expected CodeMethodNotFound for resources/subscribe, got %+v", subRes)
+	}
+
 	_ = inW.Close()
 	if err := <-done; err != nil {
 		t.Fatalf("Serve error: %v", err)
@@ -207,7 +213,6 @@ func TestMCPValidationControlRunAndConcurrentPing(t *testing.T) {
 	}
 
 	srv := NewServer(repo, script, "test")
-	srv.SetLockRepo(true)
 
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
@@ -304,5 +309,79 @@ func TestMCPValidationControlRunAndConcurrentPing(t *testing.T) {
 	_ = inW.Close()
 	if err := <-done; err != nil {
 		t.Fatalf("Serve error: %v", err)
+	}
+}
+
+func TestMCPWaitExternalActiveRun(t *testing.T) {
+	repo := t.TempDir()
+	tasksDir := filepath.Join(telemetry.RunDir(repo, "ext-active"), "tasks")
+	if err := os.MkdirAll(tasksDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tasksDir, "T1.json"), []byte(`{"id":"T1","status":"IN_PROGRESS"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(repo, "takt", "test")
+	res := srv.callTool(context.Background(), "takt_wait", json.RawMessage(`{"run_id":"ext-active","timeout_sec":1}`))
+	if res.IsError || len(res.Content) == 0 {
+		t.Fatalf("takt_wait failed: %+v", res)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(res.Content[0].Text), &payload); err != nil {
+		t.Fatalf("unmarshal payload: %v", err)
+	}
+	if finished, ok := payload["finished"].(bool); !ok || finished {
+		t.Fatalf("expected finished=false for active external run, got %v (payload=%s)", payload["finished"], res.Content[0].Text)
+	}
+}
+
+func TestMCPServeCancelsBackgroundSubprocessOnEOF(t *testing.T) {
+	repo := t.TempDir()
+	marker := filepath.Join(repo, "leaked")
+	script := filepath.Join(repo, "fake-takt.sh")
+	body := "#!/bin/sh\nsleep 1\necho leaked > \"" + marker + "\"\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(repo, script, "test")
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.Serve(context.Background(), inR, outW)
+		_ = outW.Close()
+	}()
+
+	if _, err := io.WriteString(inW, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"takt_start","arguments":{"run_id":"r-eof","task_id":"T1"}}}`+"\n"); err != nil {
+		t.Fatalf("write takt_start: %v", err)
+	}
+	scanner := bufio.NewScanner(outR)
+	if !scanner.Scan() {
+		t.Fatalf("expected takt_start response, err=%v", scanner.Err())
+	}
+
+	_ = inW.Close()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Serve error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Serve did not exit promptly after stdin EOF")
+	}
+
+	sess, ok := srv.sessions.Get("r-eof")
+	if !ok {
+		t.Fatal("expected session r-eof to be recorded")
+	}
+	select {
+	case <-sess.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("background takt_start subprocess was not canceled on stdin EOF")
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("background subprocess survived stdin EOF and wrote marker file")
 	}
 }
