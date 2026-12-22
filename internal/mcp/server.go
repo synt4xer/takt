@@ -18,17 +18,9 @@ import (
 type Server struct {
 	repoRoot string
 	version  string
-	lockRepo bool
 	sessions *SessionManager
 
 	writeMu sync.Mutex
-	subMu   sync.Mutex
-	subs    map[string]bool
-}
-
-// SetLockRepo configures strict repository containment for plan paths.
-func (s *Server) SetLockRepo(locked bool) {
-	s.lockRepo = locked
 }
 
 // NewServer creates an MCP server bound to repoRoot using exePath for subprocesses.
@@ -40,19 +32,20 @@ func NewServer(repoRoot, exePath, version string) *Server {
 		repoRoot: repoRoot,
 		version:  version,
 		sessions: NewSessionManager(exePath, repoRoot),
-		subs:     make(map[string]bool),
 	}
 }
 
 // Serve reads newline-delimited JSON-RPC 2.0 messages from in and writes responses to out.
 func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
+	runCtx, cancel := context.WithCancel(ctx)
 	scanner := bufio.NewScanner(in)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	var wg sync.WaitGroup
 	defer wg.Wait()
+	defer cancel()
 
 	for scanner.Scan() {
-		if ctx.Err() != nil {
+		if runCtx.Err() != nil {
 			return nil
 		}
 		line := scanner.Bytes()
@@ -72,16 +65,16 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 			continue
 		}
 		if req.Method == "initialize" {
-			s.writeResponse(out, s.handleRequest(ctx, req))
+			s.writeResponse(out, s.handleRequest(runCtx, req))
 			continue
 		}
 		wg.Add(1)
 		go func(r Request) {
 			defer wg.Done()
-			s.writeResponse(out, s.handleRequest(ctx, r))
+			s.writeResponse(out, s.handleRequest(runCtx, r))
 		}(req)
 	}
-	if err := scanner.Err(); err != nil && ctx.Err() == nil {
+	if err := scanner.Err(); err != nil && runCtx.Err() == nil {
 		return err
 	}
 	return nil
@@ -154,30 +147,6 @@ func (s *Server) handleRequest(ctx context.Context, req Request) Response {
 			}
 		}
 		return Response{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"contents": contents}}
-
-	case "resources/subscribe":
-		var params struct {
-			URI string `json:"uri"`
-		}
-		if err := json.Unmarshal(req.Params, &params); err != nil || params.URI == "" {
-			return Response{JSONRPC: "2.0", ID: req.ID, Error: &RPCError{Code: CodeInvalidParams, Message: "uri is required"}}
-		}
-		s.subMu.Lock()
-		s.subs[params.URI] = true
-		s.subMu.Unlock()
-		return Response{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}}
-
-	case "resources/unsubscribe":
-		var params struct {
-			URI string `json:"uri"`
-		}
-		if err := json.Unmarshal(req.Params, &params); err != nil || params.URI == "" {
-			return Response{JSONRPC: "2.0", ID: req.ID, Error: &RPCError{Code: CodeInvalidParams, Message: "uri is required"}}
-		}
-		s.subMu.Lock()
-		delete(s.subs, params.URI)
-		s.subMu.Unlock()
-		return Response{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}}
 
 	default:
 		return Response{
