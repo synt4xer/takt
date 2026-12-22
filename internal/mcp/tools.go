@@ -140,6 +140,9 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 	case "takt_check":
 		cmdArgs := []string{"check"}
 		if p := strArg(args, "plan"); p != "" {
+			if err := s.validatePlanPath(p); err != nil {
+				return ErrorToolResult(err)
+			}
 			cmdArgs = append(cmdArgs, "--plan", p)
 		}
 		out, err := s.runSubcommand(ctx, cmdArgs...)
@@ -153,7 +156,7 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		if err != nil {
 			return ErrorToolResult(err)
 		}
-		sess, err := s.sessions.Start(context.Background(), runID, taskID, cmdArgs)
+		sess, err := s.sessions.Start(ctx, runID, taskID, cmdArgs)
 		if err != nil {
 			return ErrorToolResult(err)
 		}
@@ -219,7 +222,11 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		if err := telemetry.ValidateRunID(runID); err != nil {
 			return ErrorToolResult(err)
 		}
-		after := uint64(intArg(args, "after", 0))
+		afterInt := intArg(args, "after", 0)
+		if afterInt < 0 {
+			return ErrorToolResult(fmt.Errorf("after must be >= 0, got %d", afterInt))
+		}
+		after := uint64(afterInt)
 		limit := intArg(args, "limit", 100)
 		taskID := strArg(args, "task_id")
 		if taskID != "" {
@@ -238,28 +245,45 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		if err := telemetry.ValidateRunID(runID); err != nil {
 			return ErrorToolResult(err)
 		}
-		after := uint64(intArg(args, "after", 0))
+		afterInt := intArg(args, "after", 0)
+		if afterInt < 0 {
+			return ErrorToolResult(fmt.Errorf("after must be >= 0, got %d", afterInt))
+		}
+		after := uint64(afterInt)
 		timeoutSec := intArg(args, "timeout_sec", 60)
 		if timeoutSec <= 0 {
 			timeoutSec = 60
 		}
-		sess, ok := s.sessions.Get(runID)
+		sessions := s.sessions.All(runID)
 		timedOut := false
-		if ok {
-			select {
-			case <-sess.Done():
-			case <-time.After(time.Duration(timeoutSec) * time.Second):
-				timedOut = true
-			case <-ctx.Done():
-				timedOut = true
+		if len(sessions) > 0 {
+			timer := time.NewTimer(time.Duration(timeoutSec) * time.Second)
+			defer timer.Stop()
+			for _, sess := range sessions {
+				select {
+				case <-sess.Done():
+				case <-timer.C:
+					timedOut = true
+				case <-ctx.Done():
+					timedOut = true
+				}
+				if timedOut {
+					break
+				}
 			}
 		}
 		events, cursor, _ := ui.ReadEvents(telemetry.RunEventsPath(s.repoRoot, runID), after, "", 200)
 		live, _ := ui.AggregateRunStatus(telemetry.RunDir(s.repoRoot, runID), "")
 		exitCode := 0
-		finished := !ok
-		if ok {
-			finished, exitCode, _, _ = sess.ExitInfo()
+		finished := true
+		for _, sess := range sessions {
+			done, code, _, _ := sess.ExitInfo()
+			if !done {
+				finished = false
+			}
+			if exitCode == 0 && code != 0 {
+				exitCode = code
+			}
 		}
 		return JSONToolResult(map[string]any{
 			"run_id":    runID,
@@ -278,6 +302,9 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		}
 		cmdArgs := []string{"inspect", taskID}
 		if p := strArg(args, "plan"); p != "" {
+			if err := s.validatePlanPath(p); err != nil {
+				return ErrorToolResult(err)
+			}
 			cmdArgs = append(cmdArgs, "--plan", p)
 		}
 		if n := intArg(args, "lines", 0); n > 0 {
@@ -304,6 +331,11 @@ func (s *Server) handleControlTool(ctx context.Context, args map[string]any) Too
 	action := strings.ToLower(strings.TrimSpace(strArg(args, "action")))
 	taskID := strArg(args, "task_id")
 	planPath := strArg(args, "plan")
+	if planPath != "" {
+		if err := s.validatePlanPath(planPath); err != nil {
+			return ErrorToolResult(err)
+		}
+	}
 
 	switch action {
 	case "pause":
@@ -378,6 +410,9 @@ func (s *Server) buildRunArgs(args map[string]any) (runID string, taskID string,
 	}
 	cmdArgs = []string{"run", "--events", "json", "--run-id", runID}
 	if p := strArg(args, "plan"); p != "" {
+		if err = s.validatePlanPath(p); err != nil {
+			return "", "", nil, err
+		}
 		cmdArgs = append(cmdArgs, "--plan", p)
 	}
 	if taskID = strArg(args, "task_id"); taskID != "" {
@@ -396,6 +431,29 @@ func (s *Server) buildRunArgs(args map[string]any) (runID string, taskID string,
 		cmdArgs = append(cmdArgs, "--no-integrate")
 	}
 	return runID, taskID, cmdArgs, nil
+}
+
+func (s *Server) validatePlanPath(p string) error {
+	if p == "" {
+		return nil
+	}
+	absRoot, err := filepath.Abs(s.repoRoot)
+	if err != nil {
+		return fmt.Errorf("resolve repo root: %w", err)
+	}
+	target := p
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(absRoot, target)
+	}
+	absTarget, err := filepath.Abs(target)
+	if err != nil {
+		return fmt.Errorf("resolve plan path %q: %w", p, err)
+	}
+	rel, err := filepath.Rel(absRoot, absTarget)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("plan path %q escapes repository root", p)
+	}
+	return nil
 }
 
 func (s *Server) runSubcommand(ctx context.Context, args ...string) (string, error) {

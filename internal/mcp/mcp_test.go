@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/synt4xer/takt/internal/telemetry"
 	"github.com/synt4xer/takt/internal/ui"
@@ -74,6 +75,11 @@ func TestMCPInitializeToolsResourcesAndEvents(t *testing.T) {
 	initMap, _ := initResp.Result.(map[string]any)
 	if initMap["protocolVersion"] != "2025-03-26" {
 		t.Fatalf("protocolVersion = %v, want 2025-03-26", initMap["protocolVersion"])
+	}
+	caps, _ := initMap["capabilities"].(map[string]any)
+	resCaps, _ := caps["resources"].(map[string]any)
+	if sub, ok := resCaps["subscribe"].(bool); ok && sub {
+		t.Fatalf("capabilities.resources should not advertise subscribe:true, got %+v", resCaps)
 	}
 
 	// Notification produces no response.
@@ -144,5 +150,159 @@ func TestConfigSnippets(t *testing.T) {
 	}
 	if _, err := ConfigSnippet("unknown", "takt", ""); err == nil {
 		t.Fatal("expected error for unknown client")
+	}
+}
+
+func TestMCPSessionManagerRaceAndMultipleSessionsPerRunID(t *testing.T) {
+	repo := t.TempDir()
+	script := filepath.Join(repo, "fake-takt.sh")
+	body := "#!/bin/sh\necho err-line-1 >&2\nsleep 0.05\necho err-line-2 >&2\nexit 0\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := NewSessionManager(script, repo)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	s1, err := mgr.Start(ctx, "shared-run", "T1", nil)
+	if err != nil {
+		t.Fatalf("Start s1: %v", err)
+	}
+	s2, err := mgr.Start(ctx, "shared-run", "T2", nil)
+	if err != nil {
+		t.Fatalf("Start s2: %v", err)
+	}
+
+	// Poll ExitInfo while subprocesses write stderr concurrently.
+	for {
+		f1, _, _, _ := s1.ExitInfo()
+		f2, _, _, _ := s2.ExitInfo()
+		if f1 && f2 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	all := mgr.All("shared-run")
+	if len(all) != 2 {
+		t.Fatalf("All(shared-run) len = %d, want 2", len(all))
+	}
+	latest, ok := mgr.Get("shared-run")
+	if !ok || latest.TaskID != "T2" {
+		t.Fatalf("Get(shared-run) = (%+v, %v), want T2", latest, ok)
+	}
+	_, code, stderr, err := s1.ExitInfo()
+	if err != nil || code != 0 || !strings.Contains(stderr, "err-line-2") {
+		t.Fatalf("s1 ExitInfo = (code=%d stderr=%q err=%v)", code, stderr, err)
+	}
+}
+
+func TestMCPValidationControlRunAndConcurrentPing(t *testing.T) {
+	repo := t.TempDir()
+	script := filepath.Join(repo, "fake-takt.sh")
+	body := "#!/bin/sh\nif [ \"$1\" = \"run\" ]; then\n  sleep 0.15\n  exit 0\nfi\necho \"ok $@\"\nexit 0\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(repo, script, "test")
+	srv.SetLockRepo(true)
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.Serve(ctx, inR, outW)
+		_ = outW.Close()
+	}()
+
+	send := func(line string) {
+		t.Helper()
+		if _, err := io.WriteString(inW, line+"\n"); err != nil {
+			t.Fatalf("write request: %v", err)
+		}
+	}
+	scanner := bufio.NewScanner(outR)
+	recv := func() Response {
+		t.Helper()
+		if !scanner.Scan() {
+			t.Fatalf("unexpected EOF reading response (err=%v)", scanner.Err())
+		}
+		var resp Response
+		if err := json.Unmarshal(scanner.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal response %q: %v", scanner.Text(), err)
+		}
+		return resp
+	}
+	isToolError := func(resp Response) bool {
+		b, _ := json.Marshal(resp.Result)
+		return strings.Contains(string(b), `"isError":true`)
+	}
+
+	// Negative after cursor rejected.
+	send(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"takt_events","arguments":{"run_id":"r1","after":-1}}}`)
+	if r := recv(); !isToolError(r) {
+		t.Fatalf("expected isError for negative after in takt_events, got %+v", r)
+	}
+	send(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"takt_wait","arguments":{"run_id":"r1","after":-5}}}`)
+	if r := recv(); !isToolError(r) {
+		t.Fatalf("expected isError for negative after in takt_wait, got %+v", r)
+	}
+
+	// Plan path traversal rejected.
+	for id, tc := range []struct {
+		name string
+		args string
+	}{
+		{"takt_check", `{"plan":"../outside.json"}`},
+		{"takt_inspect", `{"task_id":"T1","plan":"/etc/passwd"}`},
+		{"takt_control", `{"action":"retry","task_id":"T1","plan":"../outside.json"}`},
+		{"takt_start", `{"run_id":"r-bad","plan":"../outside.json"}`},
+	} {
+		send(`{"jsonrpc":"2.0","id":` + string(rune('3'+id)) + `,"method":"tools/call","params":{"name":"` + tc.name + `","arguments":` + tc.args + `}}`)
+		if r := recv(); !isToolError(r) {
+			t.Fatalf("expected isError for plan traversal in %s, got %+v", tc.name, r)
+		}
+	}
+
+	// Control pause/resume.
+	send(`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"takt_control","arguments":{"action":"pause"}}}`)
+	if r := recv(); r.Error != nil || isToolError(r) {
+		t.Fatalf("pause failed: %+v", r)
+	}
+	send(`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"takt_control","arguments":{"action":"resume"}}}`)
+	if r := recv(); r.Error != nil || isToolError(r) {
+		t.Fatalf("resume failed: %+v", r)
+	}
+
+	// Start background run and ensure ping returns before takt_wait completes.
+	send(`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"takt_start","arguments":{"run_id":"r-bg","task_id":"T1"}}}`)
+	if r := recv(); r.Error != nil || isToolError(r) {
+		t.Fatalf("takt_start failed: %+v", r)
+	}
+	send(`{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"takt_wait","arguments":{"run_id":"r-bg","timeout_sec":5}}}`)
+	send(`{"jsonrpc":"2.0","id":14,"method":"ping"}`)
+	first := recv()
+	second := recv()
+	gotIDs := string(first.ID) + "," + string(second.ID)
+	if !strings.Contains(gotIDs, "13") || !strings.Contains(gotIDs, "14") {
+		t.Fatalf("expected responses for 13 and 14, got %s", gotIDs)
+	}
+	if string(first.ID) != "14" {
+		t.Fatalf("expected ping (14) to finish before takt_wait (13), got first=%s", string(first.ID))
+	}
+
+	// Synchronous takt_run.
+	send(`{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"takt_run","arguments":{"run_id":"r-sync","task_id":"T2"}}}`)
+	if r := recv(); r.Error != nil || isToolError(r) {
+		t.Fatalf("takt_run failed: %+v", r)
+	}
+
+	_ = inW.Close()
+	if err := <-done; err != nil {
+		t.Fatalf("Serve error: %v", err)
 	}
 }
