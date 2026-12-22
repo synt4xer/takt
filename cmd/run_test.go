@@ -324,8 +324,14 @@ func TestRunWithDepsJSONEventsKeepsStdoutCleanNDJSON(t *testing.T) {
 		if err := json.Unmarshal([]byte(line), &ev); err != nil {
 			t.Fatalf("stdout line is not valid NDJSON: %q: %v", line, err)
 		}
-		if ev.Type == "" || ev.TaskID == "" {
+		switch ev.Type {
+		case ui.EventRunStarted, ui.EventRunFinished, ui.EventWaveCheck, ui.EventFinalCheck, ui.EventPaused, ui.EventResumed:
+		case "":
 			t.Fatalf("unexpected progress event payload: %+v", ev)
+		default:
+			if ev.TaskID == "" {
+				t.Fatalf("unexpected progress event payload: %+v", ev)
+			}
 		}
 	}
 	for _, marker := range []string{"==>", "Execution Summary", "[DONE]", "[START]", "Running final_checks"} {

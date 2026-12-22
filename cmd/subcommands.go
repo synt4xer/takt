@@ -14,6 +14,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/synt4xer/takt/internal/plan"
 	"github.com/synt4xer/takt/internal/scheduler"
+	"github.com/synt4xer/takt/internal/telemetry"
 	"github.com/synt4xer/takt/internal/ui"
 	"github.com/synt4xer/takt/internal/vcs"
 	"github.com/synt4xer/takt/internal/worker"
@@ -360,11 +361,42 @@ func runResume(ctx context.Context, out io.Writer, cfg Config) error {
 	return runResumeWithDeps(ctx, out, cfg, defaultSubcommandDeps())
 }
 
+func newPauseCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "pause",
+		Short: "Enqueue a pause command for the active orchestrator run",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			repoRoot, err := os.Getwd()
+			if err != nil {
+				return fmt.Errorf("getwd: %w", err)
+			}
+			if err := scheduler.AppendControlCommand(repoRoot, scheduler.ControlCommand{Action: scheduler.ControlActionPause}); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "[PAUSE] queued in %s\n", scheduler.ControlFilePath(repoRoot))
+			return nil
+		},
+	}
+}
+
 func runResumeWithDeps(ctx context.Context, out io.Writer, cfg Config, deps subcommandDeps) error {
 	repoRoot, err := deps.getwd()
 	if err != nil {
 		return fmt.Errorf("getwd: %w", err)
 	}
+	unlock, lockErr := vcs.AcquireOrchestratorLock(repoRoot)
+	if lockErr != nil {
+		if deps.appendControl == nil {
+			deps.appendControl = scheduler.AppendControlCommand
+		}
+		if cerr := deps.appendControl(repoRoot, scheduler.ControlCommand{Action: scheduler.ControlActionResume}); cerr != nil {
+			return fmt.Errorf("orchestrator busy: %w (enqueue resume: %v)", lockErr, cerr)
+		}
+		fmt.Fprintf(out, "[RESUME] queued (orchestrator busy) in %s\n", scheduler.ControlFilePath(repoRoot))
+		return nil
+	}
+	unlock()
 	p, err := deps.loadPlan(repoRoot, cfg.PlanPath)
 	if err != nil {
 		return err
@@ -543,18 +575,50 @@ func newRunCmd(ctx context.Context, runFn func(context.Context, Config) error) *
 
 func newStatusCmd() *cobra.Command {
 	var statusPath string
+	var runID string
 	var asJSON bool
 	cmd := &cobra.Command{
 		Use:   "status",
-		Short: "Show live status snapshot",
+		Short: "Show live status snapshot or aggregated status for --run-id",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if strings.TrimSpace(runID) != "" {
+				return runStatusForRunID(cmd.OutOrStdout(), runID, asJSON)
+			}
 			return runStatus(cmd.OutOrStdout(), statusPath, asJSON)
 		},
 	}
 	cmd.Flags().StringVar(&statusPath, "status", ".agents/status.json", "Path to status JSON file")
+	cmd.Flags().StringVar(&runID, "run-id", "", "Aggregate status across .agents/runs/<run-id>/tasks/*.json")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit status as JSON")
 	return cmd
+}
+
+func runStatusForRunID(out io.Writer, runID string, asJSON bool) error {
+	if err := telemetry.ValidateRunID(runID); err != nil {
+		return err
+	}
+	repoRoot, err := os.Getwd()
+	if err != nil {
+		return fmt.Errorf("getwd: %w", err)
+	}
+	live, err := ui.AggregateRunStatus(telemetry.RunDir(repoRoot, runID), "")
+	if err != nil {
+		return err
+	}
+	for _, t := range live.Tasks {
+		if t.Status == "IN_PROGRESS" && vcs.IsPIDAlive(t.PID) {
+			live.ProcessAlive = true
+			break
+		}
+	}
+	if asJSON {
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		return enc.Encode(live)
+	}
+	fmt.Fprint(out, ui.FormatLiveStatusTable(live))
+	return nil
 }
 
 func runStatus(out io.Writer, statusPath string, asJSON bool) error {
@@ -562,13 +626,18 @@ func runStatus(out io.Writer, statusPath string, asJSON bool) error {
 	if err != nil {
 		return fmt.Errorf("read status %q: %w", statusPath, err)
 	}
-	if asJSON {
-		_, err := out.Write(data)
-		return err
-	}
 	var live ui.LiveStatus
 	if err := json.Unmarshal(data, &live); err != nil {
 		return fmt.Errorf("parse status %q: %w", statusPath, err)
+	}
+	if repoRoot, wdErr := os.Getwd(); wdErr == nil {
+		info := vcs.InspectOrchestratorLock(repoRoot)
+		live.ProcessAlive = info.Held && info.Alive
+	}
+	if asJSON {
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		return enc.Encode(live)
 	}
 	fmt.Fprint(out, ui.FormatLiveStatusTable(live))
 	return nil

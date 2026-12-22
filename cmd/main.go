@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/synt4xer/takt/internal/scheduler"
 	"github.com/synt4xer/takt/internal/ui"
 	"github.com/synt4xer/takt/internal/worker"
 )
@@ -109,6 +110,9 @@ type Config struct {
 	Timeout        time.Duration
 	IdleTimeout    time.Duration
 	TaskID         string
+	RunID          string
+	NoIntegrate    bool
+	EventsFile     string
 	SkipWorker     bool
 	SkipFinal      bool
 	NoFinalChecks  bool
@@ -134,7 +138,7 @@ func main() {
 	defer stop()
 
 	if err := Execute(ctx, os.Args[1:]); err != nil {
-		os.Exit(1)
+		os.Exit(scheduler.ExitCodeForError(err))
 	}
 }
 
@@ -171,6 +175,11 @@ func newRootCmdWithRunner(ctx context.Context, runFn func(context.Context, Confi
 
 	cmd.AddCommand(
 		newRunCmd(ctx, runFn),
+		newReadyCmd(),
+		newIntegrateCmd(ctx),
+		newEventsCmd(ctx),
+		newPauseCmd(),
+		newMCPCmd(ctx),
 		newStatusCmd(),
 		newWatchCmd(ctx),
 		newCleanCmd(ctx),
@@ -196,6 +205,9 @@ func bindRunFlags(cmd *cobra.Command, cfg *Config) {
 	f.DurationVar(&cfg.Timeout, "timeout", 6*time.Minute, "Timeout per worker invocation")
 	f.DurationVar(&cfg.IdleTimeout, "idle-timeout", 2*time.Minute, "Kill worker if no stdout JSON events arrive within duration (0 disables)")
 	f.StringVar(&cfg.TaskID, "task", "", "Optional single task ID to execute")
+	f.StringVar(&cfg.RunID, "run-id", "", "Optional run ID for grouping concurrent single-task runs under .agents/runs/<run-id>")
+	f.BoolVar(&cfg.NoIntegrate, "no-integrate", false, "Commit verified task changes on wt/<id> without merging onto the feature branch")
+	f.StringVar(&cfg.EventsFile, "events-file", "", "Optional extra NDJSON events output file path")
 	f.BoolVar(&cfg.SkipWorker, "skip-worker", false, "Skip invoking worker; verify and integrate existing worktree")
 	f.BoolVar(&cfg.SkipFinal, "skip-final", false, "Skip repository-wide final_checks")
 	f.BoolVar(&cfg.NoFinalChecks, "no-final-checks", false, "Skip repository-wide final_checks (deprecated alias of --skip-final)")
