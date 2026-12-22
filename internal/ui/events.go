@@ -4,9 +4,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/synt4xer/takt/internal/worker"
 )
 
 // EventFormatText and EventFormatJSON define supported stdout progress event formats.
@@ -15,25 +19,55 @@ const (
 	EventFormatJSON = "json"
 )
 
-// ProgressEvent represents a single structured task lifecycle or milestone event.
+// Canonical progress event types emitted on stdout and persisted to events.jsonl.
+const (
+	EventRunStarted      = "run_started"
+	EventRunFinished     = "run_finished"
+	EventTaskStarted     = "task_started"
+	EventTaskAttempt     = "task_attempt"
+	EventTaskPhase       = "task_phase"
+	EventTaskMilestone   = "task_milestone"
+	EventTaskRateLimited = "task_rate_limited"
+	EventTaskFinished    = "task_finished"
+	EventWaveCheck       = "wave_check"
+	EventFinalCheck      = "final_check"
+	EventPaused          = "paused"
+	EventResumed         = "resumed"
+)
+
+// ProgressEvent represents a single structured task or run lifecycle event.
 type ProgressEvent struct {
-	Timestamp   string  `json:"ts"`
-	Type        string  `json:"type"`
-	TaskID      string  `json:"task_id"`
-	Wave        int     `json:"wave,omitempty"`
-	Status      string  `json:"status,omitempty"`
-	Phase       string  `json:"phase,omitempty"`
-	Attempt     int     `json:"attempt,omitempty"`
-	MaxAttempts int     `json:"max_attempts,omitempty"`
-	Thinking    string  `json:"thinking,omitempty"`
-	Milestone   string  `json:"milestone,omitempty"`
-	DurationSec float64 `json:"duration_sec,omitempty"`
+	Seq           uint64               `json:"seq,omitempty"`
+	RunID         string               `json:"run_id,omitempty"`
+	Timestamp     string               `json:"ts"`
+	Type          string               `json:"type"`
+	TaskID        string               `json:"task_id,omitempty"`
+	Wave          int                  `json:"wave,omitempty"`
+	Status        string               `json:"status,omitempty"`
+	Phase         string               `json:"phase,omitempty"`
+	Attempt       int                  `json:"attempt,omitempty"`
+	MaxAttempts   int                  `json:"max_attempts,omitempty"`
+	Thinking      string               `json:"thinking,omitempty"`
+	Runner        string               `json:"runner,omitempty"`
+	Model         string               `json:"model,omitempty"`
+	CommitHash    string               `json:"commit_hash,omitempty"`
+	Error         string               `json:"error,omitempty"`
+	NeedFile      string               `json:"need_file,omitempty"`
+	Milestone     string               `json:"milestone,omitempty"`
+	Check         string               `json:"check,omitempty"`
+	Passed        *bool                `json:"passed,omitempty"`
+	ActiveWorkers int                  `json:"active_workers,omitempty"`
+	DurationSec   float64              `json:"duration_sec,omitempty"`
+	Usage         *worker.UsageMetrics `json:"usage,omitempty"`
 }
 
-// EventEmitter writes thread-safe, deduplicated progress events to an output stream.
+// EventEmitter writes thread-safe, sequenced, deduplicated NDJSON events to one or more sinks.
 type EventEmitter struct {
 	mu            sync.Mutex
-	w             io.Writer
+	runID         string
+	seq           uint64
+	sinks         []io.Writer
+	closers       []io.Closer
 	format        string
 	lastMilestone map[string]string
 }
@@ -46,10 +80,50 @@ func NewEventEmitter(w io.Writer, format string) *EventEmitter {
 		return nil
 	}
 	return &EventEmitter{
-		w:             w,
+		sinks:         []io.Writer{w},
 		format:        f,
 		lastMilestone: make(map[string]string),
 	}
+}
+
+// NewMultiEventEmitter creates an EventEmitter writing NDJSON to stdout (when format is json)
+// and appending to each non-empty file path in filePaths. Returns nil if no sinks are enabled.
+func NewMultiEventEmitter(runID string, stdout io.Writer, format string, filePaths ...string) (*EventEmitter, error) {
+	f := strings.ToLower(strings.TrimSpace(format))
+	var sinks []io.Writer
+	var closers []io.Closer
+	if stdout != nil && f == EventFormatJSON {
+		sinks = append(sinks, stdout)
+	}
+	seen := make(map[string]bool)
+	for _, raw := range filePaths {
+		p := strings.TrimSpace(raw)
+		if p == "" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			closeAll(closers)
+			return nil, fmt.Errorf("mkdir events dir %s: %w", filepath.Dir(p), err)
+		}
+		file, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		if err != nil {
+			closeAll(closers)
+			return nil, fmt.Errorf("open events file %s: %w", p, err)
+		}
+		sinks = append(sinks, file)
+		closers = append(closers, file)
+	}
+	if len(sinks) == 0 {
+		return nil, nil
+	}
+	return &EventEmitter{
+		runID:         runID,
+		sinks:         sinks,
+		closers:       closers,
+		format:        EventFormatJSON,
+		lastMilestone: make(map[string]string),
+	}, nil
 }
 
 // ValidateEventFormat checks whether format is empty, "text", or "json".
@@ -75,20 +149,48 @@ func FormatMilestoneLine(taskID, milestone string) string {
 	return prefix + " " + m
 }
 
-// Emit writes a ProgressEvent as a single NDJSON line, deduplicating consecutive
-// identical milestones per task.
+// SetRunID updates the run_id stamped onto subsequently emitted events.
+func (e *EventEmitter) SetRunID(runID string) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.runID = runID
+	e.mu.Unlock()
+}
+
+// LastSeq returns the sequence number of the most recently emitted event.
+func (e *EventEmitter) LastSeq() uint64 {
+	if e == nil {
+		return 0
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.seq
+}
+
+// Emit writes a ProgressEvent as a single NDJSON line to all configured sinks,
+// deduplicating consecutive identical milestones per task.
 func (e *EventEmitter) Emit(ev ProgressEvent) {
-	if e == nil || e.w == nil {
+	if e == nil {
 		return
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if len(e.sinks) == 0 {
+		return
+	}
 
-	if ev.Type == "task_milestone" {
+	if ev.Type == EventTaskMilestone {
 		if ev.Milestone == "" || e.lastMilestone[ev.TaskID] == ev.Milestone {
 			return
 		}
 		e.lastMilestone[ev.TaskID] = ev.Milestone
+	}
+	e.seq++
+	ev.Seq = e.seq
+	if ev.RunID == "" {
+		ev.RunID = e.runID
 	}
 	if ev.Timestamp == "" {
 		ev.Timestamp = time.Now().UTC().Format(time.RFC3339)
@@ -97,5 +199,31 @@ func (e *EventEmitter) Emit(ev ProgressEvent) {
 	if err != nil {
 		return
 	}
-	_, _ = e.w.Write(append(data, '\n'))
+	line := append(data, '\n')
+	for _, w := range e.sinks {
+		_, _ = w.Write(line)
+	}
+}
+
+// Close closes any file sinks owned by this EventEmitter.
+func (e *EventEmitter) Close() error {
+	if e == nil {
+		return nil
+	}
+	e.mu.Lock()
+	closers := e.closers
+	e.closers = nil
+	e.sinks = nil
+	e.mu.Unlock()
+	return closeAll(closers)
+}
+
+func closeAll(closers []io.Closer) error {
+	var firstErr error
+	for _, c := range closers {
+		if err := c.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
