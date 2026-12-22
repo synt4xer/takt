@@ -86,6 +86,24 @@ takt inspect <task-id> --diff
 takt clean
 ```
 
+## External harness integration
+
+External orchestrators (Antigravity, Claude Code, Codex, Cursor, OpenCode) can drive concurrent tasks directly or over stdio MCP:
+
+```bash
+# Non-MCP: dispatch disjoint tasks, stream NDJSON events, integrate later
+takt ready --json
+takt run --task T1 --run-id batch-1 --events json --no-integrate
+takt events --run-id batch-1 --follow
+takt integrate T1
+
+# MCP: print client config snippet and run the stdio server
+takt mcp config --client antigravity --repo /path/to/repo
+takt mcp --repo /path/to/repo --lock-repo
+```
+
+See [`docs/REFERENCE.md`](./docs/REFERENCE.md) for Event Stream v2 fields, lock hierarchy, MCP tools, and exit codes (`0` ok, `1` error, `2` blocked, `3` scope expansion, `4` integrate failed).
+
 ## Documentation
 
 - Architecture, config schema, flags, subcommands, and guardrails: [`docs/REFERENCE.md`](./docs/REFERENCE.md)
