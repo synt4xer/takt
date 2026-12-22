@@ -18,9 +18,9 @@ Use when planning, validating, running, recovering, or auditing `.agents/PLAN.js
 
 ## 2. Validate, Optimize & Run
 
-1. `takt lint` — check `writable_files` overlaps, missing checks/criteria, and critical path (`takt plan-optimize --write` to serialize overlaps and compact waves).
-2. `takt check --dry-run` (or `takt --dry-run`) — validate schema, DAG, context budgets, and `[HIST]` hints.
-3. `takt --concurrency 3` — execute waves/DAG:
+1. `takt lint`: check `writable_files` overlaps, missing checks/criteria, and critical path (`takt plan-optimize --write` to serialize overlaps and compact waves).
+2. `takt check --dry-run` (or `takt --dry-run`): validate schema, DAG, context budgets, and `[HIST]` hints.
+3. `takt --concurrency 3`: execute waves/DAG:
    - `--sandbox` for OS-level write isolation (`sandbox-exec` / `bwrap`)
    - `--runner <adapter>` to override auto-detected or configured runner
    - `--events json` or `--plain` for non-TTY output; `--max-tokens <n>` for budget cap; `--skip-final` to skip `final_checks`
@@ -31,7 +31,7 @@ Use when planning, validating, running, recovering, or auditing `.agents/PLAN.js
    - Observe with `takt status --run-id <run-id> --json` or `takt events --run-id <run-id> --after <seq>`.
    - Merge verified tasks under `.agents/.state.lock` with `takt integrate <id>`.
    - Handle exit codes deterministically: `0` ok, `1` error, `2` blocked, `3` `NEED_FILE:` scope expansion, `4` integrate failed.
-5. **MCP server mode:** `takt mcp --repo <path> --lock-repo` (config snippets via `takt mcp config --client antigravity|claude|codex|cursor|opencode|generic`).
+5. **MCP server mode:** `takt mcp --repo <path>` (config snippets via `takt mcp config --client antigravity|claude|codex|cursor|opencode|generic`). `--repo` pinning is always enforced (`--lock-repo` is a compatibility no-op). See `docs/REFERENCE.md` for `takt_wait` external-run behavior and unsupported `resources/subscribe`.
 
 ## 3. Recover & Clean Up
 
@@ -45,4 +45,4 @@ Use when planning, validating, running, recovering, or auditing `.agents/PLAN.js
 ## 4. Consolidated Final Audit (Manual Agent Step)
 
 - Review `git diff <base_commit>..HEAD` against `acceptance_criteria` and project conventions.
-- On PASS, append `## Consolidated Audit — PASS` to `.agents/REVIEW.md`.
+- On PASS, append `## Consolidated Audit: PASS` to `.agents/REVIEW.md`.
