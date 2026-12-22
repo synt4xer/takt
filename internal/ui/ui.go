@@ -130,6 +130,23 @@ func AggregateRunStatus(runDir, featureBranch string) (LiveStatus, error) {
 		} else {
 			state = "completed"
 		}
+	default:
+		hasIntegrateFailed := false
+		allGatePassedOrDone := true
+		for _, t := range tasks {
+			if t.Status == "INTEGRATE_FAILED" {
+				hasIntegrateFailed = true
+			}
+			if t.Status != "GATE_PASSED" && t.Status != "DONE" {
+				allGatePassedOrDone = false
+			}
+		}
+		switch {
+		case hasIntegrateFailed:
+			state = "integrate_failed"
+		case allGatePassedOrDone:
+			state = "gate_passed"
+		}
 	}
 
 	return LiveStatus{

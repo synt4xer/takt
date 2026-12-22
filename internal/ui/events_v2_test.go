@@ -135,3 +135,51 @@ func TestMultiEventEmitterSharedFileMonotonicSeq(t *testing.T) {
 		}
 	}
 }
+
+func TestAggregateRunStatusGatePassedAndIntegrateFailed(t *testing.T) {
+	t.Run("all gate passed", func(t *testing.T) {
+		runDir := filepath.Join(t.TempDir(), "runs", "gp")
+		tasksDir := filepath.Join(runDir, "tasks")
+		em, err := NewMultiEventEmitter("gp", nil, EventFormatText, filepath.Join(runDir, "events.jsonl"))
+		if err != nil {
+			t.Fatalf("NewMultiEventEmitter: %v", err)
+		}
+		defer em.Close()
+		st := NewStatusTrackerWithEvents("", "feat/x", []TaskInit{{ID: "T1", Wave: 1, Status: "TODO"}}, 1, em)
+		st.SetRunMeta("gp", "single_task", tasksDir)
+		st.MarkRunningWithMeta("T1", 1, "low", "claude", "sonnet")
+		st.MarkFinishedWithDetail("T1", "GATE_PASSED", "abc1234", "", "")
+		st.Close()
+
+		agg, err := AggregateRunStatus(runDir, "feat/x")
+		if err != nil {
+			t.Fatalf("AggregateRunStatus: %v", err)
+		}
+		if agg.State != "gate_passed" {
+			t.Fatalf("State = %q, want gate_passed", agg.State)
+		}
+	})
+
+	t.Run("integrate failed", func(t *testing.T) {
+		runDir := filepath.Join(t.TempDir(), "runs", "if")
+		tasksDir := filepath.Join(runDir, "tasks")
+		em, err := NewMultiEventEmitter("if", nil, EventFormatText, filepath.Join(runDir, "events.jsonl"))
+		if err != nil {
+			t.Fatalf("NewMultiEventEmitter: %v", err)
+		}
+		defer em.Close()
+		st := NewStatusTrackerWithEvents("", "feat/x", []TaskInit{{ID: "T1", Wave: 1, Status: "TODO"}}, 1, em)
+		st.SetRunMeta("if", "single_task", tasksDir)
+		st.MarkRunningWithMeta("T1", 1, "low", "claude", "sonnet")
+		st.MarkFinishedWithDetail("T1", "INTEGRATE_FAILED", "", "merge conflict", "")
+		st.Close()
+
+		agg, err := AggregateRunStatus(runDir, "feat/x")
+		if err != nil {
+			t.Fatalf("AggregateRunStatus: %v", err)
+		}
+		if agg.State != "integrate_failed" {
+			t.Fatalf("State = %q, want integrate_failed", agg.State)
+		}
+	})
+}
