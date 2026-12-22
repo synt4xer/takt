@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/synt4xer/takt/internal/worker"
@@ -66,6 +67,7 @@ type EventEmitter struct {
 	mu            sync.Mutex
 	runID         string
 	seq           uint64
+	seqFile       *os.File
 	sinks         []io.Writer
 	closers       []io.Closer
 	format        string
@@ -96,6 +98,7 @@ func NewMultiEventEmitter(runID string, stdout io.Writer, format string, filePat
 		sinks = append(sinks, stdout)
 	}
 	seen := make(map[string]bool)
+	var seqFile *os.File
 	for _, raw := range filePaths {
 		p := strings.TrimSpace(raw)
 		if p == "" || seen[p] {
@@ -106,10 +109,13 @@ func NewMultiEventEmitter(runID string, stdout io.Writer, format string, filePat
 			closeAll(closers)
 			return nil, fmt.Errorf("mkdir events dir %s: %w", filepath.Dir(p), err)
 		}
-		file, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		file, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o644)
 		if err != nil {
 			closeAll(closers)
 			return nil, fmt.Errorf("open events file %s: %w", p, err)
+		}
+		if seqFile == nil {
+			seqFile = file
 		}
 		sinks = append(sinks, file)
 		closers = append(closers, file)
@@ -119,6 +125,7 @@ func NewMultiEventEmitter(runID string, stdout io.Writer, format string, filePat
 	}
 	return &EventEmitter{
 		runID:         runID,
+		seqFile:       seqFile,
 		sinks:         sinks,
 		closers:       closers,
 		format:        EventFormatJSON,
@@ -187,6 +194,14 @@ func (e *EventEmitter) Emit(ev ProgressEvent) {
 		}
 		e.lastMilestone[ev.TaskID] = ev.Milestone
 	}
+	if e.seqFile != nil {
+		if err := syscall.Flock(int(e.seqFile.Fd()), syscall.LOCK_EX); err == nil {
+			defer func() { _ = syscall.Flock(int(e.seqFile.Fd()), syscall.LOCK_UN) }()
+		}
+		if last := readLastSeq(e.seqFile); last > e.seq {
+			e.seq = last
+		}
+	}
 	e.seq++
 	ev.Seq = e.seq
 	if ev.RunID == "" {
@@ -214,8 +229,41 @@ func (e *EventEmitter) Close() error {
 	closers := e.closers
 	e.closers = nil
 	e.sinks = nil
+	e.seqFile = nil
 	e.mu.Unlock()
 	return closeAll(closers)
+}
+
+func readLastSeq(f *os.File) uint64 {
+	const tailSize = 64 * 1024
+	info, err := f.Stat()
+	if err != nil || info.Size() == 0 {
+		return 0
+	}
+	size := info.Size()
+	start := int64(0)
+	if size > tailSize {
+		start = size - tailSize
+	}
+	buf := make([]byte, size-start)
+	n, err := f.ReadAt(buf, start)
+	if err != nil && err != io.EOF {
+		return 0
+	}
+	lines := strings.Split(strings.TrimSpace(string(buf[:n])), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			continue
+		}
+		var header struct {
+			Seq uint64 `json:"seq"`
+		}
+		if json.Unmarshal([]byte(line), &header) == nil && header.Seq > 0 {
+			return header.Seq
+		}
+	}
+	return 0
 }
 
 func closeAll(closers []io.Closer) error {

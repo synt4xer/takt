@@ -101,3 +101,37 @@ func TestPerRunTaskStateAggregation(t *testing.T) {
 		t.Fatalf("unexpected T2: %+v", agg.Tasks[1])
 	}
 }
+
+func TestMultiEventEmitterSharedFileMonotonicSeq(t *testing.T) {
+	eventsPath := filepath.Join(t.TempDir(), "runs", "shared", "events.jsonl")
+	em1, err := NewMultiEventEmitter("shared", nil, EventFormatText, eventsPath)
+	if err != nil {
+		t.Fatalf("NewMultiEventEmitter em1: %v", err)
+	}
+	defer em1.Close()
+
+	em2, err := NewMultiEventEmitter("shared", nil, EventFormatText, eventsPath)
+	if err != nil {
+		t.Fatalf("NewMultiEventEmitter em2: %v", err)
+	}
+	defer em2.Close()
+
+	em1.Emit(ProgressEvent{Type: EventTaskStarted, TaskID: "T1", Wave: 1})
+	em2.Emit(ProgressEvent{Type: EventTaskStarted, TaskID: "T2", Wave: 1})
+	em1.Emit(ProgressEvent{Type: EventTaskFinished, TaskID: "T1", Status: "DONE"})
+	em2.Emit(ProgressEvent{Type: EventTaskFinished, TaskID: "T2", Status: "DONE"})
+
+	events, last, err := ReadEvents(eventsPath, 0, "", 0)
+	if err != nil {
+		t.Fatalf("ReadEvents: %v", err)
+	}
+	if len(events) != 4 || last != 4 {
+		t.Fatalf("ReadEvents len=%d last=%d, want 4/4", len(events), last)
+	}
+	for i, ev := range events {
+		want := uint64(i + 1)
+		if ev.Seq != want {
+			t.Fatalf("events[%d].Seq = %d, want %d (all=%+v)", i, ev.Seq, want, events)
+		}
+	}
+}
