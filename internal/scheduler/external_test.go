@@ -1,12 +1,16 @@
 package scheduler
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/synt4xer/takt/internal/plan"
 	"github.com/synt4xer/takt/internal/vcs"
+	"github.com/synt4xer/takt/internal/worker"
 )
 
 func TestExitCodeForErrorAndExtractScopeRequest(t *testing.T) {
@@ -62,5 +66,78 @@ func TestComputeReadyTasksRespectsLocksAndOverlap(t *testing.T) {
 	}
 	if len(report.Blocked) != 1 || report.Blocked[0] != "T6" {
 		t.Fatalf("Blocked = %v, want [T6]", report.Blocked)
+	}
+}
+
+func TestSingleTaskRetryDoesNotClobberConcurrentTaskUpdate(t *testing.T) {
+	repo := t.TempDir()
+	planPath := filepath.Join(repo, ".agents", "PLAN.json")
+	stalePlan := &plan.Plan{
+		FeatureBranch: "feat/concurrent",
+		Tasks: []plan.Task{
+			{
+				ID:            "T1",
+				Wave:          1,
+				Status:        plan.StatusTodo,
+				Title:         "task 1",
+				WritableFiles: []string{"a.go"},
+			},
+			{
+				ID:            "T2",
+				Wave:          1,
+				Status:        plan.StatusTodo,
+				Title:         "task 2",
+				WritableFiles: []string{"b.go"},
+			},
+		},
+	}
+	if err := plan.SavePlan(planPath, stalePlan); err != nil {
+		t.Fatalf("SavePlan: %v", err)
+	}
+
+	// Simulate another single-task process marking T2 DONE after stalePlan was loaded.
+	if err := plan.PatchTaskStatusWithLock(planPath, repo, "T2", func(task *plan.Task) {
+		task.Status = plan.StatusDone
+		task.CommitHash = "deadbeef"
+	}); err != nil {
+		t.Fatalf("PatchTaskStatusWithLock(T2): %v", err)
+	}
+
+	cfg := RunConfig{
+		PlanPath:    planPath,
+		TaskID:      "T1",
+		Runner:      "nonexistent",
+		Concurrency: 1,
+	}
+	var mu sync.Mutex
+	_, _, _, _, _ = executeTaskWithRetriesPhases(
+		context.Background(),
+		repo,
+		repo,
+		stalePlan,
+		stalePlan.Tasks[0],
+		cfg,
+		"",
+		&mu,
+		planPath,
+		0,
+		worker.NewRateLimiter(1),
+		nil,
+		worker.NewRegistry(),
+		nil,
+	)
+
+	reloaded, err := plan.LoadPlanForRepo(repo, planPath)
+	if err != nil {
+		t.Fatalf("LoadPlanForRepo: %v", err)
+	}
+	var t2 plan.Task
+	for _, task := range reloaded.Tasks {
+		if task.ID == "T2" {
+			t2 = task
+		}
+	}
+	if t2.Status != plan.StatusDone || t2.CommitHash != "deadbeef" {
+		t.Fatalf("T2 clobbered by single-task retry: got status=%s hash=%s, want DONE/deadbeef", t2.Status, t2.CommitHash)
 	}
 }
